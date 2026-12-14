@@ -101,6 +101,10 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    pub(super) fn hint_quad_variant(&self, mask: u64) -> bool {
+        crate::draw::hint_quad_variant(mask, self.samples.Count.max(1), self.sample_mask)
+    }
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
@@ -112,6 +116,25 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool()
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
+    }
+
+    /// For offline prediction only. Classify single-target blended passes
+    /// by whether the blend equation consumes the second pixel output.
+    pub(in crate::pipeline) fn dual_source_pass(&self) -> Option<bool> {
+        let format = self.targets.RTFormats[0];
+        let target = &self.blend.RenderTarget[0];
+        if self.targets.NumRenderTargets != 1
+            || format == DXGI_FORMAT_UNKNOWN
+            || integer_format(format)
+            || !self.is_depth_tested_geometry()
+            || self.samples.Count != 1
+            || self.samples.Quality != 0
+            || !target.BlendEnable.as_bool()
+            || target.LogicOpEnable.as_bool()
+        {
+            return None;
+        }
+        Some(dual_source(target))
     }
 }
 
@@ -158,6 +181,47 @@ fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
                         | D3D12_BLEND_INV_SRC1_ALPHA
                 )
             })
+}
+
+/// The narrow pixel signature accepted for offline dual-source candidates.
+/// Check both original and translated containers before creating a PSO.
+pub(in crate::pipeline) fn dual_source_outputs(bytes: &[u8]) -> bool {
+    let Ok(container) = larp_shader::Container::parse(bytes) else { return false };
+    let mut signatures = container.parts.iter().filter(|p| p.fourcc == larp_shader::FourCC::OSG1);
+    let Some(signature) = signatures.next() else { return false };
+    let data = signature.data;
+    // Two fixed rows followed by one shared or two separate names and
+    // padding. Never size an allocation from the signature's row count.
+    const NAMES: usize = 8 + 2 * 32;
+    const TARGET: &[u8] = b"SV_Target\0";
+    if signatures.next().is_some() || !(NAMES + TARGET.len()..=128).contains(&data.len()) {
+        return false;
+    }
+    // All word offsets below are in the fixed header and rows.
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    if word(0) != 2 || word(4) != 8 {
+        return false;
+    }
+    let mut seen = 0;
+    for at in [8, 40] {
+        let name = word(at + 4) as usize;
+        let index = word(at + 8);
+        if word(at) != 0
+            || name < NAMES
+            || !data.get(name..).and_then(|s| s.get(..TARGET.len())).is_some_and(|s| s.eq_ignore_ascii_case(TARGET))
+            || index > 1
+            || word(at + 12) != 64 // D3D_NAME_TARGET
+            || word(at + 16) != 3 // D3D_REGISTER_COMPONENT_FLOAT32
+            || word(at + 20) != index
+            || data[at + 24] != 0xf
+            || data[at + 25] != 0 // An output signature marks *unwritten* components here.
+            || word(at + 28) != 0 // No minimum precision.
+        {
+            return false;
+        }
+        seen |= 1 << index;
+    }
+    seen == 0b11
 }
 
 /// The console ignores blending on integer targets. The world enables it
@@ -934,6 +998,20 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Follow exactly the same selection when checking a relinked Metal pair
+/// as when creating the root signature and acquiring its bytecode.
+pub(super) fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
+    if lean {
+        s.unpromoted_translated(quad)
+    } else if quad {
+        s.quad_translated()
+    } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+        s.unreplaced_translated()
+    } else {
+        s.translated()
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1003,17 +1081,6 @@ impl HostPipeline {
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
-            if lean {
-                s.unpromoted_translated(quad)
-            } else if quad {
-                s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
-                s.unreplaced_translated()
-            } else {
-                s.translated()
-            }
         }
         let can_fallback = !fallback
             && !lean
@@ -1671,18 +1738,38 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            let base_ms = code(0);
+            let base_ps = code(1);
+            let metal = larp_core::host::on_macos();
+            let linked = if metal {
+                let variant = super::mesh_prune::Variant { quad, fallback, lean };
+                super::mesh_prune::pruned_mesh(
+                    ms, find("pixel").map(Arc::as_ref), variant, code_bytes(&base_ms), code_bytes(&base_ps), &shaders,
+                )
+            } else {
+                None
+            };
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let ms_code = linked.as_ref().map_or(base_ms, |pair| bytecode(&pair.mesh));
+            let ps_code = linked.as_ref().and_then(|pair| pair.pixel.as_deref()).map_or(base_ps, bytecode);
+            if metal && super::mesh_prune::over_metal_limit(code_bytes(&ms_code), linked.is_some(), &shaders) {
+                return if can_fallback { Self::build(shaders, Some(g), quad, true, lean) } else { None };
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
+                &[code_bytes(&ms_code), code_bytes(&ps_code)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -2367,6 +2454,85 @@ mod tests {
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
     }
 
+    #[test]
+    fn dual_source_pass_requires_single_sampled_blended_geometry() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_eq!(g.dual_source_pass(), Some(false));
+        g.blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC1_ALPHA;
+        assert_eq!(g.dual_source_pass(), Some(true));
+
+        for count in [0, 2, u32::MAX] {
+            g.targets.NumRenderTargets = count;
+            assert_eq!(g.dual_source_pass(), None);
+        }
+        g.targets.NumRenderTargets = 1;
+        for format in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R32_SINT] {
+            g.targets.RTFormats[0] = format;
+            assert_eq!(g.dual_source_pass(), None);
+        }
+        g.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        for (count, quality) in [(0, 0), (4, 0), (1, 1)] {
+            g.samples = DXGI_SAMPLE_DESC { Count: count, Quality: quality };
+            assert_eq!(g.dual_source_pass(), None);
+        }
+        g.samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        g.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert_eq!(g.dual_source_pass(), None);
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = false.into();
+        assert_eq!(g.dual_source_pass(), None);
+        g.depth.DepthEnable = true.into();
+        g.blend.RenderTarget[0].LogicOpEnable = true.into();
+        assert_eq!(g.dual_source_pass(), None);
+        g.blend.RenderTarget[0].LogicOpEnable = false.into();
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(g.dual_source_pass(), None);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert_eq!(g.dual_source_pass(), Some(true));
+    }
+
+    #[test]
+    fn dual_source_outputs_accepts_only_two_fully_written_float4_targets() {
+        let valid = sig_part(&[(b"SV_Target", 0, 64, 0xf, 0), (b"SV_TARGET", 1, 64, 0xf, 0)]);
+        let check = |part: Vec<u8>| dual_source_outputs(&dxbc_container(&[(*b"OSG1", part)]));
+        assert!(check(valid.clone()));
+        // The translator shares a single system-value name across rows.
+        let mut shared = valid.clone();
+        shared[44..48].copy_from_slice(&72u32.to_le_bytes());
+        shared.truncate(82);
+        assert!(check(shared));
+        for (at, value) in [
+            (0, u32::MAX), (0, 1), (0, 3), (4, u32::MAX), (4, 4),
+            (8, 1), (12, u32::MAX), (12, 8), (16, 1), (20, 65),
+            (24, 1), (28, 1), (32, 0x7), (32, 0x010f), (36, 1),
+            (48, 0), (52, 0), (56, 2), (60, 0), (64, 0x080f),
+        ] {
+            let mut bad = valid.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(!check(bad), "accepted field at {at} with value {value}");
+        }
+        let mut duplicate = valid.clone();
+        duplicate[48..52].fill(0);
+        duplicate[60..64].fill(0);
+        assert!(!check(duplicate));
+        let mut other = valid.clone();
+        other[72] = b'X';
+        assert!(!check(other));
+        let mut oversized = valid.clone();
+        oversized.resize(4096, 0);
+        assert!(!check(oversized));
+        for len in 0..valid.len() {
+            assert!(!check(valid[..len].to_vec()));
+        }
+        assert!(!dual_source_outputs(b"DXBC"));
+        assert!(!dual_source_outputs(&dxbc_container(&[(*b"ISG1", valid.clone())])));
+        assert!(!dual_source_outputs(&dxbc_container(&[(*b"OSG1", valid.clone()), (*b"OSG1", valid)])));
+    }
+
     // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
     #[test]
     fn dual_source_blending_disables_only_unused_independent_targets() {
@@ -2703,13 +2869,14 @@ mod tests {
         }
     }
 
+    #[repr(C)]
+    struct InputLayoutSubobject {
+        kind: u32,
+        _pad: u32,
+        layout: D3D12_INPUT_LAYOUT_DESC,
+    }
+
     fn feed_input_layout(g: &mut GraphicsState, elements: Option<&[D3D12_INPUT_ELEMENT_DESC]>) -> bool {
-        #[repr(C)]
-        struct InputLayoutSubobject {
-            kind: u32,
-            _pad: u32,
-            layout: D3D12_INPUT_LAYOUT_DESC,
-        }
         let layout = match elements {
             Some(elements) => D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: elements.as_ptr(),
@@ -2722,6 +2889,53 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn live_stream_sharing_owns_input_names_and_preserves_pipeline_keys() {
+        use super::super::created::{LiveStates, Record};
+        fn layout(index: &mut LiveStates, name: &str, offset: u32) -> Arc<GraphicsState> {
+            let source = CString::new(name).unwrap();
+            let element = D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(source.as_ptr().cast()),
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                AlignedByteOffset: offset,
+                ..Default::default()
+            };
+            let desc = InputLayoutSubobject {
+                kind: 12,
+                _pad: 0,
+                layout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &element, NumElements: 1 },
+            };
+            let mut graphics = GraphicsState::default();
+            let mut record = Record::new(true);
+            let at = std::ptr::from_ref(&desc).cast();
+            // SAFETY: A 24-byte input layout with one live element and its C string.
+            unsafe {
+                assert!(graphics.read(12, at));
+                record.subobject(12, at, size_of::<InputLayoutSubobject>());
+            }
+            let key = |g: &GraphicsState| super::super::make::key_of([("vertex", "abc")].into_iter(), Some(g));
+            let original = key(&graphics);
+            let shared = index.intern(&record, graphics);
+            assert_eq!(key(&shared), original);
+            shared
+        }
+
+        let mut index = LiveStates::default();
+        let first = layout(&mut index, "POSITION", 0);
+        let second = layout(&mut index, "POSITION", 0);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &layout(&mut index, "NORMAL", 0)));
+        assert!(!Arc::ptr_eq(&first, &layout(&mut index, "POSITION", 4)));
+        drop(first);
+        drop(index);
+        // Both title buffers and the index are gone. The driver still sees
+        // the surviving pipeline's own name allocation.
+        let name = second.inputs[0].SemanticName.0;
+        assert_eq!(name, second.names[0].as_ptr().cast());
+        // SAFETY: the pointer equals that of the live CString above.
+        assert_eq!(unsafe { CStr::from_ptr(name.cast()) }, c"POSITION");
     }
 
     #[test]

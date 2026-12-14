@@ -1,8 +1,9 @@
 //! Runs a title's original x86-64 code natively, inside our process.
 //!
 //! Xbox Series X|S executables are x86-64 PE32+ images built for a Zen 2
-//! CPU, so the machine code needs no translation. What differs is the
-//! platform underneath, so the loader's job is to:
+//! CPU. A Windows x64 process can run the code directly. On Apple silicon,
+//! Wine's x64 translator handles the process and its mapped images together.
+//! The loader's job is to:
 //!
 //! 1. [`prepare()`] a lightly patched copy of the image (pure): mark
 //!    it as a DLL, remove its entry point and import directory, and detach
@@ -34,6 +35,7 @@ mod after;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod rosetta;
 mod stacks;
 mod threads;
 mod thunks;
@@ -49,7 +51,7 @@ pub use crash::{
 pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::watchdog_heartbeat;

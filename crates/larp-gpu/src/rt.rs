@@ -41,6 +41,10 @@
 //! it waits before a free, its barriers) keeps a range from being written while a list that
 //! reads what was there may run, as on the console.
 //!
+//! **D3DMetal** keeps the title address as a lookup key. Each host structure
+//! has a dedicated buffer ([`own_buffers`]), so both builds and copies can
+//! change the GPU address associated with that key.
+//!
 //! **Prebuilt structures** (a rehydrate's: the console builder's output inside a drawable's
 //! streamed resource) are the one kind named by a title address, an address of streamed
 //! memory. Each lies in a range on 256 bytes of a buffer of the layer's that several share
@@ -596,6 +600,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+// Adapted from mathiash98/vodka-macos f1fa732 and larp-macos 9215ac49.
+// D3DMetal can infer a structure's extent from the bytes remaining in its
+// buffer. Multiple structures in one buffer then appear to overlap.
+fn own_buffers() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_RT_SHARED").as_deref() != Ok("1")
+    })
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -605,14 +619,16 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    if (state != D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE || !own_buffers())
+        && let Some(made) = crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            crate::hostmem::Pool::RayTracing,
+            size.max(256).next_multiple_of(256),
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -861,11 +877,11 @@ struct Structure {
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
     /// its [`Slab`]'s ([`lease`](Structure::lease)).
     resource: ID3D12Resource,
-    /// Its card address: its name for one the title allocates, its range's for a prebuilt one.
+    /// Its card address, which can differ from its name for any slab-backed structure.
     gpu: u64,
     /// The host's size of it.
     size: u64,
-    /// Its range of a [`Slab`] for a rehydrate or an oversized bottom level.
+    /// Its range of a [`Slab`] for a rehydrate, an oversized BLAS or a dedicated buffer.
     lease: Option<Arc<Lease>>,
     /// One the title allocates in a reserved [`Block`]: the span of its bytes ([`placed`]), held
     /// by the record, the top levels built over it ([`Holds`]) and every list and heap slot that
@@ -2315,7 +2331,8 @@ impl Lease {
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let alone = len > SLAB_OWN || own_buffers();
+        let found = if alone {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -2323,7 +2340,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = if alone { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -2614,8 +2631,8 @@ enum Placement {
     Slab,
 }
 
-fn needs_blas_slab(top: bool, range: u64, need: u64) -> bool {
-    !top && range != 0 && need > range
+fn needs_slab(dedicated: bool, top: bool, range: u64, need: u64) -> bool {
+    range != 0 && (dedicated || (!top && need > range))
 }
 
 /// Recheck the actual write after resolving an update against the current
@@ -2630,15 +2647,24 @@ fn build_write_size(flags: u32, full: u64, standing: Option<u64>, capacity: u64)
 #[test]
 fn oversized_blas_uses_slab_only_for_a_valid_short_allocation() {
     // Copy and subsequent update in issue 158 use the same title address and size.
-    assert!(needs_blas_slab(false, 39_168, 62_848));
-    assert!(!needs_blas_slab(false, 62_848, 62_848));
-    assert!(!needs_blas_slab(false, 0, 62_848));
-    assert!(!needs_blas_slab(true, 39_168, 62_848));
+    assert!(needs_slab(false, false, 39_168, 62_848));
+    assert!(!needs_slab(false, false, 62_848, 62_848));
+    assert!(!needs_slab(false, false, 0, 62_848));
+    assert!(!needs_slab(false, true, 39_168, 62_848));
+}
+
+#[test]
+fn dedicated_storage_covers_both_levels_and_requires_a_title_allocation() {
+    for top in [false, true] {
+        assert!(needs_slab(true, top, 62_848, 39_168));
+        assert!(needs_slab(true, top, 39_168, 62_848));
+        assert!(!needs_slab(true, top, 0, 62_848));
+    }
 }
 
 /// Select backing for a valid title allocation. Reserved blocks need their tiles mapped
 /// before recording. A BLAS can use a slab because TLAS instance translation resolves its
-/// title address. A TLAS still needs to fit at its title address.
+/// title address. Dedicated TLAS buffers are published by [`Remake`].
 fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placement> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
@@ -2649,9 +2675,7 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
-        // TLAS instance translation already maps every BLAS name to its host GPU address.
-        // Keep the title's valid allocation as the name and store oversized BLAS bytes in a slab.
-        Some((_, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
+        Some((_, range, _)) if needs_slab(own_buffers(), top, range, need) => Some(Placement::Slab),
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3873,7 +3897,7 @@ fn compaction_buffer<T>(
 mod compaction_tests {
     use super::{
         ALLOW_COMPACTION, PERFORM_UPDATE, build_write_size, compactable_after_build, compaction_buffer, host_inputs,
-        needs_blas_slab, resolved_build_flags,
+        needs_slab, resolved_build_flags,
     };
 
     #[test]
@@ -3961,7 +3985,7 @@ mod compaction_tests {
             for rebuild in [resolve(mismatch, true), resolve(None, true)] {
                 let size = build_write_size(rebuild, full, Some(compact), full).unwrap();
                 assert_eq!(size, full);
-                assert_eq!(needs_blas_slab(top, compact, size), !top);
+                assert_eq!(needs_slab(false, top, compact, size), !top);
                 assert_eq!(build_write_size(rebuild, full, Some(compact), compact), None);
                 assert_eq!(build_write_size(rebuild, full, None, full - 1), None);
             }

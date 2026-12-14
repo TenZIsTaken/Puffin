@@ -487,6 +487,28 @@ pub fn captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+// ClipCursor runs on every captured poll. Avoid resending the same request
+// to Wine's Mac driver at 125 Hz. Check window geometry every poll and
+// periodically reassert a successful clip in case another component cleared it.
+#[derive(Clone, Copy)]
+struct MacClip {
+    window: usize,
+    bounds: [i32; 4],
+    applied_us: u64,
+}
+
+impl MacClip {
+    fn apply(self, last: &std::cell::Cell<Option<Self>>, continued: bool, clip: impl FnOnce() -> bool) {
+        if continued && last.get().is_some_and(|old| {
+            self.window == old.window && self.bounds == old.bounds
+                && self.applied_us.saturating_sub(old.applied_us) < 250_000
+        }) {
+            return;
+        }
+        last.set(clip().then_some(self));
+    }
+}
+
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
@@ -516,7 +538,21 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
             return;
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
-        ClipCursor(&clip);
+        if larp_core::host::on_macos() {
+            // Only the poll thread acquires capture. Unlocking from the window
+            // thread (F6) clears CAPTURED, forcing the next acquisition.
+            thread_local! {
+                static LAST: std::cell::Cell<Option<MacClip>> = const { std::cell::Cell::new(None) };
+            }
+            let request = MacClip {
+                window: hwnd as usize,
+                bounds: [clip.left, clip.top, clip.right, clip.bottom],
+                applied_us: now_us(),
+            };
+            LAST.with(|last| request.apply(last, was, || ClipCursor(&clip) != 0));
+        } else {
+            ClipCursor(&clip);
+        }
     }
 }
 
@@ -1814,6 +1850,27 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn macos_clip_skips_duplicates_but_retries_after_changes_or_failure() {
+        let last = std::cell::Cell::new(None);
+        let mut calls = 0;
+        let mut clip = |window, left, applied_us, continued, ok| {
+            let request = super::MacClip { window, bounds: [left, 1, 1279, 719], applied_us };
+            request.apply(&last, continued, || {
+                calls += 1;
+                ok
+            });
+            calls
+        };
+        assert_eq!(clip(1, 1, 0, false, true), 1);
+        assert_eq!(clip(1, 1, 8_000, true, true), 1);
+        assert_eq!(clip(1, 1, 250_000, true, true), 2);
+        assert_eq!(clip(1, 1, 258_000, false, true), 3);
+        assert_eq!(clip(2, 1, 266_000, true, true), 4);
+        assert_eq!(clip(2, 2, 274_000, true, false), 5);
+        assert_eq!(clip(2, 2, 282_000, true, true), 6);
+    }
 
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {

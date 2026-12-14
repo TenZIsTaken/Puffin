@@ -2827,15 +2827,35 @@ impl Drop for Remapping {
 /// reads in place" in the mapping line of the frame report. The comment at
 /// the call has the steps that lift it.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
+    begin_remapping(at, len, true).expect("a blocking change waits for readers")
+}
+
+/// An optional change, skipped if any reader or change already covers it.
+/// Used at texture placement, where the caller can keep the current mapping.
+pub(crate) fn try_title_memory_remapping(at: usize, len: usize) -> Option<Remapping> {
+    begin_remapping(at, len, false)
+}
+
+fn begin_remapping(at: usize, len: usize, wait: bool) -> Option<Remapping> {
     use std::sync::atomic::Ordering::Relaxed;
     install_gap();
-    CHANGED[0].fetch_min(at, Relaxed);
-    CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);
-    CHANGING.set(CHANGING.get() + 1);
     let started = std::time::Instant::now();
     let held = {
         let end = at.saturating_add(len);
-        let mut s = spans();
+        let mut s = if wait {
+            spans()
+        } else {
+            let s = SPANS.try_lock().ok()?;
+            if CHANGING.get() != 0 || s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+                || s.changes.iter().any(|c| meet(c.1, c.2, at, end))
+            {
+                return None;
+            }
+            s
+        };
+        CHANGED[0].fetch_min(at, Relaxed);
+        CHANGED[1].fetch_max(end, Relaxed);
+        CHANGING.set(CHANGING.get() + 1);
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
@@ -2851,10 +2871,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     };
     REMAPS[0].fetch_add(1, Relaxed);
     REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    Remapping {
+    Some(Remapping {
         _held: held,
         since: std::time::Instant::now(),
-    }
+    })
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).

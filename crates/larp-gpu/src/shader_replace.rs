@@ -396,8 +396,14 @@ struct Replacements {
     shadow_od: OnceLock<Option<File>>,
 }
 
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
+/// The folder opens before a device exists. Defer the choice of bytecode
+/// until the device has probed the heap, including for manifest identities.
+struct Packs {
+    portable: Replacements,
+    wide: Option<Replacements>,
+}
+
+static FOLDER: OnceLock<Result<Packs, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -420,7 +426,7 @@ static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec:
 ///   without gaps.
 ///
 /// The rest of the interface is the console layout's (see [`without_translation`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Interface {
     group_base: Option<u32>,
     strides: bool,
@@ -438,16 +444,18 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| {
-        let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
-    }).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER.get_or_init(|| Packs::read(&folder()?, larp_core::host::on_macos()))
+        .as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 // The launcher sets LARP_SHADER_REPLACE even for the default folder.
 // Compare resolved paths so relative paths and junctions behave identically.
 fn bundled_dir(dir: &Path) -> bool {
-    if std::env::var_os("LARP_SHADER_REPLACE").is_none() {
+    // The Mac runner stages the executable in its per-user profile, but
+    // points at the same bundled portable and wide packs in target/.
+    if std::env::var_os("LARP_SHADER_REPLACE").is_none()
+        || (larp_core::host::on_macos() && std::env::var_os("LARP_MACOS_BUNDLED_SHADERS").is_some_and(|v| v == "1"))
+    {
         return true;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
@@ -455,21 +463,70 @@ fn bundled_dir(dir: &Path) -> bool {
     dir.canonicalize().is_ok_and(|path| path == default)
 }
 
+/// The descriptor probe runs before the first shader replacement lookup.
+pub(crate) fn wide_available() -> bool {
+    FOLDER.get().is_some_and(|result| result.as_ref().is_ok_and(|packs| packs.wide.is_some()))
+}
+
+// Adapted from mathiash98/vodka-macos f1fa732 (GPL-3.0).
+impl Packs {
+    fn read(dir: &Path, macos: bool) -> Result<Self, String> {
+        let bundled = bundled_dir(dir);
+        let portable = read(dir, bundled)?;
+        let path = dir.join("wide");
+        let wide = if macos && path.is_dir() {
+            match read(&path, bundled) {
+                Ok(wide) if portable.matches_layout(&wide) => Some(wide),
+                Ok(_) => {
+                    tracing::warn!(folder = %path.display(), "wide shader keys or sidecars differ from the portable pack");
+                    None
+                }
+                Err(why) => {
+                    tracing::warn!(folder = %path.display(), %why, "wide shader pack unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self { portable, wide })
+    }
+
+    fn select(&self, null: u32) -> &Replacements {
+        if null == crate::descriptor::host::UNCAPPED_VIEWS - 1 && let Some(wide) = &self.wide {
+            return wide;
+        }
+        &self.portable
+    }
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+        .select(larp_shader::emit::view_heap_limit())
 }
 
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        Some(Ok(_)) => files().identity(crate::host::shadow_od()),
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
 
 impl Replacements {
+    /// Both layouts must describe the same shaders and resource contracts.
+    fn matches_layout(&self, other: &Self) -> bool {
+        !self.files.is_empty()
+            && self.files.len() == other.files.len()
+            && self.files.iter().all(|(key, a)| other.files.get(key).is_some_and(|b| {
+                a.views == b.views && a.heap == b.heap && a.interface == b.interface
+                    && a.cbvs == b.cbvs && a.srvs == b.srvs && a.srv_shift_dword == b.srv_shift_dword
+                    && a.tsrvs == b.tsrvs && a.tsrv_shift_dword == b.tsrv_shift_dword && a.tuavs == b.tuavs
+            }))
+    }
+
     fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
         key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
@@ -829,7 +886,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Reinstall with Puffin-Setup.exe or extract the full puffin-win64.zip."
+             Using the translation. Restore the shader pack from the matching build of Puffin."
         );
         false
     });
@@ -1966,6 +2023,54 @@ mod tests {
         assert!(file.validate_sidecars(true).is_ok());
         file.views[0].k = 1;
         assert!(file.validate_sidecars(true).is_err());
+    }
+
+    #[test]
+    fn metal_wide_pack_checks_keys_sidecars_and_active_identity() {
+        let pack = |byte| Replacements {
+            files: [(SHADOW, test_file(byte))].into(),
+            shadow_od: OnceLock::new(),
+        };
+        let portable = pack(1);
+        let mut wide = pack(2);
+        assert!(portable.matches_layout(&wide));
+        wide.files.get_mut(&SHADOW).unwrap().tsrvs.push((1, 2, 3, 4));
+        assert!(!portable.matches_layout(&wide));
+        wide.files.get_mut(&SHADOW).unwrap().tsrvs.clear();
+        wide.files.get_mut(&SHADOW).unwrap().heap = true;
+        assert!(!portable.matches_layout(&wide));
+        wide.files.get_mut(&SHADOW).unwrap().heap = false;
+        wide.files.get_mut(&SHADOW).unwrap().interface = Some(super::Interface::default());
+        assert!(!portable.matches_layout(&wide));
+        wide.files.clear();
+        assert!(!portable.matches_layout(&wide));
+        wide.files.insert((SHADOW.0, "pixel"), test_file(2));
+        assert!(!portable.matches_layout(&wide));
+        let packs = super::Packs { portable, wide: Some(pack(2)) };
+        assert_eq!(packs.select(0).active(SHADOW, false).unwrap().bytes, [1]);
+        assert_eq!(packs.select(999_999).active(SHADOW, false).unwrap().bytes, [1]);
+        assert_eq!(packs.select(2_097_151).active(SHADOW, false).unwrap().bytes, [2]);
+        assert_ne!(packs.select(999_999).identity(false), packs.select(2_097_151).identity(false));
+    }
+
+    #[test]
+    #[ignore = "requires the Mac build's LARP_SHADER_REPLACE folder and its wide subfolder"]
+    fn metal_wide_packaged_variants_match() {
+        let dir = packaged_dir();
+        let packs = super::Packs::read(&dir, true).unwrap();
+        let wide = packs.wide.as_ref().expect("complete, matching wide replacements");
+        // Both directories could contain identical damage. Also check
+        // every non-retired DXIL against Puffin's bundled ABI and digest.
+        for (path, pack) in [(dir.clone(), &packs.portable), (dir.join("wide"), wide)] {
+            let files = std::fs::read_dir(&path).unwrap().flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".dxil") && !super::retired(n)))
+                .count();
+            assert!(files > 0);
+            assert_eq!(super::read(&path, true).unwrap().files.len(), files, "refused bundled shaders in {path:?}");
+            assert_eq!(pack.files.len(), files);
+        }
+        assert_ne!(wide.identity(false), packs.portable.identity(false));
+        assert!(super::Packs::read(&dir, false).unwrap().wide.is_none());
     }
 
     #[test]

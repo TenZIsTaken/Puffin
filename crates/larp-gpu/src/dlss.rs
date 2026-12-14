@@ -1,4 +1,4 @@
-//! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
+//! NGX (NVIDIA DLSS or Apple's MetalFX bridge), AMD FSR or XeSS in place of the title's FidelityFX upscaler
 //! (on by default; `LARP_UPSCALER=off` leaves the title as it is).
 //!
 //! The title calls FidelityFX through four imports of
@@ -41,6 +41,8 @@
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
+//! The MetalFX loader, capability checks and pre-exposure handling are
+//! adapted from mathiash98/vodka-macos f1fa732 (GPL-3.0-or-later).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -61,6 +63,15 @@ pub mod nr;
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+}
+
+/// The Mac runner stages the Wine builtin aliases and discovery markers
+/// before creating the device. Other Darwin backends may not implement NGX.
+pub fn metalfx_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_MACOS_METALFX").as_deref() == Ok("1")
+    })
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR, XeSS.
@@ -103,7 +114,7 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => NGX.get().is_some() && MISSING[DLSS as usize - 1].get().is_none(),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
         _ => true,
@@ -112,6 +123,7 @@ fn ready(upscaler: u32) -> bool {
 
 fn name(upscaler: u32) -> &'static str {
     match upscaler {
+        DLSS if metalfx_requested() => "MetalFX",
         DLSS => "DLSS",
         FSR => "FSR",
         XESS => "XeSS",
@@ -262,7 +274,7 @@ pub fn status() -> String {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
+            DLSS => said.push(format!("{} answers.", name(DLSS))),
             FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
             _ => {}
@@ -600,6 +612,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
+    pub(crate) metalfx_fg: bool,
     preset: u32,
     negate_jitter: bool,
     rr_available: bool,
@@ -680,9 +693,19 @@ pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
-fn load_core() -> Result<(usize, String), String> {
+/// Use only the Wine builtin for MetalFX. Keep the PC driver search
+/// independent so no other part of the renderer needs a vendor override.
+fn load_core(metalfx: bool) -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    if metalfx {
+        // SAFETY: the name is NUL terminated and the module stays loaded.
+        let module = unsafe { LoadLibraryW(wide("nvngx.dll").as_ptr()) };
+        return if module.is_null() {
+            Err("MetalFX NGX bridge nvngx.dll unavailable".into())
+        } else {
+            Ok((module as usize, "nvngx.dll (MetalFX)".into()))
+        };
+    }
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
@@ -776,6 +799,12 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
         || std::path::Path::new(DLL).is_file()
 }
 
+// GPTK 4b4 may omit NeedsUpdatedDriver for interpolation. Require the
+// feature bit itself, then reject an explicit request for a driver update.
+fn bridge_available(available: Option<i32>, needs_update: Option<i32>) -> bool {
+    available == Some(1) && needs_update.unwrap_or(0) == 0
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -783,10 +812,11 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
-    if !larp_shader::emit::host_nvidia() {
+    let metalfx = metalfx_requested();
+    if !metalfx && !larp_shader::emit::host_nvidia() {
         return Err("DLSS requires an NVIDIA adapter".to_owned());
     }
-    let (module, core) = load_core()?;
+    let (module, core) = load_core(metalfx)?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -880,11 +910,20 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
-    let rr_capable = map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
+    let metalfx_fg = metalfx && bridge_available(
+        map.get_i32(c"FrameGeneration.Available"),
+        map.get_i32(c"FrameGeneration.NeedsUpdatedDriver"),
+    );
+    let rr_capable = !metalfx && map.get_i32(c"SuperSamplingDenoising.Available") == Some(1);
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     drop(held);
+    if metalfx && !bridge_available(available, old_driver) {
+        return Err(format!(
+            "MetalFX bridge unavailable (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}, NeedsUpdatedDriver {old_driver:?})"
+        ));
+    }
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
     }
@@ -907,10 +946,14 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
+        metalfx_fg,
         preset,
         negate_jitter,
         rr_available,
     });
+    if metalfx {
+        return Ok(format!("NGX core {core}, interpolation advertised={metalfx_fg}, parameter maps with {}", layout.name));
+    }
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
@@ -974,6 +1017,8 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    metalfx_failures: AtomicU32,
+    metalfx_evaluated: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1126,6 +1171,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        metalfx_failures: AtomicU32::new(0),
+        metalfx_evaluated: AtomicU64::new(0),
         fsr,
         xess,
     };
@@ -1265,8 +1312,25 @@ fn once_failed(what: &str, result: u32) {
         tracing::error!(
             what,
             result = format_args!("{result:#x}"),
-            "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
+            "{}: a call failed; the title's upscaled picture is not written (said once; counted)", name(DLSS)
         );
+    }
+}
+
+// The game supplies pre-exposed color. Enabling bridge auto-exposure as
+// well can produce black frames, including when the exposure texture is absent.
+fn auto_exposure(metalfx: bool, flags: u32, exposure_given: bool) -> bool {
+    !metalfx && (flags & FFX_AUTO_EXPOSURE != 0 || !exposure_given)
+}
+
+/// Consecutive failures only: an isolated missed frame at a camera change
+/// need not disable the bridge for an entire session.
+fn metalfx_fallback_due(failures: &AtomicU32, success: bool) -> bool {
+    if success {
+        failures.store(0, Relaxed);
+        false
+    } else {
+        failures.fetch_add(1, Relaxed) == 2
     }
 }
 
@@ -1396,7 +1460,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
-        "DLSS: feature made"
+        "{}: feature made", name(DLSS)
     );
     Some(Feature {
         handle: handle as usize,
@@ -1775,7 +1839,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 } else if ctx.xess.is_some() {
                     "XeSS"
                 } else {
-                    "DLSS"
+                    name(DLSS)
                 },
                 "upscaler: the title's first upscaler dispatch"
             );
@@ -1848,6 +1912,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let metalfx = metalfx_requested();
     let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
@@ -1891,7 +1956,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let auto_exposure = auto_exposure(metalfx, ctx.flags, exposure.is_some());
         let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
         let request = feature_request(crate::console::current(), native_output, ctx.max_render, render, upscale, auto_exposure);
         let hdr = ctx.flags & FFX_HDR != 0;
@@ -2002,12 +2067,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if let Some(reset) = evaluated_reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
-            if dispatch == 1 {
+            let first = if metalfx {
+                ctx.metalfx_evaluated.fetch_add(1, Relaxed) == 0
+            } else {
+                dispatch == 1
+            };
+            if first {
                 tracing::info!(
                     input = format_args!("{}x{}", render[0], render[1]),
                     output = format_args!("{}x{}", upscale[0], upscale[1]),
                     perf_quality = request.quality,
-                    "DLSS: first frame evaluated"
+                    "{}: first frame evaluated", if metalfx { "MetalFX upscale" } else { "DLSS" }
                 );
             }
             if let Some((src, strength, mode)) = sharpen_src {
@@ -2044,6 +2114,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 "DLSS: a dispatch recorded nothing; the list the title named has no host list, and the output keeps \
                  what it had (said once; counted)"
             );
+        }
+    }
+    if metalfx && metalfx_fallback_due(&ctx.metalfx_failures, evaluated_reset.is_some()) {
+        // Retire the context at the title's normal render-thread reset.
+        // Never change TAKEN or the live target sizes on a recording thread.
+        if live() {
+            missing(DLSS, "repeated MetalFX upscaling failures");
+            tracing::warn!("MetalFX upscale: switching to TAAU at the next title reset");
+        } else {
+            tracing::error!("MetalFX upscale: repeated failures with no live reset hook. Restart with TAAU.");
         }
     }
     if evaluated_reset.is_some() {
@@ -2104,6 +2184,33 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn metalfx_bridge_requires_explicit_capability_and_allows_optional_driver_flag() {
+        assert!(super::bridge_available(Some(1), None));
+        assert!(super::bridge_available(Some(1), Some(0)));
+        assert!(!super::bridge_available(Some(1), Some(1)));
+        assert!(!super::bridge_available(None, Some(0)));
+        assert!(!super::bridge_available(Some(0), None));
+    }
+
+    #[test]
+    fn metalfx_pre_exposed_color_skips_auto_exposure_only_on_the_bridge() {
+        for flags in [0, super::FFX_AUTO_EXPOSURE] {
+            for given in [false, true] {
+                assert!(!super::auto_exposure(true, flags, given));
+                assert_eq!(super::auto_exposure(false, flags, given), flags != 0 || !given);
+            }
+        }
+    }
+
+    #[test]
+    fn metalfx_fallback_waits_for_consecutive_failures_and_signals_once() {
+        let failures = super::AtomicU32::new(0);
+        let trigger = [false, false, true, false, false, false, false]
+            .map(|ok| super::metalfx_fallback_due(&failures, ok));
+        assert_eq!(trigger, [false, false, false, false, false, true, false]);
+    }
 
     #[test]
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {

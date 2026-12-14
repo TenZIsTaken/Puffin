@@ -43,7 +43,18 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    patch(original.to_vec(), info)
+}
+
+/// Like [`prepare`], reusing the file buffer when the caller owns it.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    patch(original, info)
+}
+
+fn patch(mut bytes: Vec<u8>, info: ImageInfo) -> Result<PreparedImage, PrepareError> {
+    // Build selection and the cache name depend on the unmodified image.
+    let original_hash = blake3::hash(&bytes);
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -111,7 +122,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -229,6 +240,21 @@ mod tests {
             put(&mut b, DATA + 8 + 2 * i, &entry.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn startup_image_reuses_input_and_preserves_original_identity() {
+        let original = image(0x1000, 0x1000, &[0xa010, 0xa018]);
+        let hash = blake3::hash(&original);
+        let borrowed = prepare(&original).unwrap();
+        let allocation = original.as_ptr();
+        let owned = prepare_owned(original).unwrap();
+        assert_eq!(owned.bytes.as_ptr(), allocation);
+        assert_eq!(owned.bytes, borrowed.bytes);
+        assert_eq!(owned.original_hash, hash);
+        assert_eq!(owned.file_name(), borrowed.file_name());
+        assert_eq!(layout::read_u64(&owned.bytes, 0x418), Some(0));
+        assert_eq!(owned.info.tls.unwrap().callbacks_va, IMAGE_BASE + 0x2100);
     }
 
     #[test]

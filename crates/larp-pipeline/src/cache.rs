@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -38,27 +40,83 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    dxil: Option<Arc<DxilFallback>>,
+}
+
+/// Another Mac mode or backend's existing DXIL translations. Never open this
+/// as a writable cache. The shader reader still verifies the key and entry.
+#[derive(Debug)]
+struct DxilFallback {
+    root: PathBuf,
+    candidates: AtomicU64,
+}
+
+impl DxilFallback {
+    fn existing(primary: &Path, root: PathBuf) -> Option<Arc<Self>> {
+        if !primary.ends_with("shaders")
+            || !root.ends_with("shaders")
+            || !root.is_absolute()
+            || !root.is_dir()
+            || larp_core::ensure_outside_repo(&root).is_err()
+            || root.canonicalize().ok()? == primary.canonicalize().ok()?
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            root,
+            candidates: AtomicU64::new(0),
+        }))
+    }
 }
 
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
-        larp_core::ensure_outside_repo(&root)?;
-        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        let alternate = if larp_core::host::on_macos() {
+            std::env::var_os("LARP_MACOS_DXIL_FALLBACK").map(PathBuf::from)
+        } else {
+            None
+        };
+        Self::open_with_dxil(root.into(), alternate)
     }
 
+    fn open_with_dxil(root: PathBuf, alternate: Option<PathBuf>) -> Result<Self> {
+        larp_core::ensure_outside_repo(&root)?;
+        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let dxil = alternate.and_then(|path| DxilFallback::existing(&root, path));
+        Ok(Cache { root, dxil })
+    }
+
+    fn entry(root: &Path, hex: &str) -> PathBuf {
+        root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// A read candidate. Only a missing primary can use the optional DXIL
+    /// fallback. All writes, including repairs, go through [`Self::store`].
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let primary = Self::entry(&self.root, &hex);
+        if let Some(dxil) = &self.dxil
+            && matches!(primary.try_exists(), Ok(false))
+        {
+            let candidate = Self::entry(&dxil.root, &hex);
+            if candidate.is_file() {
+                let candidates = dxil.candidates.fetch_add(1, Ordering::Relaxed) + 1;
+                if candidates == 1 || candidates.is_multiple_of(1000) {
+                    tracing::info!(candidates, "macOS: alternate DXIL cache candidates");
+                }
+                return candidate;
+            }
+        }
+        primary
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
+        // Generic converters do not perform the GPU reader's integrity check.
+        let path = Self::entry(&self.root, &key.to_hex());
         let found = path.is_file();
         drop(looking);
         if found {
@@ -76,7 +134,7 @@ impl Cache {
     /// even on failure. Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy),
     /// GPL-3.0-or-later.
     pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
-        let path = self.path_for(key);
+        let path = Self::entry(&self.root, &key.to_hex());
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -101,7 +159,6 @@ impl Cache {
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
@@ -201,6 +258,78 @@ mod tests {
             CacheKey::new(&Reverse::new("a", 1), b"b")
         );
         assert_eq!(key.to_hex().len(), 64);
+    }
+
+    #[test]
+    fn macos_dxil_uses_the_full_key_and_repairs_only_the_primary() {
+        let scratch = Scratch::new("dxil-read");
+        let other = Cache::open_with_dxil(scratch.0.join("other/shaders"), None).unwrap();
+        let primary = scratch.0.join("current/shaders");
+        let cache = Cache::open_with_dxil(primary.clone(), Some(other.root.clone())).unwrap();
+        let key = CacheKey::for_version("shader.dxil", 2, b"translation");
+        let source = other.path_for(&key);
+        assert_eq!(cache.path_for(&key), Cache::entry(&primary, &key.to_hex()));
+        other.store(&key, b"invalid shader").unwrap();
+        assert_eq!(cache.path_for(&key), source);
+        for different in [
+            CacheKey::for_version("shader-quad-mask.dxil", 2, b"translation"),
+            CacheKey::for_version("shader.dxil", 1, b"translation"),
+            CacheKey::for_version("shader.dxil", 2, b"different translation"),
+        ] {
+            assert_eq!(cache.path_for(&different), Cache::entry(&primary, &different.to_hex()));
+        }
+        assert!(files(&primary).is_empty());
+        // The GPU reader can reject the alternate and republish locally.
+        cache.store(&key, b"new shader").unwrap();
+        let repaired = cache.path_for(&key);
+        assert!(repaired.starts_with(&primary));
+        assert_eq!(std::fs::read(repaired).unwrap(), b"new shader");
+        assert_eq!(std::fs::read(source).unwrap(), b"invalid shader");
+        assert_eq!(files(&other.root).len(), 1);
+        assert_eq!(cache.dxil.as_ref().unwrap().candidates.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn macos_dxil_does_not_redirect_generic_conversions() {
+        let scratch = Scratch::new("dxil-convert");
+        let other = Cache::open_with_dxil(scratch.0.join("other/shaders"), None).unwrap();
+        let cache =
+            Cache::open_with_dxil(scratch.0.join("current/shaders"), Some(other.root.clone()))
+                .unwrap();
+        let reverse = Reverse::new("reverse", 1);
+        let key = CacheKey::new(&reverse, b"input");
+        other.store(&key, b"unverified").unwrap();
+        let path = cache.get_or_convert(&reverse, b"input").unwrap();
+        assert!(path.starts_with(&cache.root));
+        assert_eq!(std::fs::read(path).unwrap(), b"tupni");
+        assert_eq!(std::fs::read(other.path_for(&key)).unwrap(), b"unverified");
+        assert_eq!(reverse.runs(), 1);
+    }
+
+    #[test]
+    fn macos_dxil_requires_separate_existing_shader_directories_outside_the_repo() {
+        let scratch = Scratch::new("dxil-scope");
+        let primary = scratch.0.join("current/shaders");
+        let missing = scratch.0.join("missing/shaders");
+        let alternate = scratch.0.join("other/shaders");
+        let inside = scratch.0.join("source/shaders");
+        let pipelines = scratch.0.join("pipelines");
+        std::fs::create_dir_all(&alternate).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(scratch.0.join("source").join(larp_core::policy::ROOT_MARKER), b"").unwrap();
+        std::fs::create_dir(&pipelines).unwrap();
+        for path in [
+            missing.clone(),
+            primary.clone(),
+            inside,
+            pipelines.clone(),
+            PathBuf::from("shaders"),
+        ] {
+            let cache = Cache::open_with_dxil(primary.clone(), Some(path)).unwrap();
+            assert!(cache.dxil.is_none());
+        }
+        assert!(!missing.exists());
+        assert!(Cache::open_with_dxil(pipelines, Some(alternate)).unwrap().dxil.is_none());
     }
 
     #[test]

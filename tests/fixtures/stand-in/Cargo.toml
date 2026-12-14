@@ -1,0 +1,16 @@
+# A stand-in title: a program of our own that does what a title's code does
+# to the layer (stores into watched memory, the console processor's own
+# instructions), for trying the loader and the system calls with no game
+# files (`./start-macos.sh smoke`, docs/macos.md). Not a member of the
+# workspace: it is built for the Windows target only, into `target/fixtures`.
+[package]
+name = "stand-in"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

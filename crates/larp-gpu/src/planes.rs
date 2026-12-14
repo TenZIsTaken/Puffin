@@ -72,6 +72,15 @@ float4 texel(Corner c) : SV_Target {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
+const DESPECKLE: &str = include_str!("planes/despeckle.hlsl");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Copy,
+    Blend,
+    Despeckle,
+}
+
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
@@ -82,7 +91,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Mode, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -123,11 +132,7 @@ impl Pass {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: 0,
-                        Num32BitValues: 2,
-                    },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
@@ -178,32 +183,44 @@ impl Pass {
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// Prepare the pipeline before transitioning either resource so failed
+    /// setup can always fall back to an ordinary copy.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, mode)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, mode) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, ?mode, "present planes: draw pipeline unavailable");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, mode, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        mode: Mode,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
-        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let ps = if mode == Mode::Despeckle {
+            crate::host::compile(DESPECKLE, s!("clean"), s!("ps_5_1"))?
+        } else {
+            crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?
+        };
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: blend.into(),
+            BlendEnable: (mode == Mode::Blend).into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -241,6 +258,47 @@ impl Pass {
     }
 }
 
+pub(crate) struct ScenePass(&'static Pass, ID3D12PipelineState);
+
+fn can_sample_sdr(desc: &D3D12_RESOURCE_DESC) -> bool {
+    matches!(desc.Format.0, 27 | 28 | 87 | 90)
+        && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+}
+
+pub(crate) fn scene_pass(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, format: DXGI_FORMAT) -> Option<ScenePass> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::host::on_macos() && std::env::var("LARP_MACOS_DESPECKLE").as_deref() == Ok("1"))
+        || crate::hdr::hdr_active()
+        || !can_sample_sdr(desc)
+    {
+        return None;
+    }
+    let pass = pass(device)?;
+    let pipeline = pass.pipeline(device, format, Mode::Despeckle)?;
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!("macOS: filtering isolated dark speckles on the SDR scene before HUD composition")
+    });
+    Some(ScenePass(pass, pipeline))
+}
+
+impl ScenePass {
+    pub(crate) fn record(
+        &self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        size: [u32; 2],
+        scene: &ID3D12Resource,
+        format: DXGI_FORMAT,
+    ) {
+        draw(self.0, &self.1, host, list, back, size, scene, format, false);
+    }
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
 /// `plane` readable by pixel shaders and viewed as `viewed`; blended over
@@ -258,7 +316,23 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let mode = if blend { Mode::Blend } else { Mode::Copy };
+    let Some(pipeline) = pass.pipeline(&host.device, format, mode) else { return false };
+    draw(pass, &pipeline, host, list, back, size, plane, viewed, blend);
+    true
+}
+
+fn draw(
+    pass: &Pass,
+    pipeline: &ID3D12PipelineState,
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) {
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -278,10 +352,16 @@ pub(crate) fn record(
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
+        list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let flags: u32 = if hdr && blend {
+            2
+        } else if hdr {
+            1
+        } else {
+            0
+        };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
@@ -297,5 +377,4 @@ pub(crate) fn record(
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
-    true
 }

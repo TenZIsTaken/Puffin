@@ -946,6 +946,26 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+// The Mac runner uses the NGX slot to reach Apple's bridge. Present the
+// actual provider in F10 while keeping the environment and file keys intact.
+fn fixed_label(metalfx: bool, target: Target, text: &str, value: f64) -> &str {
+    match (metalfx, target, value) {
+        (true, Target::Upscaler | Target::FrameGenerator, 1.0) => "MetalFX",
+        (true, Target::FrameGeneration, 1.0) => "2x",
+        _ => text,
+    }
+}
+
+fn metalfx_about(target: Target) -> Option<&'static str> {
+    match target {
+        Target::Upscaler => Some("MetalFX temporal upscaling uses the scene, motion and depth. The game can fall back to its own temporal upscaler."),
+        Target::UpscalerScale => Some("Fraction of the output width and height rendered by the game. At 1080p output, Quality renders at 720p."),
+        Target::FrameGenerator | Target::FrameGeneration => Some("MetalFX 2x uses Metal 4 to interpolate between real frames. The game still runs at its original frame rate."),
+        Target::RayReconstruction => Some("Ray reconstruction is unavailable on this MetalFX path."),
+        _ => None,
+    }
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
@@ -955,6 +975,7 @@ fn show(s: &mut State) {
         return;
     }
     let list = on_page(s, page);
+    let metalfx = larp_gpu::dlss::metalfx_requested();
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
@@ -989,8 +1010,8 @@ fn show(s: &mut State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+            (Some((text, value)), _) => {
+                spans.push(span(VALUE_AT, fixed_label(metalfx, opt.def.target, text, *value), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             }
             (None, Some(e)) => {
@@ -1019,7 +1040,10 @@ fn show(s: &mut State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| {
+        let about = if metalfx { metalfx_about(o.def.target).unwrap_or(o.def.about) } else { o.def.about };
+        wrap(about, (COLUMNS - 2) as usize)
+    });
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -1029,7 +1053,9 @@ fn show(s: &mut State) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                if o.def.target == Target::UpscalerScale {
+                if o.def.target == Target::UpscalerScale
+                    || (metalfx && matches!(o.def.target, Target::Upscaler | Target::FrameGeneration | Target::FrameGenerator))
+                {
                     super::ours_status(o.def.target)
                 } else {
                     String::new()
@@ -1087,6 +1113,20 @@ fn show(s: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn metalfx_labels_keep_original_desktop_values_and_fit_help_area() {
+        use super::{ABOUT_ROWS, COLUMNS, Target, fixed_label, metalfx_about, wrap};
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            assert_eq!(fixed_label(true, target, "dlss", 1.0), "MetalFX");
+            assert_eq!(fixed_label(false, target, "dlss", 1.0), "dlss");
+            assert_eq!(fixed_label(true, target, "off", 0.0), "off");
+        }
+        for target in [Target::Upscaler, Target::UpscalerScale, Target::FrameGeneration, Target::FrameGenerator, Target::RayReconstruction] {
+            let text = metalfx_about(target).unwrap();
+            assert!(wrap(text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+        }
+    }
+
     use super::*;
 
     fn open_menu() -> State {

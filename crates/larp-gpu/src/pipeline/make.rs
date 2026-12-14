@@ -38,7 +38,18 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod metal_late;
+mod metal_prepare;
+mod metal_preload;
 mod prebind;
+
+pub use metal_prepare::prepare_ranked;
+
+pub(super) fn trace_hints() -> bool {
+    hints::trace()
+}
+mod hints;
+pub(super) use hints::hint;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -50,6 +61,8 @@ const TIER_NO_DEPTH_SHADOW: u8 = 2;
 const TIER_NO_DEPTH_OTHER: u8 = 3;
 /// Optional predictions are never counted as prior draws.
 const TIER_PREDICTED: u8 = 4;
+/// Bounded Mac follow-up batch, including quad variants in drawn-only mode.
+const TIER_METAL_PREDICTED: u8 = 5;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -123,6 +136,7 @@ const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     match (mode, tier) {
         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
+        (_, TIER_METAL_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
@@ -359,13 +373,18 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_METAL_PREDICTED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    /// A deferred draw can give a worker a head start without recording an
+    /// actual use in `asked` or in the disk histories. Rare, so keep timing
+    /// details out of the tens of thousands of unrequested permutations.
+    hint: OnceLock<Box<hints::Hint>>,
+    make_us: AtomicU32,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -419,6 +438,8 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            hint: OnceLock::new(),
+            make_us: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -440,6 +461,8 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            hint: OnceLock::new(),
+            make_us: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -490,6 +513,10 @@ impl Pending {
         }
     }
 
+    fn requested_or_hinted(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) != u64::MAX || self.hint.get().is_some()
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -501,6 +528,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let began = hints::trace().then(Instant::now);
         let host = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
                 tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
@@ -537,7 +565,7 @@ impl Pending {
             return;
         }
         let is_compute = self.computes();
-        let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !is_compute && !keep_preload && !self.requested_or_hinted();
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
@@ -591,17 +619,7 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && is_compute;
-        let keep = made.is_none() || compute || keep_preload || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                #[cfg(feature = "diagnostics")]
-                self.evidence.make_kind.store(DropEvidence::UNDECIDED, Ordering::Relaxed);
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
-        };
+        let keep = made.is_none() || compute || keep_preload || !self.release_if_unasked();
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
@@ -616,6 +634,9 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if let Some(began) = began {
+                self.make_us.store(u32::try_from(began.elapsed().as_micros()).unwrap_or(u32::MAX), Ordering::Relaxed);
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -694,15 +715,16 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
-    /// Releases a passed-over warming pipeline if no draw asked for it
-    /// meanwhile; returns `true` when released.
+    /// Keep a warming result if a hint or a draw arrived, even if the
+    /// worker had already decided to pass over a blob. A later hint will
+    /// see NOT_QUEUED and requeue it under this same lock.
     fn release_if_unasked(&self) -> bool {
         self.release_unasked(true)
     }
 
     fn release_unasked(&self, warmed: bool) -> bool {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+        let asked = self.requested_or_hinted();
         if !asked {
             #[cfg(feature = "diagnostics")]
             self.evidence.make_kind.store(DropEvidence::UNDECIDED, Ordering::Relaxed);
@@ -814,9 +836,8 @@ fn forget_described() {
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
+/// container holds it (diagnostics and Mac loading hints).
+pub(super) fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
     let start = container[..end]
@@ -946,6 +967,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                if p.hint.get().is_some() && hints::trace() {
+                    hints::report(p, frame, Instant::now(), true);
+                }
+                if p.preload_tier() == TIER_METAL_PREDICTED && made.is_some() {
+                    metal_preload::hit(p.base.is_some());
+                }
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
                 }
@@ -958,9 +985,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
@@ -971,6 +998,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
+    let started = (first && hints::trace()).then(Instant::now);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -989,6 +1017,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let result = p.made.get();
+    if let Some(started) = started {
+        hints::report(p, frame, started, false);
+    }
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
         // A queue snapshot cannot distinguish a missing base draw from a
@@ -1524,7 +1555,33 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    intern(shared.get_or_insert_with(HashMap::new), p)
+}
+
+fn intern(shared: &mut HashMap<String, Arc<Pending>>, p: Pending) -> Arc<Pending> {
+    shared.entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// Only initialize the per-object quad slot while holding SHARED. Thus a
+/// recording thread can skip a busy map *or* an in-progress initialization
+/// with one try_lock. Replay always resolves the same shared Pending.
+pub(super) fn quad<'a>(
+    base: &Arc<Pending>,
+    slot: &'a OnceLock<Arc<Pending>>,
+    speculative: bool,
+) -> Option<&'a Arc<Pending>> {
+    if let Some(p) = slot.get() {
+        return Some(p);
+    }
+    let mut shared = if speculative {
+        if WORKER_POOL.get() != Some(&true) || matches!(base.made.get(), Some(None)) || base.computes() {
+            return None;
+        }
+        SHARED.try_lock().ok()?
+    } else {
+        SHARED.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    Some(slot.get_or_init(|| intern(shared.get_or_insert_with(HashMap::new), Pending::quad_of(base))))
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1702,15 +1759,26 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    // Handle a mask-only history exactly as the cache reader does, even
+    // when the title creates the base before the reader gets to it.
+    let (drawn, mask) = if p.computes() {
+        (false, false)
+    } else if lazy {
+        drawn_history(p.key(), prior_draws(), prior_quads())
+    } else {
+        (prior_draws().contains(p.key()), false)
+    };
+    if drawn {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
+    } else if metal_late::ACTIVE.load(Ordering::Relaxed) {
+        metal_late::consider(&p);
     }
-    if lazy && !p.computes() && prior_quads().contains(p.key()) {
+    if mask {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
@@ -1814,9 +1882,16 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         // Lazy creation alone cannot prepare it before the immediate draw.
         // Filter before resolving shaders so unused permutations retain
         // neither a container nor a shared Pending for the entire session.
+        let mut extra = metal_preload::Plan::default();
         let mut containers = if lazy {
-            let history = replay_drawn.then_some((drawn_keys, with_variant));
-            select_lazy(&mut list, history, &siblings, predict && plan.cuts);
+            // The Mac ranker admits a separate bounded batch. Preserve the
+            // explicit cut and sibling experiments without double admission.
+            if replay_drawn && !predict && larp_core::host::on_macos() {
+                extra = metal_preload::filter(&mut list, drawn_keys, with_variant);
+            } else {
+                let history = replay_drawn.then_some((drawn_keys, with_variant));
+                select_lazy(&mut list, history, &siblings, predict && plan.cuts);
+            }
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
         } else {
@@ -1887,9 +1962,13 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         };
         if lazy {
             for p in resolved {
-                let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
-                enqueue(p, variant);
+                let (known, variant) = drawn_history(p.key(), drawn_keys, with_variant);
+                if known || predict {
+                    enqueue(p, variant);
+                }
             }
+            drop(containers);
+            extra.run();
         } else if with_variant.is_empty() {
             resolved.for_each(|p| enqueue(p, false));
         } else {
@@ -2030,6 +2109,7 @@ pub fn wait_until_all_made() {
     super::shed_dxil();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
+    metal_late::after_phases();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = held_ms,
@@ -2371,6 +2451,8 @@ struct Queue {
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Speculative requests not yet confirmed by actual replay.
+    unconfirmed: Vec<std::sync::Weak<Pending>>,
     /// Shaders whose first pipeline is still being made, and by which
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
@@ -2395,6 +2477,7 @@ impl Queue {
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            unconfirmed: Vec::new(),
             compiling: Vec::new(),
             bulk_limit: BulkLimit::Full,
             recovery: None,
@@ -2549,7 +2632,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER | TIER_PREDICTED => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_METAL_PREDICTED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
@@ -2701,6 +2784,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    enqueue(&mut queue, p, priority);
+}
+
+fn enqueue(queue: &mut Queue, p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -2732,6 +2819,11 @@ fn in_world_worker_cap() -> usize {
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
+        // Extra Metal workers wait for the second loading batch. Do not let
+        // a first-use request wake them past the shared-memory budget.
+        if larp_core::host::on_macos() {
+            return in_world_worker_cap();
+        }
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
         (logical / 3).clamp(2, 3).max(in_world_worker_cap())
     })
@@ -2755,7 +2847,16 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
         let bulk = bulk_building();
         let mut headroom = None;
         let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
-        if bulk && queue.pause_for_memory(worker, &mut sample) {
+        let previous = queue.bulk_limit;
+        let pause = bulk && queue.pause_for_memory(worker, &mut sample);
+        if previous == BulkLimit::Full && queue.bulk_limit != BulkLimit::Full && larp_core::host::on_macos() {
+            // Release linked shader pairs once at the pressure transition, outside the worker lock.
+            drop(queue);
+            super::mesh_prune::clear_link_cache();
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if pause {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -2960,6 +3061,16 @@ struct WorkerPlan {
     spawn: usize,
 }
 
+impl WorkerPlan {
+    // Adapted from vodka-macos f1fa732. Lazy startup can empty the first
+    // queue before the larger render-phase batch arrives. Keep the fitted
+    // workers parked across that gap. Work::for_worker limits gameplay,
+    // and set_worker_phase wakes the parked workers for the second batch.
+    fn retain_for_metal(self) -> Self {
+        Self { steady: self.initial, ..self }
+    }
+}
+
 fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
@@ -3003,6 +3114,7 @@ fn worker_count() -> WorkerPlan {
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let plan = if larp_core::host::on_macos() { plan.retain_for_metal() } else { plan };
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3357,10 +3469,13 @@ fn sync_driver_compiler_priority(bulk: bool) {
     }
 }
 
+/// Hints only observe this after initialization. A real request still
+/// starts the pool and owns the synchronous no-worker fallback.
+static WORKER_POOL: OnceLock<bool> = OnceLock::new();
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
+    *WORKER_POOL.get_or_init(|| {
         let mut started = 0;
         // A cold, lazy run can queue its first pipeline before translation
         // or manifest loading has probed the adapter.
@@ -3446,7 +3561,13 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        // The Mac loading plan deliberately drains after every 16 jobs.
+        // Scanning every shader and probing persisted DXIL here blocks
+        // workers needed by the next batch. The startup and render-phase
+        // fences already shed once at the end of their work.
+        if !(LISTING.load(Ordering::Acquire) && larp_core::host::on_macos() && lazy_pipelines()) {
+            super::shed_dxil();
+        }
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -4120,6 +4241,25 @@ mod tests {
             let (steady, held) = fit_to_free_ram((12, 16), Some(avail));
             assert!(held >= steady, "{avail}");
         }
+    }
+
+    #[test]
+    fn metal_workers_park_then_resume_for_render_phases() {
+        let plan = worker_plan(12, Some(15), Some(4), false, None, Some(1), false);
+        assert_eq!(plan.steady, 1);
+        let mac = plan.retain_for_metal();
+        assert_eq!(mac.spawn, 4);
+        let mut queue = Queue::new();
+        queue.end_phase(false);
+        for worker in 0..mac.spawn {
+            assert!(!queue.retire_worker(worker, &mac, false));
+            let between = Work::for_worker(worker, 1, 1, false);
+            assert!(between == if worker == 0 { Work::Any } else { Work::Parked });
+            assert!(Work::for_worker(worker, 1, 1, true) == Work::Any);
+        }
+        // Threads above the fitted memory limit must still retire.
+        let reserve = WorkerPlan { steady: 1, initial: 2, spawn: 4 }.retain_for_metal();
+        assert!(queue.retire_worker(2, &reserve, false));
     }
 
     #[test]

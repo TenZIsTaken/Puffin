@@ -300,7 +300,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals the elastic budget cannot absorb or below the card's
-/// [pressure floor](Figures::pressure_floor). Down one after a calm of
+/// [pressure floor](Figures::pressure_floor), with extra grace for
+/// short Mac pressure spikes. Down one after a calm of
 /// [`LOWER_FRAMES`] frames (no refusals, the pool under nine tenths of its
 /// budget, pressure above the card's floor), the calm
 /// asked for doubling each time a lowering is undone soon after
@@ -336,6 +337,10 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+// A brief overlap between two sets of streamed assets can otherwise
+// lower detail ahead of the camera for at least 450 frames. On Mac wait
+// longer before thinning the middle band if the minimum margin is intact.
+const MAC_MIDDLE_FRAMES: u32 = 48;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -351,7 +356,7 @@ impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
     /// Steps by one frame's figures; the new level if it changed.
-    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+    fn step(&mut self, s: Sample, middle_grace: bool) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // Use the same floor for raising and recovery. A return to the
         // margin allows levels 4 and 3 to unwind while still holding 2.
@@ -359,7 +364,11 @@ impl Pressure {
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES {
+            // Count all hot frames together. A refusal or loss of headroom
+            // shortens the wait immediately, without restarting the counter.
+            let delay = middle_grace && self.level == 1 && s.refused == 0 && s.pool_milli < 900;
+            let threshold = if delay { MAC_MIDDLE_FRAMES } else { RAISE_FRAMES };
+            if self.hot >= threshold {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -449,6 +458,10 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+fn mac_middle_grace(macos: bool, card: Option<Figures>, refused: u64) -> bool {
+    macos && refused == 0 && card.is_some_and(|f| f.budget.saturating_sub(f.used) >= MARGIN_LEAST)
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -470,7 +483,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+    let grace = mac_middle_grace(larp_core::host::on_macos(), card, refused);
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }, grace) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -480,6 +494,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             shortage,
             card_over = card_floor != 0,
             card_over_budget = card_floor == MOST_PRESSURE,
+            card_mb = card.map(|f| f.used >> 20),
+            headroom_mb = card.map(|f| f.budget.saturating_sub(f.used) >> 20),
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -550,6 +566,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    crate::streamed::reclaim_summary();
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
@@ -859,7 +876,43 @@ mod tests {
     const OVER_TARGET: Sample = Sample { card_floor: CARD_OVER_MOST, ..CALM };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
-        (0..frames).filter_map(|_| p.step(s)).collect()
+        (0..frames).filter_map(|_| p.step(s, false)).collect()
+    }
+
+    #[test]
+    fn mac_middle_band_ignores_short_spikes_but_reacts_to_sustained_pressure() {
+        let mut p = Pressure::default();
+        let over = Sample { refused: 0, pool_milli: 700, card_floor: CARD_OVER_MOST };
+        let step = |p: &mut Pressure, frames| (0..frames).filter_map(|_| p.step(over, true)).collect::<Vec<_>>();
+        assert_eq!(step(&mut p, RAISE_FRAMES), [1]);
+        assert!(step(&mut p, MAC_MIDDLE_FRAMES - 1).is_empty());
+        assert_eq!(p.step(CALM, true), None);
+        assert!(step(&mut p, MAC_MIDDLE_FRAMES - 1).is_empty());
+        assert_eq!(step(&mut p, 1), [2]);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+    }
+
+    #[test]
+    fn mac_middle_band_never_delays_low_headroom_or_a_refusal() {
+        let f = Figures { budget: 7168 << 20, system: 16 * GIB, used: 6968 << 20 };
+        assert!(f.used > f.target() && mac_middle_grace(true, Some(f), 0));
+        assert!(!mac_middle_grace(false, Some(f), 0));
+        assert!(!mac_middle_grace(true, None, 0));
+        assert!(!mac_middle_grace(true, Some(f), 1));
+        for used in [f.budget - MARGIN_LEAST + 1, f.budget + 1] {
+            assert!(!mac_middle_grace(true, Some(Figures { used, ..f }), 0));
+        }
+        let over = Sample { refused: 0, pool_milli: 700, card_floor: CARD_OVER_MOST };
+        let mut p = Pressure::default();
+        for _ in 0..RAISE_FRAMES * 2 {
+            p.step(over, true);
+        }
+        assert_eq!(p.level, 1);
+        let mut full = p;
+        let mut failed = p;
+        assert_eq!(p.step(over, false), Some(2));
+        assert_eq!(full.step(Sample { pool_milli: 900, ..over }, true), Some(2));
+        assert_eq!(failed.step(Sample { refused: 1, ..over }, true), Some(2));
     }
 
     #[test]
@@ -896,7 +949,7 @@ mod tests {
         for _ in 0..RAISE_FRAMES * MOST_PRESSURE {
             let next = budget + (32 << 20);
             let refused = shortage(102, 0, budget, Some(next));
-            assert_eq!(p.step(Sample { refused, ..PRESSED }), None);
+            assert_eq!(p.step(Sample { refused, ..PRESSED }, false), None);
             budget = next;
         }
         assert_eq!(p.level, 0);
@@ -1002,7 +1055,7 @@ mod tests {
             let mut p = Pressure::default();
             for level in 1..=4 {
                 assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
-                assert_eq!(p.step(over), Some(level));
+                assert_eq!(p.step(over, false), Some(level));
             }
             assert!(run(&mut p, over, 10_000).is_empty());
             let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
@@ -1018,16 +1071,16 @@ mod tests {
         let over = Sample { card_floor: MOST_PRESSURE, ..CALM };
         for _ in 0..10 {
             assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
-            assert_eq!(p.step(OVER_TARGET), None);
+            assert_eq!(p.step(OVER_TARGET, false), None);
         }
         assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
-        assert_eq!(p.step(over), None);
+        assert_eq!(p.step(over, false), None);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
-        assert_eq!(p.step(OVER_TARGET), Some(3));
+        assert_eq!(p.step(OVER_TARGET, false), Some(3));
         assert_eq!(run(&mut p, over, RAISE_FRAMES), [4]);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2 - 1).is_empty());
-        assert_eq!(p.step(OVER_TARGET), Some(3));
+        assert_eq!(p.step(OVER_TARGET, false), Some(3));
     }
 
     #[test]

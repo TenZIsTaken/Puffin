@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod metal_interpolation;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.

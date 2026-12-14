@@ -79,7 +79,7 @@ static BUILD_ID: &str = concat!("PUFFIN-BUILD-ID:", env!("PUFFIN_BUILD_ID"), ";"
 #[command(
     name = "puffin",
     version,
-    about = "Puffin — Run an Xbox Series title natively on Windows"
+    about = "Puffin — Run an Xbox Series title on Windows, Linux or macOS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -192,6 +192,18 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Warm exact graphics states from local creation history without running the title.
+    PreparePipelines {
+        /// Directory used to read the title's screen-effect settings.
+        game: PathBuf,
+        /// Experimental. Only warm compatible dual-source blend variants of observed graphics states.
+        #[arg(long)]
+        dual_source: bool,
+        #[arg(long, default_value_t = 2048)]
+        limit: usize,
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -250,6 +262,9 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    if larp_core::host::on_macos() {
+        tracing::info!(host = %larp_core::host::describe(), "Mac runtime");
+    }
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(
@@ -314,6 +329,10 @@ fn main() -> Result<()> {
                 larp_loader::report_unhandled_crashes();
             }
             translate::run(paths, validate, pipelines, list, jobs)
+        }
+        Command::PreparePipelines { game, limit, jobs, dual_source } => {
+            larp_loader::report_unhandled_crashes();
+            translate::prepare_pipelines(game, limit, jobs, dual_source)
         }
         Command::PrepareShaders {
             paths,
@@ -381,6 +400,19 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn prepare_pipelines_accepts_the_mac_runner_arguments() {
+        let cli = Cli::try_parse_from([
+            "puffin", "prepare-pipelines", "game", "--jobs", "3", "--limit", "25", "--dual-source",
+        ])
+        .unwrap();
+        let Command::PreparePipelines { game, limit, jobs, dual_source } = cli.command else {
+            panic!("expected ranked pipeline preparation");
+        };
+        assert_eq!(game, PathBuf::from("game"));
+        assert_eq!((jobs, limit, dual_source), (3, 25, true));
+    }
 
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {

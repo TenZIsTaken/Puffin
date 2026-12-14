@@ -4099,16 +4099,16 @@ impl State {
         {
             return class;
         }
-        let class = Self::quad_class_of(mask, p);
+        let class = Self::quad_class_of(mask, p.samples, p.sample_mask);
         self.quad_classed = Some((key, class));
         class
     }
 
-    fn quad_class_of(mask: u64, p: &HostPipeline) -> Quad {
+    fn quad_class_of(mask: u64, samples: u32, sample_mask: u32) -> Quad {
         // Only the target's samples count: bit 0 alone for one sample.
-        let all = if p.samples >= 16 { 0xffff } else { (1u32 << p.samples) - 1 };
+        let all = if samples >= 16 { 0xffff } else { (1u32 << samples) - 1 };
         let fields = [0, 1, 2, 3].map(|i| (mask >> (16 * i)) as u32 & all);
-        if fields.iter().all(|&f| f == p.sample_mask & all) {
+        if fields.iter().all(|&f| f == sample_mask & all) {
             return Quad::Whole;
         }
         let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
@@ -6201,6 +6201,10 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        // Order the entire dispatch, including all parts, before any reads.
+        if crate::pipeline::orders_histogram(self.pipeline as This) {
+            crate::barriers::after_histogram_clear(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -10399,6 +10403,9 @@ impl State {
                 )
             }
         }
+        if exec_kind == DISPATCH && crate::pipeline::orders_histogram(self.pipeline as This) {
+            crate::barriers::after_histogram_clear(list);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -11152,6 +11159,22 @@ enum IndexedDraw<P> {
 
 fn skip_masked_draw(class: Quad, first_stage_stores: impl FnOnce() -> bool) -> bool {
     matches!(class, Quad::Pixels(0, _)) && !first_stage_stores()
+}
+
+/// Use replay's exact sample rules even before the host PSO exists.
+/// Leave fully masked draws to replay: only it knows about stage stores.
+pub(crate) fn hint_quad_variant(mask: u64, samples: u32, sample_mask: u32) -> bool {
+    matches!(State::quad_class_of(mask, samples, sample_mask), Quad::Pixels(bits, _) if bits != 0)
+}
+
+#[test]
+fn pso_hint_only_for_visible_mask_variants() {
+    assert!(!hint_quad_variant(u64::MAX, 1, u32::MAX));
+    assert!(!hint_quad_variant(0xfffe_fffe_fffe_fffe, 1, u32::MAX));
+    assert!(!hint_quad_variant(0x0003_0003_0003_0003, 4, 3));
+    assert!(hint_quad_variant(0x0001_0000_0000_0001, 1, u32::MAX));
+    assert!(hint_quad_variant(0x0003_0003_0003_0003, 4, u32::MAX));
+    assert!(hint_quad_variant(u64::MAX, 16, 1));
 }
 
 /// Peeking alone never queues a lazy pipeline. Request it before checking

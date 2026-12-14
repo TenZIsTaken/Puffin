@@ -426,6 +426,17 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+pub fn prepare_pipelines(game: PathBuf, limit: usize, jobs: usize, dual_source: bool) -> Result<()> {
+    anyhow::ensure!(larp_core::host::on_macos(), "Ranked preparation requires the Mac Metal backend");
+    let cfg = larp_core::Config::load()?;
+    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &[game]));
+    d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    d3d12x::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
+    larp_gpu::pipeline::prepare_ranked(limit, jobs, dual_source).map_err(anyhow::Error::msg)?;
+    check_cache_writes(larp_gpu::shader_cache::store_failures())
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;

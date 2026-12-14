@@ -66,6 +66,17 @@ impl Object {
 
 pub(crate) type This = *const Object;
 
+/// Read only the common COM interface prefix, before identifying the object.
+///
+/// # Safety
+/// `this` must point to a live, non-null COM interface.
+#[inline]
+pub(crate) unsafe fn interface_table(this: This) -> *const *const () {
+    // SAFETY: foreign interfaces need only provide this first word. Do
+    // not form a reference that assumes our refcount and bookkeeping.
+    unsafe { this.cast::<*const *const ()>().read() }
+}
+
 #[repr(transparent)]
 pub(crate) struct Table<const N: usize>(pub [*const (); N]);
 // SAFETY: function addresses only.

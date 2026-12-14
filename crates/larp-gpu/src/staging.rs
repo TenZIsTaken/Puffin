@@ -172,6 +172,13 @@ impl<B> Staging<B> {
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        self.trim_with_limit(finished, now, MAX_IDLE_ARENAS)
+    }
+
+    /// Apply a lower spare limit only after a full sweep of inactivity.
+    /// A cut clears `idle_since`, so arenas in regular rotation can survive
+    /// a quiet frame. The usual hard cap and five-second expiry still apply.
+    pub(crate) fn trim_with_limit(&mut self, finished: u64, now: u64, limit: usize) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -182,7 +189,8 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                let was_idle = arena.usage.idle_since.is_some();
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS || (was_idle && idle >= limit) {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -462,16 +470,43 @@ mod tests {
         assert!(usage.expired(12, 100 + IDLE_MS));
     }
 
+    fn make_arena(id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>) -> Option<Arena<usize>> {
+        Some(Arena {
+            buffer: id,
+            data: std::ptr::null_mut(),
+            used: ARENA,
+            usage: Usage { waiting, sent_in, idle_since },
+        })
+    }
+
+    #[test]
+    fn one_spare_limit_allows_a_full_idle_sweep_and_protects_live_uploads() {
+        let mut staging = Staging {
+            arenas: vec![
+                make_arena(0, 0, 5, None), // current
+                make_arena(1, 0, 5, None),
+                make_arena(2, 0, 5, None),
+                make_arena(3, 0, 5, None),
+                make_arena(4, 1, 5, None), // waiting for submission
+                make_arena(5, 0, 11, None), // in flight
+            ],
+            current: Some(0),
+            name: "feed upload",
+            made: |_, _| {},
+        };
+        assert!(staging.trim_with_limit(10, 0, 1).is_empty());
+        // A cut from arena 2 between sweeps resets its idle time.
+        staging.arenas[2].as_mut().unwrap().usage.idle_since = None;
+        assert_eq!(staging.trim_with_limit(10, 1_000, 1), vec![3]);
+        assert_eq!(staging.trim_with_limit(10, 2_000, 1), vec![2]);
+        assert_eq!(staging.trim_with_limit(10, IDLE_MS, 1), vec![1]);
+        for i in [0, 4, 5] {
+            assert!(staging.arenas[i].is_some());
+        }
+    }
+
     #[test]
     fn trim_evicts_excess_idle_arenas_and_pops_trailing_none() {
-        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
-            Some(Arena {
-                buffer: id,
-                data: std::ptr::null_mut(),
-                used: ARENA,
-                usage: Usage { waiting, sent_in, idle_since },
-            })
-        };
         let mut staging = Staging {
             arenas: vec![
                 None,

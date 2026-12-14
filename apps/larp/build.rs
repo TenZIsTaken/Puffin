@@ -6,9 +6,11 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
+//! `*.h` under `shaders/`). Copy the view, interface and promoted binding
+//! sidecars beside the output. A file that fails, or is misnamed,
 //! fails the build.
+//! On a Mac build host compile a matching second set in `wide/` for
+//! D3DMetal devices accepting 2,097,152 shader-visible descriptors.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -122,7 +124,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], wide: Option<&[PathBuf]>) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -143,6 +145,9 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         true
     };
     if stage(&dir, built) {
+        if let Some(wide) = wide {
+            stage(&dir.join("wide"), wide);
+        }
         let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
@@ -203,10 +208,26 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    let built = compile_pack(&files, &out, include, true);
+    // build.rs runs on the build host. The executable itself targets Windows.
+    let wide = if cfg!(target_os = "macos") {
+        let staged = repo.join("target/shader-wide-src");
+        shader_output::stage_wide_sources(&staged, &mut files).expect("stage wide shader sources");
+        newest_include(&staged, &mut include);
+        let dir = out.join("wide");
+        std::fs::create_dir_all(&dir).expect("create wide shader output folder");
+        Some(compile_pack(&files, &dir, include, false))
+    } else {
+        None
+    };
+    stage_replacements(&out, &built, wide.as_deref());
+}
+
+fn compile_pack(files: &[PathBuf], out: &Path, include: Option<SystemTime>, nvidia_od: bool) -> Vec<PathBuf> {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
-    for path in &files {
+    for path in files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -235,7 +256,7 @@ fn replacements() {
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
         }
-        if name == "191ecaed66eea3b1.compute" {
+        if nvidia_od && name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             println!("cargo:rerun-if-changed={}", dir.display());
@@ -247,5 +268,5 @@ fn replacements() {
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    built
 }

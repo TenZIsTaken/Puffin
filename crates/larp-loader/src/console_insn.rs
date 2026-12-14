@@ -293,6 +293,27 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
     }
 }
 
+/// Decode the complete zeroing loop for the Apple translator using the
+/// same decoder as the exception handler. Return its limit register and size.
+pub(crate) fn zero_loop_at(code: &[u8], at: usize) -> Option<(u8, usize)> {
+    let bytes = code.get(at..)?;
+    let decoded = classify(&bytes[..bytes.len().min(WINDOW)], at as u64);
+    match decoded.op {
+        Some(Op::ZeroLoop { limit }) if !decoded.short => {
+            Some((u8::try_from(limit).ok()?, usize::try_from(decoded.next.checked_sub(at as u64)?).ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Reference result for the Apple translator's zeroing loop tests.
+#[cfg(test)]
+pub(crate) fn zero_loop_whole(rax: u64, limit: u64) -> (u64, u32, u64) {
+    let run = zero_loop_run(rax, limit, u64::MAX);
+    assert!(!run.more);
+    (run.rax, run.flags, run.iterations)
+}
+
 /// A 64-bit general register's number in the encoding (RAX 0 to R15 15).
 fn gpr_number(reg: Register) -> Option<usize> {
     reg.is_gpr64().then(|| reg.number())

@@ -276,7 +276,7 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
 // Shared by the translation cache and the warm pipeline manifest.
 // Include the *effective* kill policy, which varies by Radeon generation
 // even when the environment is identical (vodka-rdna 48f5910).
-pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
+pub(crate) fn hash_host_settings(hash: &mut blake3::Hasher) {
     if larp_shader::emit::host_is_amd() {
         hash.update(b"amd");
         // RDNA 2 needs per-lane descriptor indices in one additional program,
@@ -287,6 +287,14 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
+    }
+    // NVIDIA graphics stages read user data at rows the driver cannot
+    // know (`larp_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // D3DMetal needs different DXIL forms even when the reported
+    // adapter features match another driver (vodka-macos f1fa732).
+    if larp_core::host::on_macos() {
+        hash.update(b"d3dmetal\0");
     }
 }
 
@@ -318,10 +326,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        hash_amd_settings(&mut hash);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash_host_settings(&mut hash);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

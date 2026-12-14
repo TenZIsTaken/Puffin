@@ -877,6 +877,28 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+// Adapted from mathiash98/vodka-macos f1fa732 and zzoko/larp-macos b7a7bef.
+// Joining adjacent live views briefly unmaps pages other title threads may
+// still read under Wine on macOS. Keep contiguous runs within a request
+// and coalesce empty placeholders on every host.
+fn join_policy(macos: bool, setting: Option<&str>) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !macos,
+    }
+}
+
+fn join_live_views() -> bool {
+    static JOIN: LazyLock<bool> = LazyLock::new(|| {
+        let macos = larp_core::host::on_macos();
+        let enabled = join_policy(macos, std::env::var("LARP_VIEW_JOIN").ok().as_deref());
+        tracing::info!(macos, enabled, "physical pages: joining live views (LARP_VIEW_JOIN)");
+        enabled
+    });
+    *JOIN
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -887,6 +909,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
+    let merge = !pages.is_null() && join_live_views();
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
@@ -921,7 +944,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
     let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
+    let (from, to) = if merge { joins(&physical, from, to) } else { (from, to) };
     let changing = larp_gpu::title_memory_remapping(from, to - from);
     unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
@@ -959,7 +982,14 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let at = base + i * PAGE;
+        let bytes = run * PAGE;
+        let mapped = if merge {
+            map_joined(&mut physical, at, bytes, first)
+        } else {
+            map(&mut physical, at, bytes, first, (at, at + bytes))
+        };
+        if let Err(error) = mapped {
             drop(changing);
             drop(physical);
             // SAFETY: report the original mapping failure after all recovery and cleanup.
@@ -1794,6 +1824,16 @@ mod low4g_tests {
 #[cfg(test)]
 mod joined_mapping_tests {
     use super::*;
+
+    #[test]
+    fn live_view_joins_default_off_only_on_macos() {
+        for macos in [false, true] {
+            assert_eq!(join_policy(macos, None), !macos);
+            assert_eq!(join_policy(macos, Some("invalid")), !macos);
+            assert!(!join_policy(macos, Some("0")));
+            assert!(join_policy(macos, Some("1")));
+        }
+    }
 
     // Only section identity is used. The static retains the inert handle
     // for the process lifetime, so even Drop makes no host calls.

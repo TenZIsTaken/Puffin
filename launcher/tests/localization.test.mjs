@@ -323,7 +323,7 @@ function requiredMessages() {
   // Native diagnostics and status messages that reach the UI without a frontend literal.
   const rules = read('../src-tauri/src/process/crash.rs').split('#[cfg(test)]')[0]
   for (const [, message] of rules.matchAll(/"([A-Z][^"\n]+\.)"/g)) required.add(message)
-  const nativeSources = ['main', 'process', 'process/diagnose', 'runtimes', 'pcsetup', 'pcsetup/shaders',
+  const nativeSources = ['main', 'desktop', 'process', 'process/diagnose', 'runtimes', 'pcsetup', 'pcsetup/shaders',
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [

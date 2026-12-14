@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [{
+      "label": "main",
+      "create": false,
+      "url": "mac.html",
+      "title": "Puffin",
+      "decorations": true,
+      "width": 980,
+      "height": 680,
+      "minWidth": 800,
+      "minHeight": 560,
+      "backgroundColor": "#0c0b0a"
+    }]
+  },
+  "bundle": { "icon": ["icons/icon.png", "icons/icon.icns"] }
+}

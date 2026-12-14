@@ -47,6 +47,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod quick_start;
 mod script;
 mod sdl;
 mod stats;
@@ -1638,6 +1639,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        quick_start::arm();
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
@@ -1744,8 +1746,12 @@ impl Hub {
         } else {
             Default::default()
         };
-        let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
-        let events = self.state().poll(&self.devices, pad, keys);
+        let manual = host_pad.pressed() || !keys.is_empty();
+        let (mut pad, keys) = menu_input(host_pad, perf_key(keys), back);
+        if quick_start::confirm(manual || mnk::MENU_OPEN.load(Ordering::Relaxed)) {
+            pad.buttons |= A;
+        }
+        let events = self.poll_inputs(pad, keys, larp_core::host::on_macos(), mnk::sample);
         stats::polled();
         self.deliver(events);
     }
@@ -1783,24 +1789,39 @@ impl Hub {
     fn index(&self, device: *const Device) -> Option<usize> {
         self.devices.iter().position(|d| std::ptr::eq(d, device))
     }
-}
 
-impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll_inputs(
+        &self,
+        pad: PadState,
+        keys: Vec<KeyState>,
+        macos: bool,
+        sample: impl FnOnce(&[KeyState]) -> Option<mnk::Sample>,
+    ) -> Vec<Event> {
+        // Wine's Mac driver can wait on its window thread during cursor and
+        // focus queries. Let the title read the last completed sample while
+        // that happens. Preserve the original lock scope on other hosts.
+        let locked = (!macos).then(|| self.state());
         let now = now();
-        let mut events = std::mem::take(&mut self.pending);
         // One hold decision covers the whole poll. Keep sampling the mouse to
         // track releases, but a menu click must not start the world while
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
         let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
+        let mapped = sample(&keys);
+        let mut state = locked.unwrap_or_else(|| self.state());
+        let mut events = std::mem::take(&mut state.pending);
+        // A concurrent read can consume a tap while sampling. Apply focus
+        // changes and new presses to that same live state under one lock.
+        if mapped.as_ref().is_some_and(|sample| sample.reset_taps) {
+            state.taps.reset();
+        }
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
+        let (typed, retain_taps) = match mapped {
             _ if holding => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
@@ -1809,12 +1830,14 @@ impl State {
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
-        let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let typed = state.taps.poll(typed, retain_taps, now);
+        state.update(&self.devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        state.update(&self.devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
+}
 
+impl State {
     /// Records a device's state: a reading when it changed, callbacks when
     /// the device came or went.
     fn update(
@@ -1977,6 +2000,43 @@ extern "system" fn current_reading(
         state.taps.read(pad);
     }
     result
+}
+
+#[test]
+fn macos_poll_keeps_the_previous_reading_available_and_consumes_taps_once() {
+    let hub = Hub::new(Box::new(host::Host::default()));
+    let physical = PadState { buttons: B, ..Default::default() };
+    let mapped = |buttons, reset_taps| Some(mnk::Sample {
+        pad: PadState { buttons, ..Default::default() },
+        retain_taps: true,
+        reset_taps,
+    });
+    let read = || {
+        let mut out = std::ptr::null();
+        assert_eq!(current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[PAD], &mut out), S_OK);
+        let mut pad = PadState::default();
+        assert!(gamepad_state(out.cast(), &mut pad));
+        reading_release(out.cast());
+        pad.buttons
+    };
+    // Preserve the existing lock scope for non-Mac hosts.
+    hub.poll_inputs(physical, Vec::new(), false, |_| {
+        assert!(hub.state.try_lock().is_err());
+        mapped(A, false)
+    });
+    hub.poll_inputs(physical, Vec::new(), true, |_| {
+        assert!(hub.state.try_lock().is_ok());
+        assert_eq!(read(), A | B);
+        mapped(0, false)
+    });
+    assert_eq!(read(), B);
+    // Refocus between polls. Discard the old unread click, keep the new one.
+    hub.poll_inputs(physical, Vec::new(), true, |_| mapped(X, false));
+    hub.poll_inputs(physical, Vec::new(), true, |_| mapped(A, true));
+    hub.poll_inputs(physical, Vec::new(), true, |_| mapped(0, false));
+    assert_eq!(read(), A | B);
+    hub.poll_inputs(physical, Vec::new(), true, |_| mapped(0, false));
+    assert_eq!(read(), B);
 }
 
 #[test]

@@ -807,20 +807,28 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+/// A busy owner skips only its own sweep. Releasing a host buffer can
+/// block, so let the owner accept new uploads before dropping the buffers.
+fn try_trim_owner<T, B>(owner: &Mutex<T>, take: impl FnOnce(&mut T) -> Vec<B>) -> usize {
+    let Ok(mut guard) = owner.try_lock() else { return 0 };
+    let released = take(&mut guard);
+    drop(guard);
+    released.len()
+}
+
+/// Releases idle upload arenas of the feed, its shards and the coalescer.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
+    // Every shard has its own 16 MiB arenas. On Apple silicon these
+    // compete with render targets for RAM. Keep one warm spare per owner.
+    let macos = larp_core::host::on_macos();
+    let trim = |staging: &mut Staging| {
+        if macos { staging.trim_with_limit(finished, now, 1) } else { staging.trim(finished, now) }
     };
+    let mut released = try_trim_owner(&FEED, |f| trim(&mut f.staging));
     for shard in shards() {
-        if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
-        }
+        released += try_trim_owner(shard, |s| trim(&mut s.staging));
     }
-    if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
-    }
+    released += try_trim_owner(&SUBMIT_COALESCE, |sc| trim(&mut sc.staging));
     if released != 0 {
         tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
     }
@@ -3714,7 +3722,26 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
 
 #[cfg(test)]
 mod staged_tests {
-    use super::staged_offset;
+    use super::{Mutex, staged_offset, try_trim_owner};
+
+    #[test]
+    fn trim_skips_busy_owners_and_releases_buffers_after_unlocking() {
+        struct Buffer<'a>(&'a Mutex<bool>);
+        impl Drop for Buffer<'_> {
+            fn drop(&mut self) {
+                *self.0.try_lock().expect("released a buffer under its owner's lock") = true;
+            }
+        }
+        let owners = [Mutex::new(false), Mutex::new(false)];
+        let busy = owners[0].lock().unwrap();
+        let mut released = 0;
+        for owner in &owners {
+            released += try_trim_owner(owner, |_| vec![Buffer(owner)]);
+        }
+        assert_eq!(released, 1);
+        assert!(!*busy);
+        assert!(*owners[1].lock().unwrap());
+    }
 
     #[test]
     fn last_staged_upload_absorbs_overwrites_and_adjacent_bytes_without_crossing_gaps() {

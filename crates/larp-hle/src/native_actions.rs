@@ -507,6 +507,13 @@ static SLOT_BTN_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; S
 static SLOT_COMBO_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; SLOT_COUNT];
 static LAYOUT: AtomicU64 = AtomicU64::new(0);
 
+/// Use the last layout published by the input thread. Script playback must
+/// not walk the title's vehicle pointers from the host poll thread.
+pub(crate) fn script_layout() -> Option<Seat> {
+    let tag = LAYOUT.load(Ordering::Acquire) >> 56;
+    [Seat::None, Seat::Driver].into_iter().find(|&seat| PadLayout::tag(seat) >> 56 == tag)
+}
+
 /// Created PC-only mapping entry `(control_hash, slot, mapping_ptr)`.
 struct CreatedMap {
     hash: u32,

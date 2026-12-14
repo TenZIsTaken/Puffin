@@ -39,3 +39,7 @@ node_modules/
 *.vkt
 *.vkt.*.partial
 /replay-output/
+
+# Local Finder metadata and Python runner bytecode.
+.DS_Store
+__pycache__/

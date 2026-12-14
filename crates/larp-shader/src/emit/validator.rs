@@ -4,24 +4,30 @@
 //!
 //! The DLL is found at `LARP_DXIL` if set, else the newest Windows SDK's
 //! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
+//! Non-Windows loader handling adapted from mathiash98/vodka-macos f1fa732.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
 
+#[cfg(any(windows, test))]
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
+#[cfg(any(windows, test))]
 const CLSID_DXC_VALIDATOR: Guid = Guid(
     0x8ca3_e215,
     0xf728,
     0x4cf3,
     [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1],
 );
+#[cfg(any(windows, test))]
 const IID_IDXC_VALIDATOR: Guid = Guid(
     0xa6e8_2bd2,
     0x1fd7,
@@ -31,6 +37,7 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
+#[cfg(any(windows, test))]
 type CreateInstance =
     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
 
@@ -56,6 +63,7 @@ impl Drop for ComRef {
 }
 
 enum Module {
+    #[cfg(windows)]
     Library(HMODULE),
     #[cfg(test)]
     Mock(fn()),
@@ -63,7 +71,9 @@ enum Module {
 
 impl Drop for Module {
     fn drop(&mut self) {
+        #[cfg(any(windows, test))]
         match self {
+            #[cfg(windows)]
             Self::Library(handle) => {
                 // SAFETY: we own the reference returned by LoadLibraryW.
                 unsafe { FreeLibrary(*handle) };
@@ -145,7 +155,14 @@ pub struct Validator {
 unsafe impl Send for Validator {}
 
 impl Validator {
+    /// A native build cannot use a Windows SDK or Wine DLL path.
+    #[cfg(not(windows))]
+    pub fn default_path() -> Option<PathBuf> {
+        None
+    }
+
     /// Where `dxil.dll` is looked for.
+    #[cfg(windows)]
     pub fn default_path() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("LARP_DXIL") {
             return Some(p.into());
@@ -161,7 +178,14 @@ impl Validator {
         versions.pop()
     }
 
+    /// Native tools can translate shaders without the Windows validator.
+    #[cfg(not(windows))]
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("dxil.dll requires a Windows build".to_owned())
+    }
+
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(windows)]
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let name: Vec<u16> = path
             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
@@ -185,6 +209,7 @@ impl Validator {
     /// # Safety
     /// `create`, if present, must implement DxcCreateInstance and remain valid
     /// together with its COM interfaces for the lifetime of `module`.
+    #[cfg(any(windows, test))]
     unsafe fn create(module: Module, create: Option<CreateInstance>) -> Result<Self, String> {
         let create = create.ok_or("dxil.dll lacks DxcCreateInstance")?;
         let mut object = ComRef::default();
@@ -460,4 +485,12 @@ mod tests {
         };
         assert_eq!(run(case, drops).unwrap_err(), "bad shader");
     }
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn validator_unavailable_without_windows_loader() {
+    assert!(Validator::default_path().is_none());
+    assert!(Validator::load(None).is_err());
+    assert!(Validator::load(Some(std::path::Path::new("dxil.dll"))).is_err());
 }

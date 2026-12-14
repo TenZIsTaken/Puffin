@@ -61,6 +61,11 @@
 //! reservation the title freed is dropped here and its heap goes with the
 //! last resource in it.
 //!
+//! On macOS, `LARP_MACOS_LAZY_ALIAS=1` can divide the completed single
+//! placed heap at aligned boundaries crossed by no resource. Only groups
+//! with at least one requested member need a heap. Every overlapping pair
+//! keeps its exact relative offsets and the title's original barriers.
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //! Even when sharing, the previous scene colour sampled by water gets
@@ -132,11 +137,50 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<Backing>,
+    /// Original layout bytes and the bytes allocated for this layout so far.
+    planned: u64,
+    allocated: u64,
     places: HashMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
     released: Vec<u64>,
+}
+
+enum Backing {
+    Ready(ID3D12Heap),
+    Pending { size: u64, alignment: u64 },
+    Refused,
+}
+
+impl Layout {
+    /// Serialized by STATE, just like the initial layout. After publication
+    /// a failed group cannot trigger a relayout of already live resources.
+    /// Return None for its members so each follows the usual fallback.
+    fn heap(&mut self, index: usize) -> Option<ID3D12Heap> {
+        let (size, alignment) = match &self.heaps[index] {
+            Backing::Ready(heap) => return Some(heap.clone()),
+            Backing::Refused => return None,
+            Backing::Pending { size, alignment } => (*size, *alignment),
+        };
+        let Ok(heap) = make_heap(self.range, index, size, alignment, D3D12_HEAP_FLAG_NONE) else {
+            self.heaps[index] = Backing::Refused;
+            COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            return None;
+        };
+        self.heaps[index] = Backing::Ready(heap.clone());
+        let before = self.allocated;
+        self.allocated += size;
+        const STEP: u64 = 64 << 20;
+        if before / STEP != self.allocated / STEP || self.allocated == self.planned {
+            tracing::info!(
+                allocated_bytes = self.allocated,
+                original_bytes = self.planned,
+                "alias pool: Mac heaps allocated on demand"
+            );
+        }
+        Some(heap)
+    }
 }
 
 #[derive(Default)]
@@ -220,7 +264,7 @@ const MORE_TILES: usize = 8;
 const COUNTS: usize = 9;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
-/// heaps' bytes.
+/// heaps' planned bytes (which may exceed allocation on macOS).
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The title made `object`, of host description `desc`, at `[address,
@@ -362,7 +406,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    let layout = s.layouts.iter_mut().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -371,10 +415,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    let heap = layout.heaps[place.heap].clone();
-    Some(match &place.tiles {
-        Some(tiles) => Where::Tiled(heap, tiles.clone()),
-        None => Where::Placed(heap, place.offset),
+    let (index, offset, tiles) = (place.heap, place.offset, place.tiles.clone());
+    let heap = layout.heap(index)?;
+    Some(match tiles {
+        Some(tiles) => Where::Tiled(heap, tiles),
+        None => Where::Placed(heap, offset),
     })
 }
 
@@ -811,6 +856,12 @@ fn try_layout(
         Vec::new()
     };
     let heaps_n = if one_heap { 1 } else { 3 };
+    let heap_size = |there: &[(u64, u64, usize)]| {
+        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let alignment =
+            there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
+        (top.next_multiple_of(alignment), alignment)
+    };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
@@ -885,12 +936,6 @@ fn try_layout(
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let heap_size = |there: &[(u64, u64, usize)]| {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment =
-            there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
-        (top.next_multiple_of(alignment), alignment)
-    };
     let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
     if protected_bytes != 0 && policy.automatic {
         let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
@@ -900,47 +945,30 @@ fn try_layout(
             return Err(Why::NoHeap);
         }
     }
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heaps = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let (size, alignment) = heap_size(there);
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: alignment,
-            Flags: flags[n],
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        let Some(heap) = made.as_ref().ok().and(heap) else {
-            tracing::warn!(
-                error = ?made.err(),
-                bytes = desc.SizeInBytes,
-                "alias pool: could not allocate the shared heap"
-            );
-            return Err(Why::NoHeap);
-        };
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        // larpcity #3789 / #4650: the pool's members are the title's render targets and
-        // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
-        // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
-        // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
-        // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
-        // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
-        // turns it off).
-        if alias_pool_high()
-            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
-            // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    let cuts = if one_heap && !tiled && larp_core::host::on_macos()
+        && std::env::var("LARP_MACOS_LAZY_ALIAS").as_deref() == Ok("1")
+        && ones.iter().all(|one| one.alignment.is_power_of_two())
+    {
+        let (size, alignment) = heap_size(&placed[0]);
+        lazy_cuts(&placed[0], size, alignment, 32 << 20)
+    } else {
+        None
+    };
+    if let Some(cuts) = &cuts {
+        let (size, alignment) = heap_size(&placed[0]);
+        held = size;
+        for pair in cuts.windows(2) {
+            heaps.push(Backing::Pending { size: pair[1] - pair[0], alignment });
         }
-        held += desc.SizeInBytes;
-        heaps.push(heap);
+        tracing::info!(original_bytes = size, groups = heaps.len(), "alias pool: Mac heaps reserved on first use");
+    } else {
+        for (n, there) in placed.iter().enumerate() {
+            let (size, alignment) = heap_size(there);
+            heaps.push(Backing::Ready(make_heap(range, n, size, alignment, flags[n])?));
+            held += size;
+        }
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
@@ -960,16 +988,174 @@ fn try_layout(
         own >> 20,
         held >> 20,
         heaps.len(),
-        if tiled { "tiles" } else { "placed resources" },
+        if tiled { "tiles" } else if cuts.is_some() { "planned placed resources" } else { "placed resources" },
         (by_page.len() * PAGE) >> 20,
     );
     let places = ones
         .iter()
         .zip(tile_maps)
         .enumerate()
-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
+        .map(|(i, (o, tiles))| {
+            let (heap, offset) = if let Some(cuts) = &cuts {
+                lazy_place(cuts, offsets[i])
+            } else {
+                (o.heap, offsets[i])
+            };
+            (o.address, Place { heap, offset, desc: o.desc, tiles })
+        })
         .collect();
-    Ok(Layout { range, placement, heaps, places, released: Vec::new() })
+    let allocated = if cuts.is_some() { 0 } else { held };
+    Ok(Layout { range, placement, heaps, planned: held, allocated, places, released: Vec::new() })
+}
+
+/// Use the same residency priority, accounting and naming on both paths.
+fn make_heap(
+    range: (usize, usize),
+    n: usize,
+    size: u64,
+    alignment: u64,
+    flags: D3D12_HEAP_FLAGS,
+) -> Result<ID3D12Heap, Why> {
+    let host = crate::host::host().ok_or(Why::NoHeap)?;
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: alignment,
+        Flags: flags,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        tracing::warn!(
+            error = ?made.err(),
+            bytes = desc.SizeInBytes,
+            "alias pool: could not allocate the shared heap"
+        );
+        return Err(Why::NoHeap);
+    };
+    crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+    crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+    // larpcity #3789 / #4650: the pool's members are the title's render targets and
+    // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
+    // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
+    // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
+    // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
+    // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
+    // turns it off).
+    if alias_pool_high()
+        && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+        // SAFETY: single valid heap pageable and matching priority pointer.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+    Ok(heap)
+}
+
+/// Partition the existing heap into half-open intervals. The sorted walk
+/// keeps the high end of *all* previous resources, including any outer
+/// interval containing the last one. Split only in a gap or at an exact
+/// touch. The original maximum alignment is a multiple of every member's
+/// alignment, so subtracting a cut preserves all member alignments.
+fn lazy_cuts(
+    placed: &[(u64, u64, usize)],
+    size: u64,
+    alignment: u64,
+    target: u64,
+) -> Option<Vec<u64>> {
+    if !alignment.is_power_of_two() || !size.is_multiple_of(alignment) {
+        return None;
+    }
+    let mut intervals = placed.to_vec();
+    intervals.sort_unstable_by_key(|&(from, to, _)| (from, std::cmp::Reverse(to)));
+    let mut cuts = vec![0];
+    let mut top = 0u64;
+    let mut base = 0;
+    for (from, to, _) in intervals {
+        if from >= to || to > size {
+            return None;
+        }
+        let cut = top.checked_next_multiple_of(alignment)?;
+        if cut > base && cut <= from && (cut - base >= target || to - base > 2 * target) {
+            cuts.push(cut);
+            base = cut;
+        }
+        top = top.max(to);
+    }
+    if cuts.len() == 1 {
+        return None;
+    }
+    cuts.push(size);
+    Some(cuts)
+}
+
+fn lazy_place(cuts: &[u64], offset: u64) -> (usize, u64) {
+    let heap = cuts.partition_point(|&at| at <= offset) - 1;
+    (heap, offset - cuts[heap])
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::{lazy_cuts, lazy_place};
+
+    #[test]
+    fn touching_groups_split_but_nested_and_chained_overlaps_stay_together() {
+        // Out of order, with small intervals inside the first and last.
+        let intervals = [(4, 6, 1), (10, 18, 2), (0, 12, 0), (18, 29, 3), (18, 21, 4)];
+        let cuts = lazy_cuts(&intervals, 29, 1, 4).unwrap();
+        assert_eq!(cuts, [0, 18, 29]);
+        assert_eq!(lazy_place(&cuts, 10), (0, 10));
+        assert_eq!(lazy_place(&cuts, 18), (1, 0));
+    }
+
+    #[test]
+    fn mixed_alignment_rounds_cuts_only_into_free_space() {
+        // Offset 9 is a touch but a cut there would misalign the member at 16.
+        let intervals = [(0, 9, 0), (9, 13, 1), (16, 22, 2), (26, 29, 3)];
+        let cuts = lazy_cuts(&intervals, 32, 8, 4).unwrap();
+        assert_eq!(cuts, [0, 16, 24, 32]);
+        for &(from, to, i) in &intervals {
+            let (heap, offset) = lazy_place(&cuts, from);
+            assert_eq!(offset % [8u64, 1, 8, 2][i], 0);
+            assert_eq!(offset + cuts[heap], from);
+            assert!(to <= cuts[heap + 1]);
+        }
+    }
+
+    #[test]
+    fn indivisible_or_invalid_layout_uses_the_original_heap() {
+        assert_eq!(lazy_cuts(&[(0, 48, 0), (16, 64, 1)], 64, 8, 8), None);
+        assert_eq!(lazy_cuts(&[(0, 8, 0), (8, 16, 1)], 16, 8, 32), None);
+        assert_eq!(lazy_cuts(&[(0, 8, 0), (8, 17, 1)], 16, 8, 4), None);
+        assert_eq!(lazy_cuts(&[(0, 8, 0), (8, 16, 1)], 16, 0, 4), None);
+    }
+
+    #[test]
+    fn all_intersections_keep_their_exact_relative_offsets() {
+        let intervals = [(0, 14, 0), (7, 15, 1), (10, 16, 2), (16, 27, 3), (18, 26, 4), (26, 34, 5)];
+        let cuts = lazy_cuts(&intervals, 36, 4, 8).unwrap();
+        assert_eq!(cuts, [0, 16, 36]);
+        for &(a, b, _) in &intervals {
+            let (i, start) = lazy_place(&cuts, a);
+            for &(c, d, _) in &intervals {
+                let (j, other) = lazy_place(&cuts, c);
+                let original = b.min(d).saturating_sub(a.max(c));
+                let split = if i == j {
+                    (start + b - a).min(other + d - c).saturating_sub(start.max(other))
+                } else {
+                    0
+                };
+                assert_eq!(split, original);
+                if original > 0 {
+                    assert_eq!(i, j);
+                    assert_eq!(start + c, other + a);
+                }
+            }
+        }
+    }
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1163,7 +1349,7 @@ pub(crate) fn report() {
     let members = state().as_ref().map_or(0, |s| s.members.len());
     tracing::debug!(
         "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
-         of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
+         of {} members, {} MB with memory of its own each, {} MB planned in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused, {} with more tiles than laid out (each \
          expected 0); layouts put off because the pages' table was busy {}, heaps refused {}",
@@ -1407,6 +1593,8 @@ mod reset_tests {
             range: (0, PAGE),
             placement,
             heaps: Vec::new(),
+            planned: 0,
+            allocated: 0,
             places: HashMap::new(),
             released: vec![key],
         }

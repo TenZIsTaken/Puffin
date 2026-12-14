@@ -384,13 +384,30 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
         tail[124..128].copy_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
         128
     };
+    md5_padded(&data[..len - left], &tail[..tail_len])
+}
+
+/// Adapted from mathiash98/vodka-macos f1fa732. D3DMetal can reuse a
+/// program with the same HASH and length. Keep the four flag bytes zero
+/// and identify the complete DXIL part with ordinary RFC 1321 MD5.
+pub(super) fn shader_hash(dxil: &[u8], d3dmetal: bool) -> [u8; 20] {
+    let mut part = [0; 20];
+    if d3dmetal {
+        let len = dxil.len();
+        let left = len % 64;
+        let mut tail = [0; 128];
+        tail[..left].copy_from_slice(&dxil[len - left..]);
+        tail[left] = 0x80;
+        let end = if left < 56 { 64 } else { 128 };
+        tail[end - 8..end].copy_from_slice(&((len as u64) << 3).to_le_bytes());
+        part[4..].copy_from_slice(&md5_padded(&dxil[..len - left], &tail[..end]));
+    }
+    part
+}
+
+fn md5_padded(blocks: &[u8], tail: &[u8]) -> [u8; 16] {
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in data[..len - left]
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .chain(tail[..tail_len].as_chunks::<64>().0)
-    {
+    for block in blocks.as_chunks::<64>().0.iter().chain(tail.as_chunks::<64>().0) {
         md5_block(&mut state, block);
     }
     let mut out = [0; 16];
@@ -515,6 +532,24 @@ mod tests {
             o.copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn metal_shader_hash_has_zero_flags_and_standard_md5_padding() {
+        let data: Vec<u8> = (0..=127).collect();
+        for (len, expected) in [
+            (0, "d41d8cd98f00b204e9800998ecf8427e"),
+            (55, "6912ee65fff2d9f9ce2508cddf8bcda0"),
+            (56, "51fdd1acda72405dfdfa03fcb85896d7"),
+            (64, "b2d3f56bc197fd985d5965079b5e7148"),
+            (120, "b7ba1efc6022e9ed272f00b8831e26e6"),
+            (128, "37eff01866ba3f538421b30b7cbefcac"),
+        ] {
+            let part = shader_hash(&data[..len], true);
+            assert_eq!(&part[..4], &[0; 4]);
+            let hex: String = part[4..].iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected, "len={len}");
+        }
     }
 
     #[test]

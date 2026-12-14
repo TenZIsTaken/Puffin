@@ -1,5 +1,8 @@
-//! Frame generation between the title's presented frames, by one of two
-//! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
+//! Frame generation between the title's presented frames. The Mac MetalFX
+//! path (adapted from mathiash98/vodka-macos f1fa732, GPL-3.0-or-later)
+//! uses the DLSS settings slot, D3DMetal's NGX implementation and our
+//! existing presenter and pacer. Desktop generators are NVIDIA's DLSS
+//! frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
 //! the title's (none, or one, two or three: 2x to 4x) and by which
@@ -73,6 +76,8 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
+pub(crate) mod metalfx;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
@@ -122,8 +127,7 @@ const FSR_MOST: u32 = 1;
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
-    /// NVIDIA's, through Streamline ([`crate::streamline`]), which also
-    /// shows the frames.
+    /// Either MetalFX via GPTK or NVIDIA's Streamline ([`crate::streamline`]).
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
@@ -138,6 +142,7 @@ impl Generator {
 
     pub fn name(self) -> &'static str {
         match self {
+            Generator::Dlss if crate::dlss::metalfx_requested() => "MetalFX",
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
         }
@@ -205,6 +210,9 @@ fn raise_most(known: &AtomicU32, most: u32) {
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since (capped only if Streamline explicitly stepped down).
 fn most_now(generator: Generator, offered: u32) -> u32 {
+    if generator == Generator::Dlss && crate::dlss::metalfx_requested() {
+        return offered.min(1);
+    }
     let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
     match (generator, crate::streamline::stepped_down_max()) {
         (Generator::Dlss, Some(cap)) => base.min(cap),
@@ -320,11 +328,17 @@ pub fn status() -> String {
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
+        if generator == Generator::Dlss && crate::dlss::metalfx_requested() {
+            return "Needs MetalFX upscaling.".into();
+        }
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
+        if crate::dlss::metalfx_requested() {
+            return if active { "MetalFX 2x enabled." } else { "MetalFX 2x pending the next present." }.into();
+        }
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
@@ -361,6 +375,11 @@ fn wanted() -> (Generator, u32) {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
+    // A failed upscaler may revert to the title's temporal mode. It no
+    // longer supplies the dispatch inputs, so stop and clear the history.
+    if generator == Generator::Dlss && crate::dlss::metalfx_requested() && crate::dlss::upscaler() != crate::dlss::DLSS {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
@@ -369,7 +388,7 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
+    !crate::dlss::metalfx_requested() && !crate::xefg::on() && {
         let (generator, count) = wanted();
         generator == Generator::Dlss && count != 0
     }
@@ -460,6 +479,9 @@ pub fn prepare() -> Vec<String> {
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
+    if crate::dlss::metalfx_requested() {
+        return metalfx::available();
+    }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }
@@ -1132,10 +1154,11 @@ struct Pictures {
     over_for: Vec<(u64, u32, i32)>,
 }
 
-/// What FSR's context is made for: one is made again when any of it
+/// What a paced context is made for: one is made again when any of it
 /// changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
+    generator: Generator,
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
     render: [u32; 2],
@@ -1143,9 +1166,14 @@ struct Made {
     flags: u32,
 }
 
-/// FSR's context, AMD's runtime's, and what it was made for.
+/// Generators that use the layer's own swap chain.
+enum Context {
+    Fsr(crate::fsrfg::Context),
+    MetalFx(metalfx::NgxFeature),
+}
+
 struct Feature {
-    context: crate::fsrfg::Context,
+    context: Context,
     made_for: Made,
 }
 
@@ -1154,6 +1182,54 @@ struct Feature {
 enum Shown {
     Generated(usize),
     Kept,
+}
+
+/// Only the first picture of a title frame can still be replaced by the
+/// normal presenter, and only until the swap chain's Present was called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShowResult {
+    Continue,
+    RetryPlain,
+    Finish,
+}
+
+impl ShowResult {
+    fn on_failure(metalfx: bool, called_present: bool) -> Self {
+        match (metalfx, called_present) {
+            (false, _) => Self::Continue, // Preserve FSR's existing pacing.
+            (true, false) => Self::RetryPlain,
+            (true, true) => Self::Finish,
+        }
+    }
+}
+
+fn show_failed(called_present: bool, why: std::fmt::Arguments) -> ShowResult {
+    let metalfx = running() == Some(Generator::Dlss) && crate::dlss::metalfx_requested();
+    if metalfx {
+        // host::presented already counted errors from Present itself.
+        if !called_present {
+            metalfx::presented(false, false);
+        }
+        give_up(Generator::Dlss, why);
+    }
+    ShowResult::on_failure(metalfx, called_present)
+}
+
+/// A removed device returns UINT64_MAX, never proof that a list finished.
+/// On timeout keep the resources and let a later frame retry the resize.
+fn wait_for_pictures(sent: u64, mut completed: impl FnMut() -> u64, mut pause: impl FnMut() -> bool) -> Result<(), u64> {
+    loop {
+        let done = completed();
+        if done == u64::MAX {
+            return Err(done);
+        }
+        if done >= sent {
+            return Ok(());
+        }
+        if !pause() {
+            return Err(done);
+        }
+    }
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1187,6 +1263,7 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    metalfx_history: metalfx::History,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1221,12 +1298,16 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            metalfx_history: metalfx::History::default(),
         })
     }
 
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished == u64::MAX && crate::dlss::metalfx_requested() {
+            crate::host::fail(format_args!("MetalFX frame generation: device removed while retiring pictures"));
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         finished
     }
@@ -1293,8 +1374,10 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> ShowResult {
+        let Some(pictures) = self.pictures.clone() else {
+            return show_failed(false, format_args!("no pictures to show"));
+        };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1304,7 +1387,10 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = match back {
+            Ok(back) => back,
+            Err(error) => return show_failed(false, format_args!("could not get the back buffer ({error})")),
+        };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1323,7 +1409,17 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
-                if whole {
+                let clean = if whole && !pictures.over.is_empty() && crate::dlss::metalfx_requested()
+                    && !cfg!(feature = "diagnostics")
+                {
+                    crate::planes::scene_pass(&host.device, &source.GetDesc(), format)
+                } else {
+                    None
+                };
+                if let Some(pass) = clean {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    pass.record(host, list, &back, size, source, format);
+                } else if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
@@ -1347,17 +1443,24 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
+        if !ran {
+            return show_failed(false, format_args!("could not record the presentation list"));
         }
+        self.present(shown)
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) -> ShowResult {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result, matches!(shown, Shown::Generated(_)));
         PRESENTED.fetch_add(1, Relaxed);
+        // A positive status such as DXGI_STATUS_OCCLUDED is transient.
+        if result.is_err() {
+            return show_failed(true, format_args!("Present failed ({:#010x})", result.0 as u32));
+        }
+        ShowResult::Continue
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1379,12 +1482,24 @@ impl Presenting {
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
-    fn wait(&self) {
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        // SAFETY: our fence, with the presenter locked against new submissions.
+        let result = wait_for_pictures(self.sent, || unsafe { self.fence.GetCompletedValue() }, || {
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
+            true
+        });
+        if let Err(done) = result {
+            if done == u64::MAX && crate::dlss::metalfx_requested() {
+                crate::host::fail(format_args!("MetalFX frame generation: device removed before resize"));
+            }
+            tracing::warn!(done, sent = self.sent, "frame generation: fence did not complete, deferring resize");
+            return false;
         }
+        true
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1429,10 +1544,14 @@ impl Presenting {
     }
 }
 
-/// Makes FSR's context for `made`.
-fn make_feature(made: Made) -> Option<Feature> {
+/// Creates the context on an open list so NGX can record initialization.
+fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
+    if made.generator == Generator::Dlss {
+        let context = Context::MetalFx(metalfx::make_ngx(list, picture, render)?);
+        return Some(Feature { context, made_for: made });
+    }
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -1465,7 +1584,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );
-    Some(Feature { context, made_for: made })
+    Some(Feature { context: Context::Fsr(context), made_for: made })
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1586,7 +1705,8 @@ pub(crate) fn present(
     }
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
-    if target.0 == Generator::Dlss {
+    let mac_fg = target.0 == Generator::Dlss && crate::dlss::metalfx_requested();
+    if target.0 == Generator::Dlss && !mac_fg {
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
@@ -1598,7 +1718,7 @@ pub(crate) fn present(
         }
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
-    // FSR, shown by the layer; Streamline's goes off first.
+    // FSR and MetalFX use our own presenter. Turn Streamline off first.
     if SL_EACH.load(Relaxed) != 0 {
         streamline_off();
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
@@ -1621,6 +1741,12 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    // The pacer may have given up between wanted() and this lock, or
+    // catch_up may just have failed to show the last frame's real picture.
+    if mac_fg && !can(generator) {
+        switch(&mut presenting, host, swap_chain, (window, format), (generator, 0));
+        return false;
+    }
     // Even a present with no captured inputs must free finished slots.
     p.reap();
     p.window = (window, format);
@@ -1644,8 +1770,23 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        if mac_fg {
+            metalfx::NO_INPUTS.fetch_add(1, Relaxed);
+        }
+        return aside(p, &NO_INPUTS);
+    };
+    if mac_fg && !metalfx::valid_inputs(&inputs, size) {
+        static FIRST: Once = Once::new();
+        FIRST.call_once(|| tracing::warn!(?size, render = ?inputs.render, vectors = ?inputs.vectors_size,
+            "MetalFX frame generation: invalid input extent or motion scale, using real frame"));
+        metalfx::NO_INPUTS.fetch_add(1, Relaxed);
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+        if mac_fg {
+            metalfx::NO_CAMERA.fetch_add(1, Relaxed);
+        }
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -1678,6 +1819,7 @@ pub(crate) fn present(
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
+        generator,
         picture,
         render: inputs.render,
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
@@ -1689,8 +1831,9 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let previous = p.earlier;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let reset = p.anew || inputs.reset || previous.is_none() || (mac_fg && feature.is_none());
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -1698,7 +1841,7 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
         if feature.is_none() {
-            made = Some(make_feature(wanted).map(Arc::new));
+            made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -1754,7 +1897,10 @@ pub(crate) fn present(
                     right,
                     forward,
                 };
-                failure = feature.context.generate(list, &frame).err();
+                failure = match &feature.context {
+                    Context::Fsr(context) => context.generate(list, &frame),
+                    Context::MetalFx(ngx) => metalfx::interpolate(list, ngx, &pictures, &inputs, &view, previous, reset),
+                }.err();
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1765,13 +1911,18 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
-    // NR can release its output on the very next present. Its own fence
-    // covers evaluation, while this list has a later, independent fence.
-    if shown.rest().is_some() {
-        p.retire(Box::new(shown.texture.clone()));
+    // These copy commands run on a list outside the normal submission
+    // tracker. Hold the title's D3D resources until our own fence passes.
+    let mut sources = smallvec::SmallVec::<[ID3D12Resource; 3]>::new();
+    if mac_fg && ran {
+        sources.push(shown.texture.clone());
+        sources.extend(over.iter().map(|plane| plane.0.texture.clone()));
+    } else if shown.rest().is_some() {
+        // NR has an independent earlier fence and may release its output
+        // on the very next present.
+        sources.push(shown.texture.clone());
     }
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), sources)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1788,7 +1939,13 @@ pub(crate) fn present(
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
+        if mac_fg && feature.is_none() {
+            give_up(generator, format_args!("D3DMetal could not create the interpolator"));
+        }
         if let Some(why) = failure {
+            if mac_fg {
+                metalfx::FAILED.fetch_add(1, Relaxed);
+            }
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -1804,17 +1961,24 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
-        return true;
+        return p.show(host, Shown::Kept) != ShowResult::RetryPlain;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    if mac_fg && !p.metalfx_history.has_midpoint(reset) {
+        metalfx::WARMUP.fetch_add(1, Relaxed);
+        return p.show(host, Shown::Kept) != ShowResult::RetryPlain;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    match p.show(host, Shown::Generated(0)) {
+        ShowResult::RetryPlain => return false,
+        ShowResult::Finish => return true,
+        ShowResult::Continue => {}
+    }
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2342,9 +2506,9 @@ fn streamline_frame(
     false
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// Clears waiting pictures. Only on success has every list of ours
+/// naming a swap chain buffer finished, so the host may resize it.
+pub(crate) fn before_resize() -> bool {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
@@ -2353,18 +2517,26 @@ pub(crate) fn before_resize() {
         *held(&SL_EARLIER) = None;
     }
     if let Some(p) = held(&SL_SIDE).as_mut() {
-        p.wait();
+        if !p.wait() {
+            drop(take_submitted());
+            return false;
+        }
         p.reap();
         p.warp_field = None;
         p.field_refused = false;
     }
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    if !p.wait() {
+        // This present is skipped. Its inputs must not reach a later frame.
+        drop(take_submitted());
+        return false;
+    }
+    true
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2454,6 +2626,26 @@ mod tests {
         ).unwrap();
         assert_eq!(changes, [(1, 21), (7, 27)]);
         assert!(changes.iter().all(|&(_, layout)| holds(layout, ACCESS_SHADER_RESOURCE)));
+    }
+
+    #[test]
+    fn metalfx_retries_only_before_the_first_present() {
+        use super::ShowResult;
+        assert_eq!(ShowResult::on_failure(true, false), ShowResult::RetryPlain);
+        assert_eq!(ShowResult::on_failure(true, true), ShowResult::Finish);
+        for called in [false, true] {
+            assert_eq!(ShowResult::on_failure(false, called), ShowResult::Continue);
+        }
+    }
+
+    #[test]
+    fn metalfx_resize_requires_a_completed_fence_even_after_timeout() {
+        use super::wait_for_pictures;
+        let mut values = [4, 6, 7].into_iter();
+        assert_eq!(wait_for_pictures(7, || values.next().unwrap(), || true), Ok(()));
+        assert_eq!(wait_for_pictures(7, || 6, || false), Err(6));
+        assert_eq!(wait_for_pictures(7, || 8, || panic!("already done")), Ok(()));
+        assert_eq!(wait_for_pictures(7, || u64::MAX, || panic!("device removed")), Err(u64::MAX));
     }
 
     #[test]

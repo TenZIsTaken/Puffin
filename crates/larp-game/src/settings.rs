@@ -716,7 +716,7 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
+        env: Some("LARP_SCALING_MODE"),
     },
     Setting {
         key: "taa",
@@ -738,7 +738,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
         when: When::Reset,
-        env: None,
+        env: Some("LARP_MOTION_BLUR"),
     },
     Setting {
         key: "motion_blur_limit",

@@ -27,21 +27,32 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
+/// An infrequently used copy can pin a whole heap. On a unified-memory
+/// Mac, optionally trade more heap creations for fewer bytes pinned.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+const SMALL_HEAP: u64 = 4 << 20;
+/// Keep the same buffers eligible for placement at either heap size.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+
+static CAPACITY: LazyLock<u64> = LazyLock::new(|| {
+    if larp_core::host::on_macos() && std::env::var("LARP_MACOS_SMALL_SLABS").as_deref() == Ok("1") {
+        tracing::info!("Mac buffer copies: 4 MiB slab heaps");
+        SMALL_HEAP
+    } else {
+        HEAP
+    }
+});
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,11 +71,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    capacity: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.capacity, Relaxed);
     }
 }
 
@@ -84,16 +96,16 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+fn fit(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= capacity).then_some((at, end))
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
@@ -111,6 +123,7 @@ struct Now<H> {
 /// tests).
 struct Slabs<H> {
     counts: &'static Counts,
+    capacity: u64,
     now: Option<Now<H>>,
 }
 
@@ -122,23 +135,28 @@ struct Placing<H> {
 }
 
 impl<H: Clone> Slabs<H> {
+    fn new(counts: &'static Counts, capacity: u64) -> Self {
+        Self { counts, capacity, now: None }
+    }
+
     #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place(&mut self, size: u64, make: impl FnOnce(u64) -> Option<H>) -> Option<(H, u64, Placed)> {
         self.place_with_gone(size, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with_gone(&mut self, size: u64, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
+        let capacity = self.capacity;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit(n.next, bytes, capacity)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -152,13 +170,13 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, capacity) {
             return out;
         }
-        let Some((at, end)) = fit(0, bytes) else { return out };
-        let Some(heap) = make() else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        let Some((at, end)) = fit(0, bytes, capacity) else { return out };
+        let Some(heap) = make(capacity) else { return out };
+        counts.kept.fetch_add(capacity, Relaxed);
+        let book = Arc::new(Book { counts, capacity });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -181,8 +199,14 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+static SLABS: LazyLock<Mutex<Slabs<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Slabs::new(&COUNTS, *CAPACITY)));
+static SHARED: LazyLock<Mutex<Slabs<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Slabs::new(&SHARED_COUNTS, *CAPACITY)));
+
+/// Logical bytes of live placed copies and the slab capacity they retain.
+/// Other references (e.g. descriptors) may outlive this accounting.
+pub(crate) fn usage() -> [[u64; 2]; 2] {
+    [&COUNTS, &SHARED_COUNTS].map(|c| [c.live.load(Relaxed), c.kept.load(Relaxed)])
+}
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
@@ -192,14 +216,14 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    place_owned(&SLABS, size, enabled(), |capacity| make(false, capacity))
 }
 
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
     enabled: bool,
-    make: impl FnOnce() -> Option<H>,
+    make: impl FnOnce(u64) -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
@@ -218,7 +242,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+        place_owned(&SHARED, size, true, |capacity| make(true, capacity))?
     } else {
         place(size)?
     };
@@ -246,11 +270,11 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool) -> Option<ID3D12Heap> {
+fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -270,7 +294,7 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     tracing::debug!(
         shared,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + capacity) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -300,12 +324,12 @@ mod tests {
 
         for grow in [true, false] {
             let c = counts();
-            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
+            let slabs = Arc::new(Mutex::new(Slabs::new(c, HEAP)));
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
-            drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
+            drop(place_owned(&slabs, ALIGN, true, |_| Some(make())).unwrap());
             slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-            let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
+            let next = place_owned(&slabs, ALIGN, true, |_| grow.then(make));
             assert_eq!(released.load(Relaxed), 1);
             assert_eq!(next.is_some(), grow);
             assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
@@ -317,12 +341,12 @@ mod tests {
     #[test]
     fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
-        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        let slabs = Mutex::new(Slabs::new(c, HEAP));
+        let old = place_owned(&slabs, ALIGN, true, |_| Some(1)).unwrap();
         slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        assert!(place_owned(&slabs, ALIGN, true, |_| None).is_none());
         assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
-        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
+        let new = place_owned(&slabs, ALIGN, true, |_| Some(2)).unwrap();
         assert_eq!((new.0, new.1), (2, 0));
         assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
         drop(old);
@@ -331,15 +355,17 @@ mod tests {
 
     #[test]
     fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
-        let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
-        let a = place_owned(&slabs, ALIGN, true, || Some(1u32)).unwrap();
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        let b = place_owned(&slabs, ALIGN, true, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
-        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, HEAP));
+        for capacity in [HEAP, SMALL_HEAP] {
+            let c = counts();
+            let slabs = Mutex::new(Slabs::new(c, capacity));
+            assert!(place_owned(&slabs, ALIGN, false, |_| unreachable!()).is_none());
+            assert!(place_owned(&slabs, ALIGN, true, |_| None).is_none());
+            let a = place_owned(&slabs, ALIGN, true, |_| Some(1u32)).unwrap();
+            assert!(place_owned(&slabs, ALIGN, false, |_| unreachable!()).is_none());
+            let b = place_owned(&slabs, ALIGN, true, |_| unreachable!()).unwrap();
+            assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+            assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, capacity));
+        }
     }
 
     #[test]
@@ -357,46 +383,59 @@ mod tests {
 
     #[test]
     fn copies_are_placed_one_after_another_on_64_kib() {
-        assert_eq!(fit(0, 1), Some((0, ALIGN)));
-        assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
-        assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
+        for capacity in [HEAP, SMALL_HEAP] {
+            assert_eq!(fit(0, 1, capacity), Some((0, ALIGN)));
+            assert_eq!(fit(ALIGN, 3 * ALIGN, capacity), Some((ALIGN, 4 * ALIGN)));
+            assert_eq!(fit(ALIGN + 1, ALIGN, capacity), Some((2 * ALIGN, 3 * ALIGN)));
+        }
     }
 
     #[test]
     fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
-        assert_eq!(fit(u64::MAX - 1, ALIGN), None);
+        for capacity in [HEAP, SMALL_HEAP] {
+            assert_eq!(fit(capacity - ALIGN, ALIGN, capacity), Some((capacity - ALIGN, capacity)));
+            assert_eq!(fit(capacity - ALIGN, ALIGN + 1, capacity), None);
+            assert_eq!(fit(capacity, 1, capacity), None);
+            assert_eq!(fit(u64::MAX - 1, ALIGN, capacity), None);
+        }
     }
 
     #[test]
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
-        const { assert!(LARGEST <= HEAP / 16) };
-        assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+        for (capacity, copies) in [(HEAP, 16u64), (SMALL_HEAP, 4)] {
+            let c = counts();
+            let mut slabs = Slabs::new(c, capacity);
+            let mut made = 0u64;
+            for i in 0..=copies {
+                // Drop each copy immediately. Its offset must stay spent.
+                let (heap, offset, _) = slabs.place(LARGEST, |bytes| {
+                    assert_eq!(bytes, capacity);
+                    made += 1;
+                    Some(made)
+                }).unwrap();
+                assert_eq!((heap, offset), (1 + i / copies, i % copies * LARGEST));
+                assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, capacity));
+            }
+        }
     }
 
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
-        assert_eq!(
-            (c.live.load(Relaxed), c.kept.load(Relaxed)),
-            (3 * ALIGN, HEAP)
-        );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
-        drop((a, b));
-        assert_eq!(c.live.load(Relaxed), 0);
-        // The heap placed in now is still kept.
-        assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
-        assert_eq!(c.kept.load(Relaxed), 0);
+        for capacity in [HEAP, SMALL_HEAP] {
+            let c = counts();
+            let mut slabs = Slabs::<u32>::new(c, capacity);
+            let a = slabs.place(1, |_| Some(1)).unwrap();
+            let b = slabs.place(ALIGN + 1, |_| unreachable!()).unwrap();
+            assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+            assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (3 * ALIGN, capacity));
+            assert!(slabs.place(LARGEST + 1, |_| unreachable!()).is_none());
+            drop((a, b));
+            assert_eq!(c.live.load(Relaxed), 0);
+            // The heap placed in now is still kept.
+            assert_eq!(c.kept.load(Relaxed), capacity);
+            slabs.now = None;
+            assert_eq!(c.kept.load(Relaxed), 0);
+        }
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
@@ -404,18 +443,15 @@ mod tests {
     /// stay within twice the most copies alive so far, the slack and the
     /// heap being filled. Returns the copies placed, those left to commit,
     /// and the bytes of copies alive and of heaps kept at the end.
-    fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+    fn churn(capacity: u64, life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
+        let mut slabs = Slabs::<u32>::new(c, capacity);
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, |_| Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -428,7 +464,7 @@ mod tests {
             let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
             most = most.max(live);
             assert!(
-                kept <= 2 * most + SLACK + HEAP,
+                kept <= 2 * most + SLACK + capacity,
                 "kept {kept} most alive {most} at {n}"
             );
         }
@@ -444,28 +480,31 @@ mod tests {
     /// placed.
     #[test]
     fn short_lived_copies_are_all_placed() {
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
-        assert_eq!((placed, committed), (200_000, 0));
-        // The copies of about two heaps alive at the end.
-        assert!(kept <= 3 * HEAP, "kept {kept}");
+        for capacity in [HEAP, SMALL_HEAP] {
+            let (placed, committed, _, kept) = churn(capacity, |n| Some(200 + n % 300));
+            assert_eq!((placed, committed), (200_000, 0));
+            // At most the last 500 copies, starting partway through a heap.
+            assert!(kept <= (500 * ALIGN).next_multiple_of(capacity) + capacity, "kept {kept}");
+        }
     }
 
     /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
     /// within the bound, and every copy is placed or committed.
     #[test]
     fn staggered_lifetimes_stay_within_the_bound() {
-        let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
-        assert_eq!(placed + committed, 200_000);
+        for capacity in [HEAP, SMALL_HEAP] {
+            let (placed, committed, _, _) = churn(capacity, |n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
+            assert_eq!(placed + committed, 200_000);
+        }
     }
 
     /// One copy in seven kept for good pins every heap: past the bound the
     /// rest are committed on their own, and the heaps kept stay within it.
     #[test]
     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
-        let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
-        assert!(
-            placed > 0 && committed > 0,
-            "placed {placed} committed {committed}"
-        );
+        for capacity in [HEAP, SMALL_HEAP] {
+            let (placed, committed, _, _) = churn(capacity, |n| (n % 7 != 0).then_some(300));
+            assert!(placed > 0 && committed > 0, "placed {placed} committed {committed}");
+        }
     }
 }

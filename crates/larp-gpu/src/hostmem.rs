@@ -406,6 +406,24 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed, force_info);
+    if force_info {
+        let [containers, source, translations, code] = crate::pipeline::kept();
+        if let Some((idle, hits, misses)) = crate::mips::read_pool_usage() {
+            tracing::info!(
+                containers, source_mb = source >> 20, translations, translated_mb = code >> 20,
+                idle_reads_mb = idle >> 20, hits, misses, "shader and mip caches"
+            );
+        }
+        let [[live, kept], [shared, retained]] = crate::ownedslab::usage();
+        tracing::info!(
+            slab_live_mb = live >> 20, slab_kept_mb = kept >> 20,
+            shared_live_mb = shared >> 20, shared_kept_mb = retained >> 20,
+            owned_mb = crate::shadow::owned_copies()[1] >> 20,
+            taken_mb = crate::shadow::taken_copies()[1] >> 20,
+            uploaded_mb = crate::shadow::uploaded_copies()[1] >> 20,
+            "title memory copies"
+        );
+    }
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

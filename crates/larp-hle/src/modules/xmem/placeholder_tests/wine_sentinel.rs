@@ -31,6 +31,17 @@ struct Fixture {
     pages: [usize; PAGES],
 }
 
+impl Fixture {
+    fn new(cuts: &[usize]) -> Self {
+        let (base, _) = placeholders_cut(cuts, &[], None);
+        let mut fixture = Fixture { base, pages: [0; PAGES] };
+        let mut count = PAGES;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, fixture.pages.as_mut_ptr()), 1);
+        assert_eq!(count, PAGES);
+        fixture
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         // The scope has joined all workers, including on unwind. Unmap through
@@ -48,6 +59,32 @@ impl Drop for Fixture {
         assert_eq!(unmapped, address);
         assert_eq!(freed, 1);
     }
+}
+
+#[test]
+fn adjacent_requests_respect_live_view_policy() {
+    // The second request spans two empty placeholders. They can coalesce
+    // regardless of whether the first request's live pages may be lifted.
+    let fixture = Fixture::new(&[2, 3, 4]);
+    let first = fixture.base as *mut c_void;
+    let next = (fixture.base + 2 * PAGE) as *mut c_void;
+    assert_eq!(XMemMapPhysicalPages(first, 2, fixture.pages.as_ptr()), first);
+    // SAFETY: the first request committed these pages and no other thread uses them.
+    unsafe { store_word(fixture.base, marker(0)) };
+    assert_eq!(XMemMapPhysicalPages(next, 2, fixture.pages[2..].as_ptr()), next);
+    {
+        let table = physical();
+        if join_live_views() {
+            assert_eq!(table.views[&fixture.base].0, 4 * PAGE);
+            assert!(!table.views.contains_key(&(next as usize)));
+        } else {
+            assert_eq!(table.views[&fixture.base].0, 2 * PAGE);
+            assert_eq!(table.views[&(next as usize)].0, 2 * PAGE);
+        }
+    }
+    assert_eq!(XMemMapPhysicalPages(next, 2, std::ptr::null()), next);
+    // SAFETY: the first request's pages are still mapped.
+    assert_eq!(unsafe { load_word(fixture.base) }, marker(0));
 }
 
 struct Stop<'a>(&'a AtomicBool);
@@ -165,11 +202,9 @@ fn exercise_remapping() {
     const ROUNDS: usize = 4000;
     const WORDS: usize = (PAGES - 2) * PAGE / size_of::<u64>();
 
-    let (base, _) = placeholders_cut(&[], &[], None);
-    let mut fixture = Fixture { base, pages: [0; PAGES] };
-    let mut count = PAGES;
-    assert_eq!(XMemAllocatePhysicalPages(0, &mut count, fixture.pages.as_mut_ptr()), 1);
-    assert_eq!(count, PAGES);
+    let fixture = Fixture::new(&[]);
+    let base = fixture.base;
+    let merge = join_live_views();
     let pages = &fixture.pages;
     {
         // Only a whole SEC_COMMIT allocation starts with every bit set.
@@ -238,7 +273,12 @@ fn exercise_remapping() {
         let mut remap = || {
             assert!(!done.load(Acquire), "worker stopped during remapping");
             assert_eq!(XMemMapPhysicalPages(tail, 1, &pages[PAGES - 1]), tail);
-            check_view(PAGES);
+            if merge {
+                check_view(PAGES);
+            } else {
+                check_view(PAGES - 1);
+                assert_eq!(physical().views[&last].0, PAGE);
+            }
             assert_eq!(XMemMapPhysicalPages(tail, 1, std::ptr::null()), tail);
             check_view(PAGES - 1);
             rounds += 1;
@@ -264,5 +304,5 @@ fn exercise_remapping() {
     if let Some((i, word)) = first_mismatch(words) {
         panic!("marker word {i} after remapping: expected {:#x}, got {word:#x}", marker(i));
     }
-    eprintln!("{rounds} join/cut pairs, samples (two readers, writer) {progress:?}");
+    eprintln!("{rounds} map/unmap pairs, live joins {merge}, samples (two readers, writer) {progress:?}");
 }

@@ -1,0 +1,93 @@
+# Input times are relative to the initial on-foot layout and driver layout.
+# Uses the private reference start. Press Y again on foot if the first
+# entry prompt was missed. Driver controls cancel the remaining retries.
+# Traffic and timing vary. This is a workload, not a recorded trajectory.
+foot+15s stick l 0.32 0.95
+foot+15.6s press Y 180
+foot+15.7s stick l 0 0
+foot+21s press Y 170
+foot+27s press Y 180
+drive+5s trigger l 1
+drive+6.2s stick l -1 0
+drive+7.7s trigger l 0
+drive+7.8s stick l 1 0
+drive+7.9s trigger r 1
+drive+9.4s stick l 0 0
+# Once clear of the lot, ease up during the turn and use the next straight.
+drive+10.75s stick l 1 0
+drive+10.9s trigger r 0.50
+drive+13s stick l 0 0
+drive+13.4s trigger r 1
+drive+14.2s stick l 0.72 0
+drive+15.10s stick l 0 0
+drive+34s trigger r 0
+drive+34.1s trigger l 1
+drive+36.8s trigger l 0
+drive+36.9s stick l 1 0
+drive+37s trigger r 1
+drive+38.3s stick l 0 0
+drive+51s trigger r 0
+drive+51.1s trigger l 1
+drive+53.8s trigger l 0
+drive+53.9s stick l -1 0
+drive+54s trigger r 1
+drive+55.3s stick l 0 0
+drive+66s trigger r 0
+# Extended test after the first minute. Alternate the turn direction
+# between acceleration attempts. Stop and leave both triggers released.
+drive+67.00s trigger l 1
+drive+68.20s stick l -1 0
+drive+69.80s trigger l 0
+drive+69.90s stick l 1 0
+drive+70.00s trigger r 1
+drive+71.30s stick l 0 0
+drive+83.70s trigger r 0
+drive+84.00s trigger l 1
+drive+85.20s stick l 1 0
+drive+86.80s trigger l 0
+drive+86.90s stick l -1 0
+drive+87.00s trigger r 1
+drive+88.30s stick l 0 0
+drive+100.70s trigger r 0
+drive+101.00s trigger l 1
+drive+102.20s stick l -1 0
+drive+103.80s trigger l 0
+drive+103.90s stick l 1 0
+drive+104.00s trigger r 1
+drive+105.30s stick l 0 0
+drive+117.70s trigger r 0
+drive+118.00s trigger l 1
+drive+119.20s stick l 1 0
+drive+120.80s trigger l 0
+drive+120.90s stick l -1 0
+drive+121.00s trigger r 1
+drive+122.30s stick l 0 0
+drive+134.70s trigger r 0
+drive+135.00s trigger l 1
+drive+136.20s stick l 1 0
+drive+137.80s trigger l 0
+drive+137.90s stick l -1 0
+drive+138.00s trigger r 1
+drive+139.30s stick l 0 0
+drive+151.70s trigger r 0
+drive+152.00s trigger l 1
+drive+153.20s stick l -1 0
+drive+154.80s trigger l 0
+drive+154.90s stick l 1 0
+drive+155.00s trigger r 1
+drive+156.30s stick l 0 0
+drive+168.70s trigger r 0
+drive+169.00s trigger l 1
+drive+170.20s stick l -1 0
+drive+171.80s trigger l 0
+drive+171.90s stick l 1 0
+drive+172.00s trigger r 1
+drive+173.30s stick l 0 0
+drive+185.70s trigger r 0
+drive+186.00s trigger l 1
+drive+187.20s stick l 1 0
+drive+188.80s trigger l 0
+drive+188.90s stick l -1 0
+drive+189.00s trigger r 1
+drive+190.30s stick l 0 0
+drive+202.70s trigger r 0

@@ -247,6 +247,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -284,6 +285,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
@@ -362,6 +364,7 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-core",
  "larp-tracy",
  "thiserror",
  "windows",

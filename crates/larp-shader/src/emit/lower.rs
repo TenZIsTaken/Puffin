@@ -5008,6 +5008,9 @@ impl<'a> Lower<'a> {
                 .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
                 .count()
                 >= 2;
+        if larp_core::host::on_macos() {
+            super::mesh_link::apply(&mut self.s).map_err(|w| unsupported(0, w))?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -8063,7 +8066,9 @@ impl<'a> Lower<'a> {
         if tight || !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            if !fits(mesh) {
+            // A Metal re-link rewrites its own complete signature and stores
+            // together. Do not preemptively reduce it to a depth-only template.
+            if !fits(mesh) && !super::mesh_link::linking_mesh() {
                 let links = MESH_INPUTS.with_borrow(|ps| linked_exports(outputs, ps));
                 let mut linked = outputs.clone();
                 for (e, &(_, cols)) in linked.iter_mut().zip(&links) {
@@ -10427,7 +10432,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Metal also needs a defined mip for texture UAV dimensions when
+        // reconstructing a descriptor (vodka-macos f1fa732). Buffers have none.
+        let mip = if image.is_some() && (!uav || larp_core::host::on_macos()) {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -17772,6 +17779,31 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let emit = |this: &mut Self, id: u32, col: u8, suffix: &str, x: V, thread: Option<V>| {
+            let mut args = vec![
+                this.s.m.i32(id),
+                this.s.m.i32(0),
+                this.s.m.i8(col),
+                x,
+            ];
+            if mesh {
+                args.push(thread.unwrap_or_else(|| this.mesh_thread()));
+            }
+            let void = this.s.t.void;
+            this.s.op(
+                this.cur,
+                &format!("{name}{suffix}"),
+                Attr::NoUnwind,
+                void,
+                opcode,
+                &args,
+            );
+            if mesh {
+                this.mesh_wrote(u8::from(primitive));
+            }
+        };
+        let metal_mesh = mesh && larp_core::host::on_macos();
+        let mut ready = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -17809,26 +17841,19 @@ impl<'a> Lower<'a> {
             } else {
                 id as u32
             };
-            let mut args = vec![
-                self.s.m.i32(output_id),
-                self.s.m.i32(0),
-                self.s.m.i8(col),
-                x,
-            ];
-            if mesh {
-                args.push(self.mesh_thread());
+            if metal_mesh {
+                ready.push((output_id, col, suffix, x));
+            } else {
+                emit(self, output_id, col, suffix, x, None);
             }
-            let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                &format!("{name}{suffix}"),
-                Attr::NoUnwind,
-                void,
-                opcode,
-                &args,
-            );
-            if mesh {
-                self.mesh_wrote(u8::from(primitive));
+        }
+        // D3DMetal needs the stores for an output together, in component
+        // order. Finish all conversions and compute the shared index first.
+        if !ready.is_empty() {
+            let thread = self.mesh_thread();
+            ready.sort_by_key(|&(id, col, ..)| (id, col));
+            for (id, col, suffix, x) in ready {
+                emit(self, id, col, suffix, x, Some(thread));
             }
         }
         self.end_guarded(at, &[]);

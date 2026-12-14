@@ -1397,6 +1397,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    if PROFILE_MOTION.load(Ordering::Relaxed) {
+        sample_camera_motion();
+    }
     original(token)
 }
 
@@ -1409,6 +1412,18 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
+    if larp_core::host::on_macos() && std::env::var("LARP_MEM_LOG").as_deref() == Ok("1")
+        && init_viewports(blake3_hex, base)
+    {
+        if let Some(m) = hooks.and_then(|h| h.mip_counts)
+            && larp_hle::runtime::main_image() == Some(base)
+            && m.motion != 0
+            && let Some(at) = base.checked_add(m.motion)
+        {
+            let _ = STREAM_MOTION.set(at);
+        }
+        PROFILE_MOTION.store(true, Ordering::Relaxed);
+    }
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
@@ -2007,6 +2022,14 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
 /// Gives frame generation the title's camera, if this build's viewport
 /// records are known; false if not. Call before the title runs.
 pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+    if !init_viewports(blake3_hex, base) {
+        return false;
+    }
+    larp_hle::dlssfg::set_camera_source(camera);
+    true
+}
+
+fn init_viewports(blake3_hex: &str, base: usize) -> bool {
     let Some(viewports) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
         return false;
     };
@@ -2014,8 +2037,110 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
         return false;
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
-    larp_hle::dlssfg::set_camera_source(camera);
     true
+}
+
+static PROFILE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STREAM_MOTION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Same fields as the diagnostics mip report in `texevents`. This speed
+/// drives the title's texture policy. Its units are not calibrated road speed.
+fn streaming_speed(bytes: &[u8]) -> Option<(f32, f32, bool)> {
+    let speed = f32::from_le_bytes(bytes.get(0x10..0x14)?.try_into().ok()?);
+    let threshold = f32::from_le_bytes(bytes.get(0x30..0x34)?.try_into().ok()?);
+    let enabled = match *bytes.get(0x1D)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    (speed.is_finite() && speed >= 0.0 && threshold.is_finite() && threshold >= 0.0)
+        .then_some((speed, threshold, enabled))
+}
+
+/// Take one small, fallible snapshot per camera sample. The renderer
+/// never walks the streaming manager's slots or vehicle components.
+fn title_streaming_speed() -> Option<(f32, f32, bool)> {
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(process: *mut c_void, src: *const c_void, dst: *mut c_void, len: usize, read: *mut usize) -> i32;
+    }
+    let at = *STREAM_MOTION.get()?;
+    let mut bytes = [0u8; 0x34];
+    at.checked_add(bytes.len())?;
+    let mut read = 0usize;
+    // SAFETY: the exact build's motion global in our own process. The OS
+    // checks readability and the output buffer holds all requested bytes.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), bytes.len(), &mut read)
+    };
+    if ok == 0 || read != bytes.len() {
+        return None;
+    }
+    streaming_speed(&bytes)
+}
+
+#[test]
+fn profile_streaming_speed_checks_the_title_sample() {
+    let mut data = [0u8; 0x34];
+    data[0x10..0x14].copy_from_slice(&15.5f32.to_le_bytes());
+    data[0x30..0x34].copy_from_slice(&12.0f32.to_le_bytes());
+    assert_eq!(streaming_speed(&data), Some((15.5, 12.0, false)));
+    data[0x1D] = 1;
+    assert_eq!(streaming_speed(&data), Some((15.5, 12.0, true)));
+    assert_eq!(streaming_speed(&data[..0x33]), None);
+    data[0x1D] = 2;
+    assert_eq!(streaming_speed(&data), None);
+    data[0x1D] = 1;
+    for bad in [f32::NAN, f32::INFINITY, -1.0] {
+        for start in [0x10, 0x30] {
+            let mut row = data;
+            row[start..start + 4].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(streaming_speed(&row), None);
+        }
+    }
+}
+
+/// The driver layout stays active at rest. Sample the existing viewport
+/// on the title render thread. Record displacement only, never coordinates.
+/// This includes follow-camera motion and cuts, not just vehicle travel.
+fn sample_camera_motion() {
+    use std::time::Instant;
+    thread_local! {
+        static PREVIOUS: std::cell::Cell<Option<(Instant, [f32; 4])>> = const { std::cell::Cell::new(None) };
+    }
+    PREVIOUS.with(|last| {
+        let now = Instant::now();
+        if last.get().is_some_and(|(at, _)| now.duration_since(at).as_millis() < 1000) {
+            return;
+        }
+        let Some(pos) = camera().map(|c| c.matrix[3]).filter(|p| p.iter().all(|x| x.is_finite())) else {
+            last.set(None);
+            return;
+        };
+        if let Some((at, origin)) = last.replace(Some((now, pos))) {
+            let distance = (0..3).map(|i| (pos[i] - origin[i]).powi(2)).sum::<f32>().sqrt();
+            if !distance.is_finite() {
+                return;
+            }
+            let cinematic = larp_hle::vehicle::is_true_cinematic_camera_active();
+            tracing::info!(
+                distance = format_args!("{distance:.2}"),
+                seconds = format_args!("{:.3}", now.duration_since(at).as_secs_f32()),
+                cinematic,
+                "Mac camera motion"
+            );
+            if let Some((speed, threshold, demotion_enabled)) = title_streaming_speed() {
+                tracing::info!(
+                    speed = format_args!("{speed:.3}"),
+                    threshold = format_args!("{threshold:.3}"),
+                    demotion_enabled,
+                    at_speed = demotion_enabled && speed >= threshold,
+                    cinematic,
+                    "Mac title streaming speed"
+                );
+            }
+        }
+    });
 }
 
 /// The FidelityFX object's render size as it was.
@@ -2119,6 +2244,30 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Honor a native 720p request on the Mac TAAU path. This is the render
+/// ratio used by VI-Ultrawide's full_render_scale. Leave custom ratios and
+/// mod-controlled rendering alone.
+pub fn mac_native_scale(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if !larp_core::host::on_macos()
+        || std::env::var("LARP_SCALING_MODE").as_deref() != Ok("1/1")
+        || std::env::var("LARP_RESOLUTION").as_deref() != Ok("1280x720")
+        || crate::mods::ultrawide_target().is_some()
+    {
+        return;
+    }
+    let store = |scale: f32| {
+        let mut code = [0xc7, 0x81, 0x90, 0, 0, 0, 0, 0, 0, 0];
+        code[6..].copy_from_slice(&scale.to_le_bytes());
+        code
+    };
+    // SAFETY: the hook table matches this mapped image's hash, no title
+    // code has started and patch checks the entire original instruction.
+    match unsafe { larp_loader::patch(base + mode.temporal_scale, &store(2.0 / 3.0), &store(1.0)) } {
+        Ok(()) => tracing::info!("macOS: set temporal render scale to 1/1 for native 1280x720"),
+        Err(e) => tracing::warn!("macOS: leaving temporal render scale unchanged: {e}"),
     }
 }
 

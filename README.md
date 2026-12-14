@@ -4,7 +4,7 @@
 
 # Puffin
 
-Puffin is an Xbox Series compatibility layer for Windows x64 with experimental Linux support. It is an independent fork of [VODKA](https://github.com/skuza-oss/vodka) by **skuza**, based on [larp](https://github.com/larpcity/larp).
+Puffin is an Xbox Series compatibility layer for Windows x64 with experimental Linux and [Apple silicon](docs/macos.md) support. It is an independent fork of [VODKA](https://github.com/skuza-oss/vodka) by **skuza**, based on [larp](https://github.com/larpcity/larp).
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
@@ -19,6 +19,10 @@ Visit the [VODKA community on Fluxer](https://fluxer.gg/KWtkSeP9), [support skuz
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
 - On Windows, Microsoft Direct3D 12 Agility SDK 1.620.2 beside the executable. The downloader also offers DLSS, FidelityFX, Streamline, and SDL3 for the features you use.
+
+## Apple silicon preview
+
+Follow the [Mac build and setup guide](docs/macos.md) to build the Windows x64 runtime for Rosetta, Wine and D3DMetal. Build the [native launcher](docs/macos.md#mac-launcher) with `./start-macos.sh build-launcher` and double-click **Start Puffin.command**. The launcher offers resolution, frame rate, texture detail, native 720p, temporal upscaling and [experimental MetalFX upscaling and 2× frame generation](docs/macos-metalfx.md) on compatible devices. Puffin keeps a separate Mac profile and shader caches.
 
 ## Quick start
 

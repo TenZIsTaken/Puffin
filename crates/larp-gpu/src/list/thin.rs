@@ -150,7 +150,7 @@ unsafe fn com_add_ref(ptr: This) {
     }
     // SAFETY: every console/host COM object starts with a vtable pointer whose
     // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
-    let vtable = unsafe { (*ptr).table() };
+    let vtable = unsafe { crate::object::interface_table(ptr) };
     let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
     add_ref(ptr);
 }
@@ -164,7 +164,8 @@ unsafe fn com_release(ptr: This) {
     if ptr.is_null() {
         return;
     }
-    let vtable = unsafe { (*ptr).table() };
+    // SAFETY: matched AddRef keeps this interface alive through Release.
+    let vtable = unsafe { crate::object::interface_table(ptr) };
     let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
     release(ptr);
 }
@@ -173,6 +174,72 @@ fn release_refs(refs: Vec<usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
+    }
+}
+
+/// A bind alone is a poor predictor. Wait for a nonempty direct draw or
+/// dispatch while the list is open, before handing its chunk to replay.
+/// Indirect counts and signatures are only resolved by the translator.
+#[derive(Default)]
+struct DrawHint {
+    pipeline: usize,
+    mask: Option<u64>,
+    armed: bool,
+    enabled: bool,
+}
+
+fn pso_hints() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::host::on_macos()
+            && std::env::var_os("LARP_MACOS_PSO_HINTS").is_none_or(|v| v != "0")
+    })
+}
+
+impl DrawHint {
+    #[inline]
+    fn bind(&mut self, pipeline: usize) {
+        self.pipeline = if self.enabled { pipeline } else { 0 };
+        self.armed = self.pipeline != 0;
+        self.mask = None;
+    }
+
+    // Each caller knows its opcode, so other commands need no hint checks.
+    #[inline(always)]
+    fn observe(&mut self, op: u64, args: &[u64]) -> Option<(This, Option<u64>)> {
+        if op == Plain::SET_PIPELINE as u64 {
+            self.bind(args[0] as usize);
+            return None;
+        }
+        if op == Plain::QUAD_MASK as u64 {
+            if self.pipeline != 0 && self.mask != Some(args[0]) {
+                self.mask = Some(args[0]);
+                self.armed = true;
+            }
+            return None;
+        }
+        let compute = op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64;
+        let active = if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+            args[0] != 0 && args[1] != 0
+        } else if compute {
+            args[0] != 0 && args[1] != 0 && args[2] != 0
+        } else if op == Plain::DISPATCH_MESH as u64 {
+            args[0] != 0
+        } else if op == Plain::DISPATCH_MESH_X as u64 {
+            args[0] != 0 && args[2] == 0
+        } else if op == Plain::EXECUTE_INDIRECT as u64 {
+            // The final count is GPU-dependent. Hint the current PSO
+            // only when the signature, upper bound and buffer are set.
+            // Replay alone interprets the buffers and records actual use.
+            args[0] != 0 && args[1] != 0 && args[2] != 0
+        } else {
+            return None;
+        };
+        if !self.armed || !active {
+            return None;
+        }
+        self.armed = false;
+        Some((self.pipeline as This, if compute { None } else { self.mask }))
     }
 }
 
@@ -189,6 +256,7 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    hint: DrawHint,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -224,6 +292,7 @@ impl Front {
     /// Lets go of the recording there is: one never submitted is not run
     /// any further (its calls are passed over).
     fn leave(&mut self) {
+        self.hint = DrawHint::default();
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
@@ -257,6 +326,8 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
+        self.hint.enabled = pso_hints();
+        self.hint.bind(pipeline as usize);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -264,6 +335,12 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if self.hint.enabled && let Some((pipeline, mask)) = self.hint.observe(op, args) {
+            // SAFETY: begin and SET_PIPELINE retain their argument before
+            // binding. Even across hand_over, refs are kept until CLOSE or
+            // abandonment. Neither can run during this open-list call.
+            unsafe { crate::pipeline::hint_recorded(pipeline, mask) };
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -2515,6 +2592,58 @@ mod scheduler_tests {
         }
     }
 
+    #[test]
+    fn pso_hint_only_on_first_real_draw_after_a_bind_or_mask_change() {
+        let mut hint = DrawHint::default();
+        let ptr = std::ptr::dangling::<Object>();
+        let draw = |hint: &mut DrawHint| hint.observe(Plain::DRAW as u64, &[3, 1]);
+        hint.bind(ptr as usize);
+        assert_eq!(draw(&mut hint), None, "disabled");
+        hint.enabled = true;
+        hint.bind(ptr as usize);
+        assert_eq!(hint.observe(Plain::DRAW as u64, &[0, 1]), None);
+        assert_eq!(hint.observe(Plain::DRAW_INDEXED as u64, &[3, 0]), None);
+        assert_eq!(hint.observe(Plain::EXECUTE_INDIRECT as u64, &[1, 0, 2]), None);
+        assert_eq!(hint.observe(Plain::EXECUTE_INDIRECT as u64, &[1, 2, 0]), None);
+        assert_eq!(draw(&mut hint), Some((ptr, None)));
+        assert_eq!(draw(&mut hint), None);
+        assert_eq!(hint.observe(Plain::QUAD_MASK as u64, &[1]), None);
+        assert_eq!(hint.observe(Plain::DRAW_INDEXED as u64, &[3, 1]), Some((ptr, Some(1))));
+        assert_eq!(hint.observe(Plain::QUAD_MASK as u64, &[1]), None);
+        assert_eq!(draw(&mut hint), None);
+        assert_eq!(hint.observe(Plain::SET_PIPELINE as u64, &[ptr as u64]), None);
+        assert_eq!(draw(&mut hint), Some((ptr, None)), "a new bind restores the PSO mask");
+        hint.bind(ptr as usize);
+        assert_eq!(hint.observe(Plain::EXECUTE_INDIRECT as u64, &[1, 2, 3]), Some((ptr, None)));
+        assert_eq!(draw(&mut hint), None);
+        hint.bind(0);
+        assert_eq!(draw(&mut hint), None);
+    }
+
+    #[test]
+    fn pso_hint_skips_closed_lists_and_dropped_dispatches() {
+        let ptr = std::ptr::dangling::<Object>();
+        let mut f = Front::default();
+        f.hint.enabled = true;
+        f.put(Plain::SET_PIPELINE as u64, &[ptr as u64]);
+        assert!(!f.hint.armed);
+        f.begin(0, std::ptr::null());
+        f.closed = true;
+        f.hint.enabled = true;
+        f.put(Plain::SET_PIPELINE as u64, &[ptr as u64]);
+        assert!(!f.hint.armed);
+        f.hint.bind(ptr as usize);
+        assert_eq!(f.hint.observe(Plain::QUAD_MASK as u64, &[1]), None);
+        assert_eq!(f.hint.observe(Plain::DISPATCH_MESH_X as u64, &[1, 0, 42]), None);
+        assert_eq!(f.hint.observe(Plain::DISPATCH_MESH_X as u64, &[1, 0, 0]), Some((ptr, Some(1))));
+        f.hint.bind(ptr as usize);
+        assert_eq!(f.hint.observe(Plain::QUAD_MASK as u64, &[1]), None);
+        assert_eq!(f.hint.observe(Plain::DISPATCH_X as u64, &[1, 0, 1]), None);
+        assert_eq!(f.hint.observe(Plain::DISPATCH as u64, &[1, 1, 2]), Some((ptr, None)));
+        f.leave();
+        assert_eq!(f.hint.pipeline, 0);
+    }
+
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
@@ -3307,6 +3436,22 @@ mod upload_tests {
     }
 
     #[test]
+    fn pso_hint_recognizes_a_foreign_one_word_interface() {
+        use super::{com_add_ref, com_release};
+        extern "system" fn keep(_: This) -> u32 { 1 }
+        let table = [std::ptr::null(), keep as *const (), keep as *const ()];
+        let interface = table.as_ptr();
+        let ptr = std::ptr::addr_of!(interface).cast::<Object>();
+        // SAFETY: the interface and its two no-op lifetime methods stay
+        // live for this sequence, with no trailing Object fields.
+        unsafe {
+            com_add_ref(ptr);
+            crate::pipeline::hint_recorded(ptr, None);
+            com_release(ptr);
+        }
+    }
+
+    #[test]
     fn deferred_recording_pins_com_objects_until_drop() {
         use std::sync::atomic::{AtomicBool, Ordering};
         #[repr(C)]
@@ -3345,6 +3490,7 @@ mod upload_tests {
 
         // Begin a recording and bind `dummy` as pipeline.
         list.thin.begin(0, dummy);
+        list.thin.hint.enabled = true;
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
@@ -3352,6 +3498,10 @@ mod upload_tests {
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);
         assert!(!dropped.load(Ordering::SeqCst), "recording must keep COM object alive");
+        // The recorder must reject a foreign vtable before accessing any
+        // of Pipeline's fields, even with hints enabled and a live ref.
+        super::draw(this, 3, 1, 0, 0);
+        assert!(!list.thin.hint.armed);
 
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();

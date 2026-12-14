@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 384" width="1000" height="384" role="img" aria-labelledby="title desc">
+<title id="title">Graphics predictions and offline preparation on a 16 GiB M6</title>
+<desc id="desc">At 320 slots the updated predictor covered 50 of 447 base requests, up from 39. Repeating 2048 offline pipeline builds took 6.1 seconds versus 50.8 on the first pass. Repeating 8192 took 12.2 seconds versus 158.4. The first runs already had some cached data.</desc>
+<rect width="1000" height="384" rx="10" fill="#f6f9fc"/>
+<g font-family="system-ui, sans-serif" font-size="14" fill="#34495e">
+<path d="M521 26v330" stroke="#d4dde4"/>
+<g font-size="21" font-weight="650" fill="#132b42">
+<text x="27" y="38">New base PSOs predicted</text><text x="552" y="38">Offline preparation time</text></g>
+<text x="27" y="64">Six historical windows, 447 new base requests</text>
+<text x="552" y="64">Seconds per pass with the driver cache retained</text>
+<rect x="27" y="87" width="18" height="11" rx="2" fill="#6d7c99"/><text x="53" y="98">Previous</text>
+<rect x="162" y="87" width="18" height="11" rx="2" fill="#067b72"/><text x="188" y="98">Revised</text>
+<rect x="552" y="87" width="18" height="11" rx="2" fill="#6d7c99"/><text x="578" y="98">First pass</text>
+<rect x="690" y="87" width="18" height="11" rx="2" fill="#067b72"/><text x="716" y="98">Repeat</text>
+<text x="72" y="146" text-anchor="end">64</text>
+<rect x="86" y="130" width="41.6" height="12" rx="2" fill="#6d7c99"/><text x="135.6" y="141" font-size="13">8</text>
+<rect x="86" y="145" width="83.2" height="12" rx="2" fill="#067b72"/><text x="177.2" y="156" font-size="13">16</text>
+<text x="72" y="187" text-anchor="end">128</text>
+<rect x="86" y="171" width="93.6" height="12" rx="2" fill="#6d7c99"/><text x="187.6" y="182" font-size="13">18</text>
+<rect x="86" y="186" width="130.0" height="12" rx="2" fill="#067b72"/><text x="224.0" y="197" font-size="13">25</text>
+<text x="72" y="228" text-anchor="end">256</text>
+<rect x="86" y="212" width="156.0" height="12" rx="2" fill="#6d7c99"/><text x="250.0" y="223" font-size="13">30</text>
+<rect x="86" y="227" width="223.6" height="12" rx="2" fill="#067b72"/><text x="317.6" y="238" font-size="13">43</text>
+<text x="72" y="269" text-anchor="end">320</text>
+<rect x="86" y="253" width="202.8" height="12" rx="2" fill="#6d7c99"/><text x="296.8" y="264" font-size="13">39</text>
+<rect x="86" y="268" width="260.0" height="12" rx="2" fill="#067b72"/><text x="354.0" y="279" font-size="13">50</text>
+<text x="72" y="310" text-anchor="end">512</text>
+<rect x="86" y="294" width="275.6" height="12" rx="2" fill="#6d7c99"/><text x="369.6" y="305" font-size="13">53</text>
+<rect x="86" y="309" width="353.6" height="12" rx="2" fill="#067b72"/><text x="447.6" y="320" font-size="13">68</text>
+<text x="552" y="134" font-weight="600">2,048 PSOs</text>
+<rect x="552" y="141" width="109.2" height="21" rx="2" fill="#6d7c99"/><text x="669.2" y="157">50.8 s</text>
+<rect x="552" y="168" width="13.1" height="21" rx="2" fill="#067b72"/><text x="573.1" y="184">6.1 s</text>
+<text x="552" y="239" font-weight="600">8,192 PSOs</text>
+<rect x="552" y="246" width="340.6" height="21" rx="2" fill="#6d7c99"/><text x="900.6" y="262">158.4 s</text>
+<rect x="552" y="273" width="26.2" height="21" rx="2" fill="#067b72"/><text x="586.2" y="289">12.2 s</text>
+<text x="27" y="358">Slot budgets include both bases and masks.</text>
+<text x="552" y="358">First passes already had some cache hits.</text>
+</g></svg>

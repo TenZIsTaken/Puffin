@@ -9,7 +9,7 @@ use serde::Serialize;
 
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
-mod title;
+pub(crate) mod title;
 pub use title::{Page, SETTINGS};
 
 pub type Values = BTreeMap<String, String>;

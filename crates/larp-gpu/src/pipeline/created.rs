@@ -44,7 +44,7 @@ use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -56,8 +56,8 @@ use super::host::GraphicsState;
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
-const SHADERS_FILE: &str = "created-shaders.bin";
-const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+pub(super) const SHADERS_FILE: &str = "created-shaders.bin";
+pub(super) const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
@@ -80,9 +80,82 @@ pub(crate) struct Record {
     state: Option<Vec<u8>>,
 }
 
+/// The title creates many shader permutations of the same stream. Each live
+/// state otherwise keeps its own input layout and multi-KiB text description
+/// even when the pipeline is never compiled. Use the same complete, pointer-
+/// free bytes as replay. Float bits and padding participate in equality: a
+/// padding difference can cost a hit but never merges distinct states.
+#[derive(Default)]
+pub(super) struct LiveStates {
+    streams: HashMap<Box<[u8]>, Weak<GraphicsState>>,
+    key_bytes: usize,
+}
+
+// SAFETY: As for make::Pending, the only raw pointers in a GraphicsState are
+// semantic names pointing into its own immutable CStrings. Moving an Arc does
+// not move their buffers. Publication follows the last read() mutation and
+// describe() uses OnceLock. Only the mutex owner accesses the index itself.
+unsafe impl Send for LiveStates {}
+
+static LIVE: LazyLock<Mutex<LiveStates>> = LazyLock::new(Default::default);
+
+impl LiveStates {
+    pub(super) fn intern(&mut self, record: &Record, graphics: GraphicsState) -> Arc<GraphicsState> {
+        let Some(bytes) = record.state.as_deref() else { return Arc::new(graphics) };
+        if let Some(slot) = self.streams.get_mut(bytes) {
+            if let Some(shared) = slot.upgrade() {
+                return shared;
+            }
+            let state = Arc::new(graphics);
+            *slot = Arc::downgrade(&state);
+            return state;
+        }
+        let state = Arc::new(graphics);
+        // Bound the index even for titles with no repetition or unusually
+        // large layouts. Misses beyond the cap keep normal per-PSO ownership.
+        if self.streams.len() < 8192 && bytes.len() <= (4 << 20) - self.key_bytes {
+            self.streams.insert(bytes.into(), Arc::downgrade(&state));
+            self.key_bytes += bytes.len();
+        }
+        state
+    }
+}
+
+/// Count the actual owners at the render-phase barrier. Some title creations
+/// resolve to an existing replay PSO and no longer own the state they passed.
+/// This estimates payload only, excluding layouts, Arc and allocator overhead.
+pub(super) fn report_live_states() {
+    let index = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if index.streams.is_empty() {
+        return;
+    }
+    let (mut unique, mut shared, mut saved) = (0usize, 0usize, 0usize);
+    for weak in index.streams.values() {
+        let Some(state) = weak.upgrade() else { continue };
+        let extra = Arc::strong_count(&state).saturating_sub(2); // this probe and one original
+        unique += 1;
+        shared += extra;
+        saved += extra * (size_of::<GraphicsState>() + state.describe().len());
+    }
+    let key_bytes = index.key_bytes;
+    drop(index);
+    tracing::info!(unique, shared, key_bytes, avoided_payload_bytes = saved, "Mac pipeline states: live stream sharing");
+}
+
 impl Record {
     pub(crate) fn new(stream: bool) -> Record {
         Record { shaders: Vec::new(), count: 0, state: stream.then(Vec::new) }
+    }
+
+    pub(super) fn live_graphics(&self, graphics: GraphicsState) -> Arc<GraphicsState> {
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+            larp_core::host::on_macos() && std::env::var_os("LARP_MACOS_SHARE_STATES").is_none_or(|v| v != "0")
+        });
+        if *ENABLED {
+            LIVE.lock().unwrap_or_else(|e| e.into_inner()).intern(self, graphics)
+        } else {
+            Arc::new(graphics)
+        }
     }
 
     pub(crate) fn shader(&mut self, s: &Shader) {
@@ -282,9 +355,19 @@ fn read_field(input: &mut impl Read, mut field: &mut [u8]) -> io::Result<bool> {
 /// Stop before the first incomplete or rejected record. Both indexes need
 /// only one copy of consecutive empty records, but every length counts.
 fn read_records(
-    mut input: impl Read,
+    input: impl Read,
     tag: &[u8; 8],
     mut accept: impl FnMut(&mut Vec<u8>) -> bool,
+) -> io::Result<u64> {
+    read_records_at(input, tag, |_, body| accept(body))
+}
+
+/// Also expose the exact body offset to the offline reader. Like replay,
+/// skip consecutive empty records but include their lengths in offsets.
+pub(super) fn read_records_at(
+    mut input: impl Read,
+    tag: &[u8; 8],
+    mut accept: impl FnMut(u64, &mut Vec<u8>) -> bool,
 ) -> io::Result<u64> {
     let mut header = [0; 8];
     if !read_field(&mut input, &mut header)? || &header != tag {
@@ -307,7 +390,7 @@ fn read_records(
         if body.capacity() == 0 && len <= IO_BUFFER {
             body.try_reserve_exact(len).map_err(io::Error::other)?;
         }
-        if input.by_ref().take(len as u64).read_to_end(&mut body)? != len || !accept(&mut body) {
+        if input.by_ref().take(len as u64).read_to_end(&mut body)? != len || !accept(whole + 4, &mut body) {
             break;
         }
         whole += 4 + len as u64;
@@ -594,6 +677,28 @@ impl StoredShader {
 /// logged; empty with no cache folder or no file.
 pub(crate) fn containers() -> HashMap<String, StoredShader> {
     load_containers(None)
+}
+
+/// Collect small loading hints without retaining the bytecode of all
+/// the title's unused permutations. Replay still resolves only selected
+/// containers and validates their actual stage and pipeline keys.
+pub(crate) fn pixel_names(needed: &HashSet<&str>) -> io::Result<HashMap<String, String>> {
+    let Some(dir) = super::blobs::dir() else { return Ok(HashMap::new()) };
+    let file = std::fs::File::open(dir.join(SHADERS_FILE))?;
+    let mut names = HashMap::new();
+    read_records(BufReader::with_capacity(IO_BUFFER, file), SHADERS_TAG, |bytes| {
+        let hash = blake3::hash(bytes).to_hex();
+        let key = &hash[..16];
+        if needed.contains(key) {
+            if let Some(name) = super::make::entry_name(bytes).filter(|n| n.len() <= 256) {
+                names.insert(key.to_owned(), name.to_owned());
+            } else {
+                names.remove(key);
+            }
+        }
+        true
+    })?;
+    Ok(names)
 }
 
 /// Keep only requested containers between batches. Later records can
@@ -901,6 +1006,45 @@ impl Stream {
 }
 
 impl Listed {
+    /// Offline prediction compares identical streams after a single
+    /// leading blend subobject. Ignore padding after the actual descriptor.
+    pub(super) fn split_blend(&self) -> Option<(&[u8], &[u8])> {
+        let mut at = Reader(&self.state.as_ref()?.bytes);
+        let (kind, data) = at.subobject()?;
+        let blend = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0 as u32;
+        if kind != blend {
+            return None;
+        }
+        let rest = at.0;
+        while !at.0.is_empty() {
+            if at.subobject()?.0 == blend {
+                return None;
+            }
+        }
+        Some((data.get(..size_of::<D3D12_BLEND_DESC>())?, rest))
+    }
+
+    /// Keep the entire state as the title recorded it, including all
+    /// inputs and target formats. Never write this to creation history.
+    pub(super) fn offline_blend_variant(&self, template: &Self) -> Option<Self> {
+        if self.split_blend()?.1 != template.split_blend()?.1
+            || self.graphics()?.dual_source_pass()? || !template.graphics()?.dual_source_pass()?
+        {
+            return None;
+        }
+        Some(Self { shaders: self.shaders.clone(), state: template.state.clone() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_graphics(shaders: Shaders) -> Self {
+        Self::test_stream(shaders, &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_stream(shaders: Shaders, bytes: &[u8]) -> Self {
+        Self { shaders, state: Some(Stream::new(bytes)) }
+    }
+
     pub(crate) fn graphics(&self) -> Option<Arc<GraphicsState>> {
         let stream = self.state.as_ref()?;
         if let Some(state) = stream.decoded.borrow().upgrade() {
@@ -1057,6 +1201,49 @@ mod stream_tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn live_stream_sharing_compares_float_bits_and_padding() {
+        let mut index = LiveStates::default();
+        let mut live = |bits: u32, padding: u32| {
+            // DepthBiasClamp is at byte 16 of the rasterizer description.
+            let mut raster = [0u8; 44];
+            raster[16..20].copy_from_slice(&bits.to_le_bytes());
+            let mut bytes = subobject(10, &raster);
+            let mut sample = [0u8; 12];
+            sample[8..].copy_from_slice(&padding.to_le_bytes());
+            bytes.extend(subobject(17, &sample));
+            let state = Stream::decode(&bytes).unwrap();
+            let mut record = Record::new(true);
+            record.state = Some(bytes);
+            index.intern(&record, state)
+        };
+        let first = live(0x7fc0_0001, 0);
+        assert!(Arc::ptr_eq(&first, &live(0x7fc0_0001, 0)));
+        let other_nan = live(0x7fc0_0002, 0);
+        assert_eq!(first.describe(), other_nan.describe());
+        assert!(!Arc::ptr_eq(&first, &other_nan));
+        assert!(!Arc::ptr_eq(&first, &live(0x7fc0_0001, 1)));
+        assert!(!Arc::ptr_eq(&live(0, 0), &live(0x8000_0000, 0)));
+    }
+
+    #[test]
+    fn live_stream_index_is_bounded_and_does_not_own_graphics() {
+        let mut index = LiveStates::default();
+        let record = Record::new(true);
+        let make = |table: &mut LiveStates| table.intern(&record, GraphicsState::default());
+        let old = Arc::downgrade(&make(&mut index));
+        assert!(old.upgrade().is_none());
+        let rebuilt = make(&mut index);
+        assert!(Arc::ptr_eq(&rebuilt, &make(&mut index)));
+        let mut large = Record::new(true);
+        large.state = Some(vec![0; (4 << 20) + 1]);
+        let a = index.intern(&large, GraphicsState::default());
+        let b = index.intern(&large, GraphicsState::default());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(index.streams.len(), 1);
+        assert!(Arc::ptr_eq(&rebuilt, &make(&mut index)));
     }
 
     #[test]

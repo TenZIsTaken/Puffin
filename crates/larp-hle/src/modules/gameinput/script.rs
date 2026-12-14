@@ -10,6 +10,8 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!       | foot+<seconds>s or drive+<seconds>s after the first matching
+//!         input layout. A drive script stops if the driver layout is lost.
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -53,6 +55,8 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    Foot(Duration),
+    Drive(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,21 +96,26 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
-        frame
-            .parse()
-            .map(When::Frame)
-            .map_err(|_| format!("bad frame `{word}`"))
-    } else if let Some(seconds) = word.strip_suffix('s') {
+    if let Some(seconds) = word.strip_suffix('s') {
+        let (seconds, clock): (&str, fn(Duration) -> When) =
+            if let Some(t) = seconds.strip_prefix("foot+") {
+                (t, When::Foot)
+            } else if let Some(t) = seconds.strip_prefix("drive+") {
+                (t, When::Drive)
+            } else {
+                (seconds, When::Seconds)
+            };
         seconds
             .parse::<f64>()
             .ok()
             .filter(|s| *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
+            .map(clock)
             .ok_or_else(|| format!("bad time `{word}`"))
+    } else if let Some(frame) = word.strip_prefix('f') {
+        frame.parse().map(When::Frame).map_err(|_| format!("bad frame `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("bad time `{word}` (expected seconds, foot+Ns, drive+Ns or f<frame>)"))
     }
 }
 
@@ -171,6 +180,9 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    timed_layout: bool,
+    foot: Option<Instant>,
+    drive: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -184,7 +196,11 @@ impl Scripted {
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
-        let now = Instant::now();
+        let seat = self.timed_layout.then(crate::native_actions::script_layout).flatten();
+        self.advance_at(Instant::now(), seat);
+    }
+
+    fn advance_at(&mut self, now: Instant, seat: Option<crate::vehicle::Seat>) {
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
             let due = at <= now;
@@ -193,6 +209,27 @@ impl Scripted {
             }
             !due
         });
+        if self.timed_layout {
+            match seat {
+                Some(crate::vehicle::Seat::Driver) => {
+                    if self.drive.is_none() {
+                        self.drive = Some(now);
+                        self.pending.retain(|s| !matches!(s.when, When::Foot(_)));
+                        self.clear_inputs();
+                    }
+                }
+                _ if self.drive.is_some() => {
+                    self.clear_inputs();
+                    self.pending.clear();
+                    self.timed_layout = false;
+                    tracing::info!("input script: stopped after leaving driver controls");
+                }
+                Some(crate::vehicle::Seat::None) => {
+                    self.foot.get_or_insert(now);
+                }
+                _ => {}
+            }
+        }
         if self.pending.is_empty() {
             return;
         }
@@ -201,12 +238,17 @@ impl Scripted {
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Foot(at) => self.foot.is_some_and(|t| now.duration_since(t) >= at),
+            When::Drive(at) => self.drive.is_some_and(|t| now.duration_since(t) >= at),
         };
+        if !self.pending.iter().any(due) {
+            return;
+        }
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
-            tracing::debug!(
+            tracing::info!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),
                 step.what
@@ -224,6 +266,13 @@ impl Scripted {
         }
     }
 
+    fn clear_inputs(&mut self) {
+        self.buttons = 0;
+        self.releases.clear();
+        self.sticks = [None; 2];
+        self.triggers = [None; 2];
+    }
+
     /// The host pad with the script's state on top.
     fn over(&self, pad: PadState) -> PadState {
         let [(left_x, left_y), (right_x, right_y)] = [
@@ -239,6 +288,44 @@ impl Scripted {
             right_x,
             right_y,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vehicle::Seat;
+
+    #[test]
+    fn layout_script_waits_for_driver_and_releases_on_exit() {
+        let t = Instant::now();
+        let mut s = Scripted {
+            host: Box::new(super::super::host::Host::default()),
+            started: t,
+            timed_layout: true,
+            foot: None,
+            drive: None,
+            pending: parse("foot+1s down Y\nfoot+5s down A\ndrive+0.5s trigger r 1").unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+        };
+        let at = |ms| t + Duration::from_millis(ms);
+        s.advance_at(at(2000), None);
+        s.advance_at(at(3000), Some(Seat::None));
+        assert_eq!(s.buttons, 0);
+        s.advance_at(at(4000), Some(Seat::None));
+        assert_eq!(s.buttons, Y);
+        s.advance_at(at(4200), Some(Seat::Driver));
+        assert_eq!(s.buttons, 0);
+        assert_eq!(s.triggers[1], None);
+        s.advance_at(at(4700), Some(Seat::Driver));
+        assert_eq!(s.triggers[1], Some(1.0));
+        s.advance_at(at(9000), Some(Seat::None));
+        assert!(s.pending.is_empty());
+        assert_eq!(s.triggers[1], None);
+        assert_eq!(s.buttons, 0);
     }
 }
 
@@ -329,6 +416,9 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                timed_layout: steps.iter().any(|s| matches!(s.when, When::Foot(_) | When::Drive(_))),
+                foot: None,
+                drive: None,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),

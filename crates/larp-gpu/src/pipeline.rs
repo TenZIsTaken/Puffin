@@ -177,21 +177,27 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let shader = Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
-                container: bytes.into_owned(),
-                builder_spilled: OnceLock::new(),
-                translated: OnceLock::new(),
-                compile_started: Default::default(),
-                unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
-            });
+            let shader = owned_shader(stage, full, bytes);
             entry.insert(Arc::clone(&shader));
             shader
         }
     }
+}
+
+/// Offline PSO preparation uses the same stage construction with a
+/// batch-local owner instead of pinning all containers in SHADERS.
+fn owned_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+    Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+        container: bytes.into_owned(),
+        builder_spilled: OnceLock::new(),
+        translated: OnceLock::new(),
+        compile_started: Default::default(),
+        unreplaced: OnceLock::new(),
+        quad: OnceLock::new(),
+    })
 }
 
 /// A translated shader and the console resources its code reads.
@@ -601,6 +607,12 @@ fn shed_slot(
     if probe(container, quad).as_deref() != Some(&held[..]) {
         return None;
     }
+    take_dxil(t)
+}
+
+/// Retire a counted translation once it can be reloaded or its last
+/// offline owner is going away.
+fn take_dxil(t: &Translated) -> Option<u64> {
     let taken = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()?;
     let len = taken.len() as u64;
     KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -862,6 +874,34 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+// Adapted from mathiash98/vodka-macos f1fa732 (GPL-3.0), larp-macos §4.18.
+// The title does not order the luminance histogram clear before accumulation.
+// Use the original container's entry name even when reusing a warm host PSO.
+fn clears_histogram(macos: bool, stage: &str, container: &[u8]) -> bool {
+    macos
+        && stage == "compute"
+        && crate::cullfirst::program_name(container)
+            .and_then(|name| name.rsplit(':').next())
+            .is_some_and(|name| name.starts_with("ClearHistogram"))
+}
+
+pub(crate) fn orders_histogram(this: This) -> bool {
+    !this.is_null() && pipeline(this).order_histogram
+}
+
+#[test]
+fn metal_histogram_clear_only_matches_wrapped_compute_entries() {
+    let clear = b"\0postfx:ClearHistogramCS_0123abcd_Wrapped\0";
+    assert!(clears_histogram(true, "compute", clear));
+    assert!(clears_histogram(true, "compute", b"ClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(false, "compute", clear));
+    assert!(!clears_histogram(true, "pixel", clear));
+    assert!(!clears_histogram(true, "compute", b"ReadClearHistogramCS_Wrapped"));
+    assert!(!clears_histogram(true, "compute", b"ClearHistogram:AccumulateCS_Wrapped"));
+    assert!(!clears_histogram(true, "compute", b"ClearHistogramCS"));
+    assert!(!orders_histogram(std::ptr::null()));
+}
+
 /// Classifies a console program's store capabilities in a single GFX10 decode pass (#1700):
 /// `(stores, stores_by_address, stores_images)`. Unknown/undecodable programs or indirect
 /// jumps fail closed (`true`). Scratch stores never count as buffer or address stores.
@@ -922,6 +962,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// A Metal compute dispatch that needs a barrier before histogram accumulation.
+    order_histogram: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -972,6 +1014,31 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
     make::peek(&pipeline(this).host)
 }
 
+/// Best-effort preparation from the title's retained list arguments. This
+/// never binds a PSO, reports a draw or waits for compilation.
+///
+/// # Safety
+/// `this` must be null or a live COM object retained by the recording.
+pub(crate) unsafe fn hint_recorded(this: This, mask: Option<u64>) {
+    // SAFETY: inspect only the vtable of the retained object before casting.
+    // In particular a foreign implementation of the interface need not have
+    // our Pipeline's trailing fields.
+    if this.is_null() || unsafe { object::interface_table(this) } != FUNCTIONS.0.as_ptr() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.builder {
+        return;
+    }
+    make::hint(&p.host, "record");
+    if let Some(mask) = mask
+        && p.host.graphics.as_deref().is_some_and(|g| g.hint_quad_variant(mask))
+        && let Some(q) = make::quad(&p.host, &p.quad, true)
+    {
+        make::hint(q, "record");
+    }
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -982,7 +1049,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(make::quad(&p.host, &p.quad, false)?)
 }
 
 /// Host pipelines queued and not made yet.
@@ -1137,12 +1204,14 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let macos = larp_core::host::on_macos();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
         builder,
+        order_histogram: shaders.iter().any(|s| clears_histogram(macos, s.stage, &s.container)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1279,7 +1348,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at += size;
     }
-    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(record.live_graphics(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1304,6 +1373,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+mod mesh_prune;
 mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
@@ -1364,7 +1434,7 @@ pub(crate) fn startup_active() -> bool {
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
-pub use make::with_render_phase_preloads;
+pub use make::{prepare_ranked, with_render_phase_preloads};
 
 #[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {
@@ -1379,6 +1449,7 @@ fn only_a_working_render_phase_barrier_allows_input_during_startup() {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+    created::report_live_states();
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once
@@ -1582,7 +1653,7 @@ mod shed_tests {
     static DXIL_FIXTURES: Mutex<()> = Mutex::new(());
 
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
-    fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
+    pub(super) fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
         larp_shader::emit::HostShader {
             stage: larp_shader::HwStage::Ps,
             dxil,

@@ -377,6 +377,9 @@ pub struct UpscalerMode {
     pub pick: Function,
     /// Offset in the image of `g_frame_upscaler_caps` (a byte is enough).
     pub caps: usize,
+    /// The title's own temporal upscaler writes its fixed 2/3 render ratio
+    /// here, independently of the user-facing scaling mode.
+    pub temporal_scale: usize,
     /// `frame_upscaler_fsr_render_size(fsr, *width, *height, output width,
     /// output height)`, the FidelityFX object's render size: the output
     /// size times 0.6667 when the device class is 6, times 1.0 otherwise.
@@ -1690,6 +1693,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[6],
         },
         caps: 0x7B9_846C,
+        temporal_scale: 0x28F_1E78,
         render_size: Function {
             rva: 0x28E_F680,
             // push r14, rsi, rdi, rbx.

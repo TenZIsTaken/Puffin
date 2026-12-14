@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
-    prepare,
+    prepare_owned,
 };
 
 /// A title image mapped into this process. A clone names the same mapping
@@ -84,8 +84,24 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    // SAFETY: just mapped, and no title code has run.
-    unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    // Each host gets a single pass over zeroing loops. Apple translation
+    // also needs stores that can resume after Wine's write-watch faults.
+    if crate::rosetta::apple_translation() {
+        let wanted = crate::rosetta::wanted();
+        if wanted.any() {
+            // SAFETY: just mapped, and no title code has run.
+            let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) }?;
+            let translator = if larp_core::host::on_crossarch() { "CrossArch" } else { "Rosetta" };
+            tracing::info!(image = %loaded.path.display(), "code replaced for {translator}: {patched}");
+            if !patched.unconfirmed.is_empty() || patched.out_of_reach != 0 {
+                tracing::warn!(unconfirmed = ?patched.unconfirmed, out_of_reach = patched.out_of_reach,
+                    "{translator}: some candidate instructions were left intact");
+            }
+        }
+    } else {
+        // SAFETY: just mapped, and no title code has run.
+        unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -154,8 +170,10 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let prepared =
+        prepare_owned(original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    drop(prepared);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
@@ -184,8 +202,23 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+const IMAGE_CHUNK: usize = 64 * 1024;
+
+/// Compare the cached image without holding a second executable in memory.
+/// Short files, extra trailing bytes and read errors all require a rewrite.
+fn same_image(mut existing: impl std::io::Read, bytes: &[u8]) -> bool {
+    let mut buffer = vec![0; bytes.len().min(IMAGE_CHUNK)];
+    for chunk in bytes.chunks(IMAGE_CHUNK) {
+        let into = &mut buffer[..chunk.len()];
+        if existing.read_exact(into).is_err() || into != chunk {
+            return false;
+        }
+    }
+    matches!(existing.read(&mut [0]), Ok(0))
+}
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");
@@ -548,4 +581,42 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IMAGE_CHUNK, same_image};
+    use std::io::{self, Read};
+
+    #[test]
+    fn startup_image_compares_every_chunk_and_checks_for_eof() {
+        let bytes = vec![42; IMAGE_CHUNK * 2 + 7];
+        for len in [0, 1, IMAGE_CHUNK, IMAGE_CHUNK + 1, bytes.len() - 1] {
+            let expected = &bytes[..len];
+            assert!(same_image(expected, expected));
+            assert!(!same_image(&bytes[..len + 1], expected));
+            assert!(!same_image(expected, &bytes[..len + 1]));
+        }
+        let mut changed = bytes.clone();
+        for at in [0, IMAGE_CHUNK - 1, IMAGE_CHUNK, bytes.len() - 1] {
+            changed[at] ^= 1;
+            assert!(!same_image(&changed[..], &bytes));
+            changed[at] ^= 1;
+        }
+    }
+
+    #[test]
+    fn startup_image_handles_partial_reads_and_rejects_io_errors() {
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read failed"))
+            }
+        }
+        let bytes = vec![7; IMAGE_CHUNK + 3];
+        let (a, b) = bytes.split_at(19);
+        assert!(same_image(a.chain(b), &bytes));
+        assert!(!same_image(a.chain(Failed), &bytes));
+        assert!(!same_image(bytes.as_slice().chain(Failed), &bytes));
+    }
 }

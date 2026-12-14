@@ -21,7 +21,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::menumouse::UiMode;
-use super::taps::Taps;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
@@ -1933,7 +1932,7 @@ impl AnalogTriggers {
             }
         }
         // Digital retention promotes any trigger above half to a full press.
-        Sample { pad, retain_taps: retain_taps && self.mode == TriggerMode::Off }
+        Sample { pad, retain_taps: retain_taps && self.mode == TriggerMode::Off, reset_taps: false }
     }
 }
 
@@ -2050,13 +2049,14 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
 }
 
 impl Mouse {
-    fn sync_window(&mut self, window: usize, buttons: &MouseButtons, taps: &mut Taps) {
+    fn sync_window(&mut self, window: usize, buttons: &MouseButtons) -> bool {
         // Focus can leave and return to the same HWND between polls. Reset
-        // both analog state and unread presses before sampling any new clicks.
+        // analog state here and unread presses when publishing this sample.
         if buttons.focus_lost.swap(false, Acquire) || self.window != window {
             *self = Self { window, ..Default::default() };
-            taps.reset();
+            return true;
         }
+        false
     }
 
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
@@ -2401,11 +2401,12 @@ fn control_seat(actual: Seat, keyboard_driving: bool, force_foot: bool, context:
 pub(super) struct Sample {
     pub pad: PadState,
     pub retain_taps: bool,
+    pub reset_taps: bool,
 }
 
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
 /// the poll has them; `None` while off.
-pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
+pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let b = load_bindings()?;
     let b = b.as_ref();
     let mut m = mouse();
@@ -2424,9 +2425,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         *wheel() = Wheel::default();
         crate::native_actions::clear_wheel();
         forget_buttons();
-        return Some(Sample { pad: PadState::default(), retain_taps: false });
+        return Some(Sample { pad: PadState::default(), retain_taps: false, reset_taps: true });
     }
-    m.sync_window(hwnd as usize, &LATCHED, taps);
+    let reset_taps = m.sync_window(hwnd as usize, &LATCHED);
     // The mouse buttons held now, a bit per virtual key.
     // SAFETY: plain Win32 queries.
     let physical = [1u8, 2, 4, 5, 6]
@@ -2613,7 +2614,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.stick,
         gameplay_controls,
     );
-    Some(m.triggers.finish(pad, on_foot && !unlocked))
+    Some(Sample { reset_taps, ..m.triggers.finish(pad, on_foot && !unlocked) })
 }
 
 
@@ -2836,10 +2837,16 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     }
 }
 
+// Raw input already supplies the look delta. The title's window thread
+// can skip forwarding the duplicate client coordinates through Wine.
+// F10 also reports UiMode::None and capture can lag a menu change by a poll.
+fn macos_look_owns_move(ui: UiMode, captured: bool, menu: bool, unlocked: bool, rebinding: bool) -> bool {
+    ui == UiMode::None && captured && !menu && !unlocked && !rebinding
+}
+
 /// The windows' message handler (`larp_gpu::on_window_input`): mouse
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
-/// the cursor hidden over the client area while the look holds it. Every
-/// message but a hidden cursor's goes on to the window as before.
+/// the cursor hidden over the client area while the look holds it.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
@@ -2883,6 +2890,14 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     // The title's menus and map: the cursor shows and is theirs.
     let ui = crate::mouselook::ui_mode();
+    if message == wm::WM_MOUSEMOVE && larp_core::host::on_macos()
+        && macos_look_owns_move(
+            ui, crate::mouselook::installed() && crate::mouselook::captured(),
+            menu_open(), user_unlocked(), REBIND_CAPTURING.load(Acquire),
+        )
+    {
+        return Some(0);
+    }
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
@@ -3584,7 +3599,9 @@ mod tests {
         let mut poll = |ms: u64, physical| {
             let now = ms * 1000;
             let mut state = hub.state();
-            mouse.sync_window(1, &buttons, &mut state.taps);
+            if mouse.sync_window(1, &buttons) {
+                state.taps.reset();
+            }
             let mask = buttons.poll_pad(physical, now);
             let keys: &[u8] = if mask & (1 << 2) != 0 { &[2] } else { &[] };
             let time = at + Duration::from_millis(ms);
@@ -3635,11 +3652,10 @@ mod tests {
     fn refocus_between_polls_discards_scripted_pressure_before_pad_merge() {
         let buttons = MouseButtons::default();
         let mut mouse = Mouse::default();
-        let mut taps = Taps::default();
         let b = stock_bindings();
         let at = Instant::now();
         let mut poll = |ms, physical| {
-            mouse.sync_window(1, &buttons, &mut taps);
+            mouse.sync_window(1, &buttons);
             let mask = buttons.poll_pad(physical, ms * 1000);
             let keys: &[u8] = if mask & (1 << 2) != 0 { &[2] } else { &[] };
             let now = at + Duration::from_millis(ms);
@@ -4606,6 +4622,18 @@ mod tests {
         assert_ne!(ignored_buttons() & (1 << 2), 0);
         assert!(focus_click(wm::WM_RBUTTONUP, 0, 0));
         assert_eq!(ignored_buttons() & (1 << 2), 0);
+    }
+
+    #[test]
+    fn macos_mouse_move_requires_captured_gameplay() {
+        assert!(macos_look_owns_move(UiMode::None, true, false, false, false));
+        for ui in [UiMode::Menu, UiMode::Map] {
+            assert!(!macos_look_owns_move(ui, true, false, false, false));
+        }
+        assert!(!macos_look_owns_move(UiMode::None, false, false, false, false));
+        assert!(!macos_look_owns_move(UiMode::None, true, true, false, false));
+        assert!(!macos_look_owns_move(UiMode::None, true, false, true, false));
+        assert!(!macos_look_owns_move(UiMode::None, true, false, false, true));
     }
 
     #[test]

@@ -1,4 +1,9 @@
-//! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
+//! Puffin release guard. Disk formats, per-program rules, sampler encoding
+//! and shipped Windows shader bytes are pinned to v0.7.2 (eeb86ae). The
+//! remaining source fingerprints cover the 0.7.3 fork with the Mac port.
+//! Metal adds its own translation settings, linked mesh signatures, driver
+//! cache namespace and wide shader pack. The source-keyed CPU cache rebuilds
+//! once on upgrade, including on PC. Run with the Windows release DXC.
 //! Set PUFFIN_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
 //! A new executable still changes the manifest identity. These checks guard the
@@ -43,7 +48,7 @@ fn disk_formats() {
         (BLOBS, r#"const TAG: &[u8; 8] = b"VICBLOB1";"#),
         (BLOBS, "const HEADER: usize = 8 + 8 + 16;"),
         (CREATED, r#"const TAG: &[u8; 8] = b"VICPSOS1";"#),
-        (CREATED, r#"const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";"#),
+        (CREATED, r#"pub(super) const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";"#),
         (
             CREATED,
             r#"const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];"#,
@@ -76,7 +81,7 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
         hash.update(text.as_bytes());
     }
     let actual = hash.finalize().to_hex();
-    assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
+    assert_eq!(actual.as_str(), expected, "{label} changed since the pinned Puffin baseline");
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -99,7 +104,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        "634856ef354461d494247ca7748bb63dcab373a0f2e1f71b3c0f4041338603db",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -144,7 +149,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "094189f202fbbfdb46989bfc2d258dd5c6ed4f1ef308f6432bfe4c5120dbb3f1",
+        "aca8c7a460a425bd56b78a6bbc64c2a99e36c077395d0877836c4d9848a406da",
     );
     pin(
         "pipeline keys",
@@ -156,7 +161,7 @@ fn pipeline_keys() {
             section(CREATED, "const FILE:", "const STAGES:").trim(),
             section(HOST, "pub(crate) fn describe(", "#[cfg(test)]"),
         ],
-        "3f88bd2a41c58cf2603f4537b4f6b412052103f0639891dc9adc1b25206f0fc0",
+        "89086af4b1854837ecf631c880e5ac98b381502eee16080fdc69469c2d440ef2",
     );
     // Stage selection, shared SRVs and descriptor flags affect the serialized
     // root even before the first root parameter is pushed. Start at fn build(
@@ -171,7 +176,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
+        "69b2ab9debbf2daddf033b7129ce5a4643260db6975acbd848f6b617bc299048",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -191,7 +196,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "b081ce1ac4777c08fe4036eaca552476f8911e4ff0b3844636eed1c7742a5f88",
     );
 }
 
@@ -220,7 +225,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "051bc2259ba6bf6cc606f3bbad8df2905b516d62534e83bbc5e7d14d047ce944",
+        "22df0eda7b7c48d5b15df53337fd6891334a52e27588b8066c6f669362ef7ef8",
     );
 }
 

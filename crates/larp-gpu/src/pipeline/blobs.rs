@@ -83,6 +83,14 @@ fn entries() -> Option<&'static Path> {
             .get_or_init(|| {
                 if crate::pix::capturing() {
                     dir.join("blobs-pix")
+                } else if larp_core::host::on_macos() {
+                    // D3DMetal blobs have no vkd3d-proton header. Partition
+                    // custom roots too (adapted from vodka-macos f1fa732).
+                    dir.join(metal_folder(
+                        &larp_core::host::describe(),
+                        &std::env::var("LARP_D3DMETAL_VERSION").unwrap_or_default(),
+                        &std::env::var("D3DM_MTL4").unwrap_or_default(),
+                    ))
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
                 } else {
@@ -91,6 +99,25 @@ fn entries() -> Option<&'static Path> {
             })
             .as_path(),
     )
+}
+
+fn metal_folder(host: &str, version: &str, mode: &str) -> String {
+    let mut key = blake3::Hasher::new();
+    for part in [host, version, mode] {
+        key.update(part.as_bytes());
+        key.update(&[0]);
+    }
+    format!("blobs-d3dmetal-{}", &key.finalize().to_hex()[..16])
+}
+
+#[test]
+fn metal_cache_separates_runtime_driver_and_mode() {
+    let folder = metal_folder("Darwin", "4", "0");
+    assert_ne!(folder, metal_folder("Darwin 2", "4", "0"));
+    assert_ne!(folder, metal_folder("Darwin", "5", "0"));
+    assert_ne!(folder, metal_folder("Darwin", "4", "1"));
+    assert_ne!(metal_folder("ab", "c", ""), metal_folder("a", "bc", ""));
+    assert_eq!(Path::new(&metal_folder("Darwin", "../test", "0")).components().count(), 1);
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -195,7 +222,7 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if DIR.get().is_none() || !crate::host::on_wine() || larp_core::host::on_macos() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -543,6 +570,13 @@ fn read(name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
+    // D3DMetal can return no cacheable PSOs for an entire run. Avoid a
+    // failing Wine file open per creation. A queued write was checked
+    // above, and the writer publishes each successful entry to this index.
+    // A miss still compiles normally. Always validate any positive hit.
+    if larp_core::host::on_macos() && parse_hex(name).is_some_and(|key| !disk_index(dir).contains(&key)) {
+        return Found::Absent;
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -791,7 +825,13 @@ pub(super) fn pipeline(
         let _call = call("make", name);
         create(Attempt { name, cached: None })?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let took = created.elapsed();
+    COUNTS.without[kind].add(took);
+    if took >= Duration::from_millis(1) && !super::make::bulk_building()
+        && super::make::trace_hints()
+    {
+        tracing::info!(kind = KINDS[kind], us = took.as_micros() as u64, "pipeline: host creation");
+    }
     MADE.fetch_add(1, Relaxed);
     crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
@@ -1234,6 +1274,9 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         pending_writes = summary.pending_writes,
         write_failed = summary.write_failed,
         no_blob_from_host = summary.no_blob_from_host,
+        disk_reads = COUNTS.read.n(),
+        host_create_ms = COUNTS.without.iter().map(|t| t.0[1].load(Relaxed)).sum::<u64>() / 1000,
+        translate_ms = super::TRANSLATION_NS[0].load(Relaxed) / 1_000_000,
         not_kept_no_room = summary.not_kept_no_room,
         "pipelines: {checkpoint} cache reuse"
     );

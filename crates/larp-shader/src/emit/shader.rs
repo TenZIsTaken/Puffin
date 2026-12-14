@@ -1056,6 +1056,14 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            if self.pixel
+                && self.flags & flags::BARYCENTRICS != 0
+                && larp_core::host::on_macos()
+                && passes & super::bitcode::opt::DEAD != 0
+                && self.m.metal_interpolation(&mut self.inputs)
+            {
+                self.flags &= !flags::BARYCENTRICS;
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1597,7 +1605,7 @@ impl Shader {
             wave_size: self.wave_size,
             deps: view_id_deps.as_deref(),
         });
-        let hash = [0u8; 20];
+        let hash = container::shader_hash(&dxil, larp_core::host::on_macos());
         let psg1 = program_signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
@@ -1884,5 +1892,18 @@ mod tests {
         for kind in [14u8, 17, 18, 19, 20] {
             assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
         }
+    }
+
+    #[test]
+    fn metal_distinguishes_equal_length_programs_and_other_hosts_keep_zero_hash() {
+        let bytes = build_shader(true);
+        let shader = crate::Container::parse(&bytes).unwrap();
+        let program = shader.part(crate::FourCC::DXIL).unwrap().data;
+        let part = shader.part(crate::FourCC::HASH).unwrap().data;
+        assert_eq!(part, container::shader_hash(program, larp_core::host::on_macos()));
+        assert_eq!(container::shader_hash(program, false), [0; 20]);
+        let mut different = program.to_vec();
+        different[2] ^= 1; // Change the shader kind without changing its length.
+        assert_ne!(container::shader_hash(program, true), container::shader_hash(&different, true));
     }
 }

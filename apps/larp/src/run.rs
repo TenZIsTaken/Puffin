@@ -25,7 +25,7 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = larp_loader::prepare(&original)?;
+    let mut prepared = larp_loader::prepare_owned(original)?;
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -56,12 +56,9 @@ pub fn run(
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    // The program is mapped from the copy `load` wrote: the file's bytes
-    // and their patched copy are not read again, and were held for the
-    // whole run (two blocks of 114.7 MB each for the title, in
-    // physical memory: one run's memory map).
+    // The loader mapped the cache file. Release the preparation buffer
+    // before loading the title's DLLs.
     drop(prepared);
-    drop(original);
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
@@ -396,10 +393,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
         if let Some(mode) = mode {
+            crate::hooks::mac_native_scale(image.base(), &mode);
             crate::hooks::upscaler_fallback(image.base(), &mode);
         }
         return Ok(false);
     }
+    let metalfx = dlss::metalfx_requested();
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
@@ -416,16 +415,25 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         ("ffxQuery", dlss::query as *const () as usize),
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+        if metalfx {
+            tracing::warn!(missing, "MetalFX upscale: switching to TAAU because a title import is missing");
+            crate::hooks::upscaler_fallback(image.base(), &mode);
+        }
         not_used(&format!("no import {missing}"));
         return Ok(false);
     }
-    // Each upscaler readied by itself: one missing leaves the other.
+    // Only the staged GPTK bridge can service a MetalFX request. A
+    // different DLL being present is no reason to install the imports if
+    // the bridge is unavailable.
     let mut ready = false;
-    for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
-        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
-    ] {
+    let mut providers = vec![(dlss::DLSS, if metalfx { "MetalFX" } else { "DLSS" }, dlss::prepare())];
+    if !metalfx {
+        providers.extend([
+            (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+            (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+        ]);
+    }
+    for (upscaler, name, prepared) in providers {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -438,8 +446,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         }
     }
     if !ready {
+        if metalfx {
+            tracing::warn!("MetalFX upscale: switching to TAAU because the bridge is unavailable");
+        }
         crate::hooks::upscaler_fallback(image.base(), &mode);
-        not_used("none of DLSS, FSR and XeSS is there");
+        not_used(if metalfx { "MetalFX unavailable" } else { "none of DLSS, FSR and XeSS is there" });
         return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not

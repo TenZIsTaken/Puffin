@@ -488,11 +488,12 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
     bytes: usize,
+    limit: usize,
 }
 
 impl Pool {
-    const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    fn new(limit: usize) -> Pool {
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0, limit }
     }
 
     /// A block of `class` given back before.
@@ -503,9 +504,9 @@ impl Pool {
     }
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
-    /// caller frees it) when the pool holds [`POOL_BYTES`] already.
+    /// caller frees it) when it would exceed the idle capacity.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+        if self.bytes + cap > self.limit {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
@@ -515,11 +516,23 @@ impl Pool {
     }
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+// Only unused blocks are capped. Reads in progress retain their full
+// allocation until the storage queue drops its last reference.
+static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| {
+    let limit = std::env::var("LARP_MIPS_READ_POOL_MB").ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or(POOL_BYTES, |mb| mb.min(POOL_BYTES >> 20) << 20);
+    Mutex::new(Pool::new(limit))
+});
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64)> {
+    let bytes = POOL.try_lock().ok()?.bytes;
+    Some((bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed)))
+}
 
 /// Whether read buffers come from the pool ([`Memory`]).
 fn read_pool() -> bool {
@@ -2883,6 +2896,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         });
     }
+    // A failed host allocation or inline detile cannot establish that the
+    // source is disposable. Only submit ranges copied out of the arena.
+    let copied = job.is_some() || upload.is_some();
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle != HANDLE
@@ -2910,7 +2926,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 }
             }
         }
-        NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
+        if copied {
+            NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
+        }
     }
     handle
 }
@@ -4146,7 +4164,7 @@ mod read_pool_tests {
 
     #[test]
     fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
-        let mut pool = Pool::new();
+        let mut pool = Pool::new(POOL_BYTES);
         assert_eq!(pool.take(3, 32 << 10), None);
         assert!(pool.give(3, 32 << 10, 0x1000));
         assert!(pool.give(3, 32 << 10, 0x2000));
@@ -4163,6 +4181,16 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn a_smaller_read_pool_only_caps_idle_bytes() {
+        let mut pool = Pool::new(4096);
+        assert!(!pool.give(1, 8192, 0x1000));
+        assert!(pool.give(0, 4096, 0x3000));
+        assert!(!pool.give(0, 4096, 0x4000));
+        assert_eq!(pool.take(0, 4096), Some(0x3000));
+        assert!(pool.give(0, 4096, 0x4000));
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

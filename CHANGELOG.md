@@ -5,6 +5,7 @@
 - Forked [VODKA 0.7.3 by skuza](https://github.com/skuza-oss/vodka/tree/8ae22b02f19c15bf0da60a8f0d4fb076004e88f7) on 2026-12-14. The release notes below describe upstream builds.
 - Renamed the runtime, launcher, installer, and portable packages. Added the Puffin logo and application icons.
 - Switched to manual updates until Puffin has a release repository.
+- Ported the [Apple silicon preview](docs/macos.md) to Puffin, including the native launcher, memory and streaming controls, shader and pipeline preparation, MetalFX and local test tools. The translated shader cache key changes with this build. Allow time for shader compilation on first use.
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 

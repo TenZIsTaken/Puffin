@@ -188,6 +188,15 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+// Render ratios are labels, not the corresponding enum indices. Both
+// native resolution and disabled motion blur must be able to write zero.
+fn field_override(s: &Setting, text: &str) -> Option<f64> {
+    if s.env == Some("LARP_FRAME_RATE") {
+        return text.trim().parse::<u32>().ok().filter(|r| (1..=1000).contains(r)).map(f64::from);
+    }
+    s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -198,12 +207,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => field_override(s, &text),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -1231,6 +1235,23 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_field_overrides_accept_labels_without_changing_fps_rules() {
+        let value = |key: &str, text: &str| {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert!(s.env.is_some());
+            field_override(s, text)
+        };
+        assert_eq!(value("scaling_mode", "1/1"), Some(0.0));
+        assert_eq!(value("scaling_mode", "2/3"), Some(2.0));
+        assert_eq!(value("scaling_mode", "1"), None);
+        assert_eq!(value("motion_blur", "OFF"), Some(0.0));
+        assert_eq!(value("motion_blur", "on"), Some(1.0));
+        assert_eq!(value("motion_blur", "30"), None);
+        assert_eq!(value("frame_rate", "57"), Some(57.0));
+        assert_eq!(value("frame_rate", "0"), None);
+    }
 
     #[test]
     fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {

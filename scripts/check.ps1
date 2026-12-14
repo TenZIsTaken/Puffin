@@ -4,7 +4,7 @@
 .SYNOPSIS
 Runs the local runtime and launcher checks without packaging or launching the game.
 .DESCRIPTION
-Runtime and Full check v0.7.2 cache compatibility after the CLI build. Source
+Runtime and Full check Puffin cache inputs and v0.7.2 disk formats. Source
 checks always run. Use the release DXC for the 182-file shader comparison.
 PUFFIN_SHADER_REPLACE_DIR selects a staged package instead of the default paths.
 .PARAMETER Scope

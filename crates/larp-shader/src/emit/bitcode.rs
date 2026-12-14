@@ -8,6 +8,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod link;
+pub(crate) use link::Kept;
 pub mod loops;
 pub mod opt;
 mod pairs;

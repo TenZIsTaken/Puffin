@@ -1,0 +1,63 @@
+/* Native title bar, shared Puffin controls, and one scrolling settings pane. */
+#app.mac { display: flex; flex-direction: column; --rail-width: clamp(176px, 21vw, 232px); }
+.mac .rail { padding: 32px 14px 22px; }
+.mac .wordmark { padding: 0 5px 30px; }
+.mac .wordmark-name { display: inline-block; font-size: 29px; }
+.mac .nav-item { justify-content: flex-start; padding-inline: 13px; }
+.mac .nav-item svg, .mac-path svg { flex: none; }
+.mac .nav-item[aria-selected="true"] svg { color: var(--accent); }
+.mac-system { display: grid; padding: 14px 11px 0; gap: 3px; font-size: 12px; color: var(--fg-muted); }
+.mac-system strong { font-size: 14px; color: var(--fg); }
+.mac-system small { font-size: 11.5px; margin-top: 12px; }
+#mac-content { background: var(--page); min-width: 0; overflow: auto; padding: 30px clamp(24px, 4vw, 62px); }
+.mac header { display: flex; align-items: center; justify-content: space-between; margin: 0 0 22px; }
+.mac h1 { font: 740 31px/1.2 var(--font-display); letter-spacing: -.03em; margin: 0; }
+.mac header .btn { color: var(--fg-muted); background: transparent; padding-inline: 8px; font-size: 13px; }
+.mac .btn svg { width: 15px; height: 15px; }
+.mac .btn-launch { min-width: 150px; height: 44px; font-size: 15px; }
+.mac-flow { display: flex; gap: clamp(12px, 2.8vw, 36px); align-items: center; padding: 19px 23px; margin-bottom: 14px;
+  background: var(--frame); border: 1px solid var(--line); border-radius: 12px; }
+.mac-flow small { display: block; font-size: 12px; color: var(--fg-muted); margin-bottom: 3px; }
+.mac-flow strong { font-size: 21px; font-weight: 650; letter-spacing: -.015em; white-space: nowrap; }
+.mac-connector { color: var(--fg-muted); display: inline-flex; }
+.mac-connector svg { width: 23px; height: 23px; }
+.mac-method { font-size: 12px; font-weight: 650; background: var(--accent-soft); color: var(--accent-hi); padding: 5px 10px; border-radius: 6px; margin-left: auto; }
+.mac-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 16px 0; min-height: 78px; }
+.mac-row + .mac-row { border-top: 1px solid var(--line); }
+.mac-row > :last-child { flex: none; }
+.mac-row strong, .mac-row label { font-weight: 650; font-size: 15px; }
+.mac-row label { cursor: pointer; }
+.mac-row p, .mac-intro { margin: 3px 0 0; font-size: 13px; font-weight: 460; line-height: 1.5; color: var(--fg-muted); }
+.mac-intro { font-size: 14px; margin: 0 0 20px; }
+.mac-row .segmented, .mac-size { width: 236px; }
+.mac-size { position: relative; }
+.mac-size .select-native { width: 100%; appearance: none; -webkit-appearance: none; padding-left: 14px; }
+.mac-size svg { position: absolute; width: 14px; height: 14px; top: 11px; right: 13px; pointer-events: none; }
+.mac .seg-btn { padding-inline: 9px; }
+#mac-content[data-tab="display"] .mac-row { min-height: 64px; padding-block: 10px; }
+#mac-content[data-tab="display"] .mac-flow { margin-bottom: 8px; }
+.mac-warning { color: var(--warn); }
+.mac-path { display: flex; align-items: center; gap: 12px; color: var(--fg-muted); background: var(--frame);
+  border-radius: var(--r); padding: 14px 16px; overflow-wrap: anywhere; font: 12px/1.5 var(--font-mono); user-select: text; }
+.mac-path svg { width: 18px; height: 18px; }
+.mac-actions { display: flex; gap: 10px; margin: 14px 0 24px; }
+.mac-status-area { flex: 1; min-width: 0; }
+#mac-status { font-size: 14px; font-weight: 600; max-height: 42px; overflow: auto; overflow-wrap: anywhere; user-select: text; }
+#mac-status::before { content: ""; display: inline-block; height: 8px; width: 8px; background: var(--fg-muted); border-radius: 50%; margin: 0 9px 1px 0; }
+#mac-status[data-state=ready]::before { background: var(--ok); }
+#mac-status[data-state=error] { font-size: 13px; color: var(--danger); }
+#mac-status[data-state=error]::before { background: var(--danger); }
+#mac-status[data-state=active]::before { background: var(--accent); }
+#mac-saved { margin-inline-start: 17px; color: var(--fg-muted); font-size: 12px; }
+@media (max-width: 890px) {
+  .mac .rail { padding-inline: 8px; }
+  .mac-row { gap: 14px; }
+  .mac-flow { gap: 14px; padding-inline: 16px; }
+  .mac-flow strong { font-size: 18px; }
+}
+@media (max-height: 650px) {
+  #mac-content { padding-block: 20px; }
+  .mac header { margin-bottom: 16px; }
+  .mac-flow { padding-block: 11px; margin-bottom: 6px; }
+  .mac-row { padding-block: 11px; min-height: 67px; }
+}

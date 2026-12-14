@@ -399,6 +399,8 @@ struct Block {
     kind: Kind,
     /// Its first pages that are committed: its chunk's.
     committed: u32,
+    /// Number of 4 KiB texture-only pages reset while this block is live.
+    reclaimed: u32,
 }
 
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
@@ -576,7 +578,49 @@ pub(crate) fn reclaim_kept() {
     }
 }
 
+/// Consult storage before acquiring the change guard or allocator lock.
+pub(crate) fn pending_texture_write(at: usize, len: usize) -> bool {
+    IN_FLIGHT.get().is_some_and(|pending| pending(at, len))
+}
+
+/// Texture placement has already identified whole 4 KiB pages whose contents
+/// are dead. Check the allocator's own extent before replacing the backing.
+/// The caller holds a change guard, so never wait for the allocator here.
+pub(crate) fn try_reclaim(at: usize, len: usize, replace: impl FnOnce() -> bool) -> bool {
+    let Ok(mut state) = STATE.try_lock() else { return false };
+    let Some(s) = state.as_mut() else { return false };
+    if crate::streamed::reclaim_failed() {
+        return false;
+    }
+    let Some(block) = s.reclaimable(at, len) else { return false };
+    if !replace() {
+        return false;
+    }
+    let pages = (len / SLOT) as u32;
+    block.reclaimed += pages;
+    RECLAIMED.fetch_add(len as u64, Relaxed);
+    true
+}
+
+static RECLAIMED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reclaimed_bytes() -> u64 {
+    RECLAIMED.load(Relaxed)
+}
+
 impl State {
+    /// Only large GPU blocks have a single owner until a whole-block release.
+    /// A one-page block can become a small page and be reused slot by slot.
+    fn reclaimable(&mut self, at: usize, len: usize) -> Option<&mut Block> {
+        if len == 0 || at % SLOT != 0 || len % SLOT != 0 {
+            return None;
+        }
+        let page = self.page_of(at)?;
+        let (&first, block) = self.blocks.range_mut(..=page).next_back()?;
+        let end = self.base + (first + block.committed) as usize * PAGE;
+        (block.kind == Kind::Gpu && block.order > 0 && at.checked_add(len)? <= end).then_some(block)
+    }
+
     fn new(base: usize, pages: u32) -> State {
         State {
             base,
@@ -601,7 +645,9 @@ impl State {
         pages: u32,
     ) {
         let limit = if crate::heaps::low_ram() { 0 } else { keep_pages() };
-        if limit > 0 && *kept + pages <= limit {
+        // A failed recommit leaves an unused GPU-only range inaccessible.
+        // From then on, do a full commit before reusing any returned block.
+        if limit > 0 && *kept + pages <= limit && !crate::streamed::reclaim_failed() {
             for p in page..page + pages {
                 let (w, b) = ((p / 64) as usize, p % 64);
                 if let Some(word) = kept_bits.get_mut(w)
@@ -800,7 +846,7 @@ impl State {
             refused_any();
             return None;
         }
-        self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        self.blocks.insert(page, Block { order: order as u8, kind, committed, reclaimed: 0 });
         self.counted += u64::from(committed) * PAGE as u64;
         Some(self.address(page))
     }
@@ -826,6 +872,9 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
+        if b.reclaimed != 0 {
+            RECLAIMED.fetch_sub(u64::from(b.reclaimed) * SLOT as u64, Relaxed);
+        }
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
@@ -2034,6 +2083,10 @@ mod tests {
 
     impl TestArena {
         fn open(pages: usize, budget: u64) -> Self {
+            Self::reserve(pages, budget, 0)
+        }
+
+        fn reserve(pages: usize, budget: u64, flags: u32) -> Self {
             use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
             TEST_TITLE_LOCK.store(false, Ordering::Release);
             TEST_USED.store(0, Relaxed);
@@ -2055,7 +2108,7 @@ mod tests {
                 None,
             );
             let len = pages * PAGE;
-            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) };
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | flags, PAGE_NOACCESS) };
             assert!(!ptr.is_null(), "VirtualAlloc reserve failed");
             let base = ptr as usize;
             open(base, len);
@@ -2320,6 +2373,75 @@ mod tests {
         unsafe { free_map(map.as_mut_ptr()) };
         assert_eq!(epochs(), [budget + 1, cpu12 + 2, cpu13 + 1, gpu + 1]);
         assert_eq!(TEST_USED.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn mac_texture_reclaim_requires_one_committed_multipage_gpu_block() {
+        let mut st = State::new(PAGE, 8);
+        let mut insert = |page, order, kind, committed| {
+            st.blocks.insert(page, Block { order, kind, committed, reclaimed: 0 });
+        };
+        insert(0, 1, Kind::Cpu, 2);
+        insert(2, 0, Kind::Gpu, 1);
+        insert(4, 2, Kind::Gpu, 3);
+        assert!(st.reclaimable(PAGE, PAGE).is_none());
+        assert!(st.reclaimable(3 * PAGE, PAGE).is_none());
+        assert!(st.reclaimable(4 * PAGE, PAGE).is_none());
+        assert!(st.reclaimable(5 * PAGE + 1, PAGE).is_none());
+        assert!(st.reclaimable(5 * PAGE, 1).is_none());
+        assert!(st.reclaimable(5 * PAGE, 0).is_none());
+        assert!(st.reclaimable(5 * PAGE, 3 * PAGE).is_some());
+        assert!(st.reclaimable(7 * PAGE, PAGE + SLOT).is_none());
+        assert!(st.reclaimable(8 * PAGE, PAGE).is_none());
+    }
+
+    #[test]
+    fn mac_texture_reclaim_preserves_neighbors_and_write_watch() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch};
+        use crate::streamed::reclaim_texture;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = 3 * PAGE;
+        let _arena = TestArena::reserve(4, bytes as u64, MEM_WRITE_WATCH);
+        let mut map = single_physical_map(bytes as u64);
+        // SAFETY: the isolated map and its fresh allocation belong to this test.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let base = map_dest(&map);
+        let (at, len) = (base + SLOT, bytes - 2 * SLOT);
+        // SAFETY: the sole owner uses only committed bytes and allows the
+        // middle range to be discarded. Keep no slice over the replacement.
+        unsafe {
+            std::ptr::write_bytes(base as *mut u8, 0x5a, bytes);
+            let reading = crate::title_memory_reading(at, SLOT);
+            assert!(!reclaim_texture(at, len));
+            drop(reading);
+            let changing = crate::title_memory_remapping(at, SLOT);
+            assert!(!reclaim_texture(at, len));
+            drop(changing);
+            assert_eq!(*(at as *const u8), 0x5a);
+            assert!(reclaim_texture(at, len));
+            assert_eq!(reclaimed_bytes(), len as u64);
+            assert_eq!(TEST_USED.load(Relaxed), bytes as u64);
+            let bytes_now = std::slice::from_raw_parts(base as *const u8, bytes);
+            assert!(bytes_now[..SLOT].iter().all(|&b| b == 0x5a));
+            assert!(bytes_now[SLOT..bytes - SLOT].iter().all(|&b| b == 0));
+            assert!(bytes_now[bytes - SLOT..].iter().all(|&b| b == 0x5a));
+            assert_eq!(ResetWriteWatch(base as *const _, bytes), 0);
+            (at as *mut u8).write_volatile(1);
+            ((at + len - 1) as *mut u8).write_volatile(2);
+            let mut addresses = [std::ptr::null_mut(); 3];
+            let mut count = addresses.len();
+            let mut width = 0;
+            assert_eq!(GetWriteWatch(0, base as *const _, bytes, addresses.as_mut_ptr(), &mut count, &mut width), 0);
+            assert_eq!((count, width), (2, 4096));
+            let mut written = [addresses[0] as usize, addresses[1] as usize];
+            written.sort_unstable();
+            assert_eq!(written, [at, at + len - SLOT]);
+            free_map(map.as_mut_ptr());
+        }
+        assert_eq!(reclaimed_bytes(), 0);
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert!(!try_reclaim(at, len, || panic!("released block")));
     }
 
     #[test]

@@ -1490,6 +1490,24 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[global], &[]);
 }
 
+// Adapted from mathiash98/vodka-macos f1fa732 (GPL-3.0).
+// Order the clear's UAV writes before subsequent consumers on Metal.
+const HISTOGRAM_CLEAR: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+};
+
+pub(crate) fn after_histogram_clear(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, after histogram clear): global {}", HISTOGRAM_CLEAR.text()));
+        other_barrier(list);
+    }
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    record(&list.list7, &[HISTOGRAM_CLEAR], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
@@ -2630,6 +2648,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn metal_histogram_clear_orders_compute_writes_on_both_queue_types() {
+        assert_eq!(HISTOGRAM_CLEAR.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(HISTOGRAM_CLEAR.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(HISTOGRAM_CLEAR.global_takes());
+        assert_eq!(sanitize_compute_global(&HISTOGRAM_CLEAR), HISTOGRAM_CLEAR);
     }
 
     #[test]

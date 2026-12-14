@@ -22,6 +22,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+pub(crate) use larp_core::host::on_wine;
 
 mod cardwait;
 mod sweepfree;
@@ -271,6 +272,9 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    /// Immutable source for D3DMetal's indirect budget reset. Kept alive
+    /// across submissions, including repeated executions of a closed list.
+    budget_zeros: OnceLock<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2072,7 +2076,9 @@ fn checked_device(
     vendor: u32,
     usage: HostUse,
 ) -> Result<(ID3D12Device, bool), DeviceFailure> {
-    if vendor == 0x10de {
+    // D3DMetal can advertise a PC vendor for compatibility. As in
+    // mathiash98/vodka-macos f1fa732, skip its driver-specific setup.
+    if larp_core::host::pc_vendor(vendor) == Some(0x10de) {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
@@ -2091,6 +2097,12 @@ fn checked_device(
         D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
             .inspect_err(|error| tracing::warn!(%error, "host device: D3D12CreateDevice failed"))?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        if larp_core::host::mullion_requested() {
+            if !larp_core::host::winemetal_loaded() {
+                return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "Mullion requested but winemetal.dll is absent").into());
+            }
+            tracing::info!("Mullion: winemetal.dll loaded with the game device");
+        }
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
             .inspect_err(|error| tracing::warn!(%error, "host device: shader model query failed"))?;
@@ -2175,8 +2187,29 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
     ))
 }
 
+// Ten u32 words carry the budget and the clamp's per-list statistics.
+const BUDGET_BYTES: u64 = 10 * size_of::<u32>() as u64;
+
+impl Host {
+    // D3DMetal can accept WriteBufferImmediate but leave stale counters.
+    // Adapted from mathiash98/vodka-macos f1fa732. One immutable upload is
+    // shared across lists, so resets cost neither a new mapping nor a wait.
+    fn budget_zeros(&self) -> Option<&ID3D12Resource> {
+        self.budget_zeros.get_or_init(|| {
+            let (buffer, data) = self.upload_buffer(Pool::Bind, BUDGET_BYTES)?;
+            if data.is_null() {
+                return None;
+            }
+            // SAFETY: the whole upload is mapped and still private.
+            unsafe { data.write_bytes(0, BUDGET_BYTES as usize) };
+            name(&buffer, || "indirect budget zeros".to_owned());
+            Some(buffer)
+        }).as_ref()
+    }
+}
+
 #[test]
-#[ignore = "requires a D3D12 device with WriteBufferImmediate"]
+#[ignore = "requires a D3D12 device with WriteBufferImmediate or D3DMetal"]
 fn indirect_budget_only_maps_counters_for_diagnostics() {
     let device = host().expect("D3D12 host");
     let list = device.new_list().expect("open list");
@@ -2287,8 +2320,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         let (device, selected, desc) = select_device(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
-        let nvidia = desc.VendorId == 0x10de;
-        let amd = desc.VendorId == 0x1002;
+        let vendor = larp_core::host::pc_vendor(desc.VendorId).unwrap_or_default();
+        let nvidia = vendor == 0x10de;
+        let amd = vendor == 0x1002;
         let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);
         // Set these before any worker, heap probe, or translation cache key
         // is made (vodka-rdna 830c64b, 48f5910). The console DXGI shim
@@ -2296,13 +2330,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
-        let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
+        let rx_9000 = larp_shader::emit::set_host_rx_9000(vendor, desc.DeviceId);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
         }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
-        let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
+        let shadow_od = crate::shader_replace::needs_shadow_od(vendor, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
         tracing::info!(
@@ -2310,6 +2344,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             vendor = format_args!("{:#06x}", desc.VendorId),
             device = format_args!("{:#06x}", desc.DeviceId),
             vram_mib = desc.DedicatedVideoMemory >> 20,
+            darwin = larp_core::host::on_macos(),
             rdna2,
             "host device: selected hardware adapter"
         );
@@ -2418,6 +2453,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            budget_zeros: OnceLock::new(),
         })
     }
 }
@@ -4596,6 +4632,9 @@ impl CardCompares {
 
 #[cfg(test)]
 mod card_compare_tests;
+
+#[cfg(test)]
+mod metal_tests;
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
 /// steps' counts (`crate::safecopy::steps_line`).
@@ -7233,6 +7272,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                if completed.contains(&u64::MAX) && larp_core::host::on_macos() {
+                    drop(line);
+                    fail(format_args!("device removed before the relay could retire a submission"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -7254,13 +7297,9 @@ fn relay_worker() {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
+                if let Ok(armed) = cardwait::arm(&host.fences[queue], target, event) {
+                    wait_card(armed, "the relay");
+                } else {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -9943,11 +9982,18 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                // Once submitted, this readback must retain its buffer
+                // until the signal. A failed signal cannot be polled.
+                if let Err(error) = graphics.Signal(fence, sent) {
+                    if larp_core::host::on_macos() {
+                        fail(format_args!("could not fence a mip level readback ({error})"));
+                    }
+                    return Err(error);
+                }
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                let target = cardwait::arm(fence, sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(target, "a mip level read back");
                 Ok(())
             })()
         };
@@ -10101,9 +10147,9 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
+                let target = cardwait::arm(&fence, sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
+                wait_card(target, "card copies fetched");
                 drop(waiting);
                 Ok(after)
             })()
@@ -10532,9 +10578,9 @@ impl Host {
                     crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                    let target = cardwait::arm(&self.fences[crate::queues::GRAPHICS], value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(target, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11893,10 +11939,10 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    cardwait::arm(&self.fences[crate::queues::GRAPHICS], value, self.event)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(target) => {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
@@ -11918,7 +11964,7 @@ impl Host {
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                            cardwait::wait(target, "a synchronous submission", on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -13958,12 +14004,18 @@ impl HostList {
     }
 
     /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// them itself (upload copy or immediate write). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let host = host()?;
+        // Fall back to the mapped budget if there is no way to reset it.
+        if larp_core::host::on_macos() {
+            host.budget_zeros()?;
+        } else {
+            self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        }
+        let buffer = host.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -13973,15 +14025,6 @@ impl HostList {
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
         self.flush_pending_barriers();
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -13990,7 +14033,18 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            if larp_core::host::on_macos() {
+                let source = host().and_then(Host::budget_zeros).expect("checked by make_card_budget");
+                self.list.CopyBufferRegion(card, 0, source, 0, BUDGET_BYTES);
+            } else {
+                let list2 = self.list.cast::<ID3D12GraphicsCommandList2>().expect("checked by make_card_budget");
+                let at = card.GetGPUVirtualAddress();
+                let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at + offset,
+                    Value: 0,
+                });
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            }
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -14027,7 +14081,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(mapped, 0, card, 0, BUDGET_BYTES);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -15016,15 +15070,16 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(target: cardwait::Target<'_>, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, || {
+        cardwait::wait(target, what, || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
         return;
     }
+    let event = target.event;
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
@@ -15116,19 +15171,6 @@ unsafe extern "system" {
         size: usize,
         written: *mut usize,
     ) -> i32;
-}
-
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    })
 }
 
 /// Copies host memory into title memory after a submission (what shaders
@@ -15716,6 +15758,7 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
+        crate::dlssfg::metalfx::report(self.frames, elapsed.as_secs_f64());
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -16152,11 +16195,14 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            // Advance the target-view epoch strictly before `ResizeBuffers`
-            // releases the old back buffers (`self.presenter` is locked).
-            invalidate_target_views();
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                return None;
+            }
             crate::framewarp::before_resize();
+            // A paced HUD draw can cache an old back buffer until the pacer
+            // stops. Advance the epoch after that final draw and before
+            // ResizeBuffers can reuse the resource address.
+            invalidate_target_views();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -16242,6 +16288,14 @@ impl Host {
                 copy.hold(Box::new(scene.clone()));
             }
             copy.note_gpu_work();
+            if larp_core::host::on_macos() {
+                // A queued copy can outlive the title's last reference to a plane.
+                // Retain each source until the copy list is recycled (vodka-macos f1fa732).
+                copy.keep(texture);
+                for plane in &over {
+                    copy.keep(&plane.0.texture);
+                }
+            }
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
@@ -16254,7 +16308,6 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
@@ -16280,14 +16333,34 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            // Only filter a separate scene plane. Readbacks, diagnostics and
+            // frame generation rely on the original copy-source layout.
+            let clean = if drawn && !read_now && !xefg && sl_warped.is_none()
+                && direct_warped.is_none() && !cfg!(feature = "diagnostics")
+            {
+                crate::planes::scene_pass(&self.device, &desc, format)
+            } else {
+                None
+            };
+            let access = if clean.is_some() {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, access);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
+            if let Some(pass) = clean {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                pass.record(self, list, &back, size, texture, format);
+            } else {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -16297,7 +16370,9 @@ impl Host {
                 }
             }
             if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
                 for plane in &over {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
@@ -16362,7 +16437,7 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                presented(p.swap_chain.Present(sync_interval, flags), false);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -16702,9 +16777,16 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
+pub(crate) fn presented(result: windows::core::HRESULT, generated: bool) {
+    crate::dlssfg::metalfx::presented(generated, result.0 == 0);
     crate::overlay::perf::presented();
     if result.0 == 0 {
+        // Timestamp the completed API call. This includes the pacer thread
+        // and is independent of title frame timing or physical scan-out.
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| larp_core::host::on_macos() && std::env::var("LARP_MEM_LOG").as_deref() == Ok("1")) {
+            tracing::info!(generated, "Mac swap chain present");
+        }
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -16805,6 +16887,11 @@ impl Host {
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
+        // Apple silicon has no separate VRAM pool. The pager and heap
+        // heuristics treat zero as an unknown discrete memory size.
+        if larp_core::host::on_macos() {
+            return 0;
+        }
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -16881,6 +16968,15 @@ impl Host {
         self.shared_buffer(pool, size)
     }
 
+    fn shared_properties() -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    }
+
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
@@ -16888,12 +16984,7 @@ impl Host {
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
+        let heap = Self::shared_properties();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -17148,19 +17239,19 @@ impl Host {
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
-    /// 64 KiB) placed over the whole of a heap of its own in the card's
-    /// memory, with the heap: the buffer's bytes are the heap's, so a
+    /// 64 KiB) placed after `prefix` bytes in a heap of its own in the card's
+    /// memory, with the heap. The buffer's bytes are the heap's, so a
     /// further buffer placed in the heap shows the same bytes from another
     /// first byte ([`Host::uav_buffer_from`]). Zeroed, as a committed buffer
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, prefix: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: prefix.checked_add(size.max(1))?,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17179,13 +17270,13 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, prefix, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
 
     /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
-    /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
+    /// (shared storage on Apple silicon, `D3D12_HEAP_TYPE_GPU_UPLOAD` elsewhere), the buffer
     /// mapped: what the CPU writes there the card reads in place, with no
     /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
     /// where the host has no such heaps (Windows 11 before 24H2, or no large
@@ -17195,19 +17286,26 @@ impl Host {
         &self,
         pool: Pool,
         size: u64,
+        prefix: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
-        if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
+        // Adapted from mathiash98/vodka-macos f1fa732. The opt-in caller
+        // keeps queueing copies for ranges still used by an earlier frame.
+        let properties = if larp_core::host::on_macos() {
+            Self::shared_properties()
+        } else if crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            }
+        } else {
             return None;
-        }
+        };
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                ..Default::default()
-            },
+            SizeInBytes: prefix.checked_add(size.max(1))?,
+            Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
@@ -17218,7 +17316,7 @@ impl Host {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
         };
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, prefix, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: a live buffer in a CPU-visible heap; nothing read back:

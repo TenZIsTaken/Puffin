@@ -152,7 +152,34 @@ fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<
     }
 }
 
+// D3DMetal charges upload, readback and shared heaps to the same unified
+// memory budget. The adapter reports no dedicated VRAM, which otherwise
+// selects the 128 MiB desktop heap size for all three pools.
+fn small_heaps() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let enabled = larp_core::host::on_macos()
+            && std::env::var("LARP_MACOS_SMALL_HEAPS").as_deref() == Ok("1");
+        if enabled {
+            tracing::info!("Mac buffer heaps: 64 MiB uploads, 32 MiB readback and shared");
+        }
+        enabled
+    })
+}
+
+fn unified_heap_size(kind: Kind) -> Option<u64> {
+    match kind {
+        // One spare can serve two of the largest upload requests.
+        Kind::Upload => Some(2 * MOST),
+        Kind::ReadBack | Kind::Shared => Some(MOST),
+        Kind::Card | Kind::CardTilesFixed => None,
+    }
+}
+
 fn heap_size_of(kind: Kind) -> u64 {
+    if small_heaps() && let Some(size) = unified_heap_size(kind) {
+        return size;
+    }
     static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let card = if kind == Kind::Card {
         *CARD.get_or_init(|| {
@@ -340,6 +367,16 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
     }
 }
 
+// D3DMetal reports the same usage in both DXGI segments. A lower
+// launcher budget should trim cold excess without suppressing refill.
+fn near_unified_budget(system: u64, used: u64, budget: u64) -> bool {
+    !(system > 0 && used > system / 4 * 3) && budget > 0 && used > budget / 4 * 3
+}
+
+fn trim_unified_upload(empty: usize, since: Option<u64>, now: u64) -> bool {
+    empty > 1 && since.is_some_and(|t| now.saturating_sub(t) >= SPARE_IDLE_MS)
+}
+
 /// Trim one cold spare per tick. Under moderate RAM pressure only the
 /// newest warm spare survives, and under critical pressure none do.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
@@ -350,7 +387,12 @@ pub(crate) fn second() {
     if ram {
         crate::pager::reclaim_kept();
     }
-    let video = crate::host::host().and_then(|h| h.video_memory());
+    let (video, near) = if small_heaps() {
+        let f = crate::cardmem::fresh_figures();
+        (f.map(|f| [0, 0, f.system, f.used]), f.is_some_and(|f| near_unified_budget(f.system, f.used, f.budget)))
+    } else {
+        (crate::host::host().and_then(|h| h.video_memory()), false)
+    };
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
@@ -369,7 +411,11 @@ pub(crate) fn second() {
         let empty = empties.clone().count();
         let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
+            if slot.as_ref().is_some_and(|h| h.empty() && if near && !pressure {
+                trim_unified_upload(empty, h.empty_since, now)
+            } else {
+                trim_upload(empty, h.empty_since, now, limit, newest == Some(i))
+            }) {
                 if let Some(heap) = slot.take() {
                     retired.push((Kind::Upload, heap));
                 }
@@ -885,6 +931,31 @@ mod tests {
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+    }
+
+    #[test]
+    fn unified_heaps_fit_every_placed_buffer_and_preserve_card_policy() {
+        assert_eq!(unified_heap_size(Kind::Card), None);
+        assert_eq!(unified_heap_size(Kind::CardTilesFixed), None);
+        for kind in [Kind::Upload, Kind::Shared, Kind::ReadBack] {
+            let size = unified_heap_size(kind).unwrap();
+            assert!(size.is_multiple_of(STEP) && size >= MOST);
+            assert_eq!(size, if kind == Kind::Upload { 64 << 20 } else { 32 << 20 });
+        }
+    }
+
+    #[test]
+    fn unified_budget_keeps_a_spare_and_trims_only_cold_excess() {
+        let system = 12_124 << 20;
+        let effective = 7_168 << 20;
+        assert!(!near_unified_budget(system, effective * 3 / 4, effective));
+        assert!(near_unified_budget(system, 6_721 << 20, effective));
+        assert!(!near_unified_budget(system, system * 3 / 4 + 1, effective));
+        assert!(!near_unified_budget(0, 42, 0));
+        assert!(!trim_unified_upload(2, None, u64::MAX));
+        assert!(!trim_unified_upload(2, Some(20), SPARE_IDLE_MS + 19));
+        assert!(trim_unified_upload(2, Some(20), SPARE_IDLE_MS + 20));
+        assert!(!trim_unified_upload(1, Some(20), u64::MAX));
     }
 
     #[test]

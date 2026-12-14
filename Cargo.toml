@@ -87,3 +87,10 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Keep the Apple silicon iteration build small enough for a 16 GiB host.
+[profile.macdev]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

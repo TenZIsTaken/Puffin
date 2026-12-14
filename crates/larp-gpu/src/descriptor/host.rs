@@ -351,12 +351,24 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// views in the retail game) plus the lists' slots ([`SINGLES`],
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
-const UNCAPPED_VIEWS: u32 = 1 << 21;
+pub(crate) const UNCAPPED_VIEWS: u32 = 1 << 21;
 
 // vkd3d can accept a larger heap even though replacement shaders still
 // require the portable layout (PR #204).
 fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
     !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
+}
+
+/// D3DMetal can use the larger layout only with matching replacement
+/// shaders, even when its adapter accepts the allocation. All other hosts
+/// follow their existing Wine and driver checks.
+fn view_count(macos: bool, wide_pack: bool, probe: bool, fits: impl FnOnce(u32) -> bool) -> u32 {
+    let probe = if macos { wide_pack } else { probe };
+    if probe && fits(UNCAPPED_VIEWS) {
+        UNCAPPED_VIEWS
+    } else {
+        PORTABLE_VIEWS
+    }
 }
 
 /// Picks, once, the null slot at the end of every host view heap and tells
@@ -402,11 +414,14 @@ pub(crate) fn probe_view_limit() {
             larp_shader::emit::host_is_amd(),
             std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
         );
-        let views = if probe && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        let macos = larp_core::host::on_macos();
+        let views = view_count(macos, crate::shader_replace::wide_available(), probe, fits);
+        if macos && views == PORTABLE_VIEWS {
+            tracing::warn!(
+                wide_pack = crate::shader_replace::wide_available(),
+                "D3DMetal: using portable descriptor limits, wide shader pack or large heap unavailable"
+            );
+        }
         tracing::info!(
             views,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
@@ -5355,6 +5370,23 @@ mod tests {
         assert!(super::probe_large_heap(false, true, Some("1")));
         assert!(!super::probe_large_heap(true, false, None));
         assert!(!super::probe_large_heap(true, true, Some("1")));
+    }
+
+    #[test]
+    fn metal_wide_heap_requires_both_pack_and_device_support() {
+        use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, title_end, view_count};
+        let views = view_count(true, true, false, |size| size == 2_097_152);
+        assert_eq!(views, UNCAPPED_VIEWS);
+        assert_eq!(views - 1, 2_097_151);
+        assert_eq!(title_end(views), 1_703_934);
+        assert!(title_end(views) >= 1_245_184);
+        assert_eq!(title_end(views) + 1, 1_703_935);
+        assert_eq!(view_count(true, false, true, |_| panic!("missing pack")), PORTABLE_VIEWS);
+        assert_eq!(view_count(true, true, false, |_| false), PORTABLE_VIEWS);
+        assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
+        // Non-Mac hosts keep their original probe decision.
+        assert_eq!(view_count(false, true, false, |_| panic!("Wine")), PORTABLE_VIEWS);
+        assert_eq!(view_count(false, false, true, |_| true), UNCAPPED_VIEWS);
     }
 
     #[test]

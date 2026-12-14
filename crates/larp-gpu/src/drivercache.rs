@@ -163,6 +163,10 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        // D3DMetal has no NVIDIA DXCache mappings to trim.
+        if larp_core::host::on_macos() {
+            return;
+        }
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;

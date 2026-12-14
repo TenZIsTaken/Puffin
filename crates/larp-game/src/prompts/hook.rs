@@ -696,6 +696,14 @@ fn live_names() -> &'static [Box<[u8]>] {
     })
 }
 
+static ICON_OBSERVER: OnceLock<fn(u32)> = OnceLock::new();
+
+/// Observe the title's original icon requests, independent of the player's
+/// chosen prompt style. A missing hook leaves the account picker manual.
+pub fn on_icon_request(observer: fn(u32)) {
+    let _ = ICON_OBSERVER.set(observer);
+}
+
 /// The class to look up in place of `name`: an icon class of the title's
 /// becomes that icon's live class, which shows every look, when every icon
 /// movie served exports it; the live icons' probe becomes the marker of the
@@ -713,6 +721,9 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
+    if let Some(observer) = ICON_OBSERVER.get() {
+        observer(number);
+    }
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
     if exported & (1 << number) == 0 {
         return None;

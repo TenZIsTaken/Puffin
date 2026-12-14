@@ -48,7 +48,8 @@
 //! `LARP_STREAMED_FINAL_CHECK=1` checks the title's statement
 //! (`crate::finals`).
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use smallvec::SmallVec;
 
@@ -162,10 +163,9 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// The content of `pages` (title memory, committed; sorted, apart) goes back
 /// to the system, the range left committed: `DiscardVirtualMemory`, which
 /// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET` (under Wine both come
-/// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
-/// and a later read finds zeros). What each did is counted
-/// (`crate::mips::given_up`).
+/// where it refuses, `VirtualAlloc` with `MEM_RESET`. Wine's advice can
+/// leave the bytes resident on Darwin. There we can replace the backing
+/// of eligible pages first. What each did is counted (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() {
@@ -173,8 +173,15 @@ fn give_up(pages: &[(usize, usize)]) {
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
+    let reclaim = reclaim_enabled();
     for &(a, b) in pages {
         let len = b - a;
+        // SAFETY: placed_pages returned whole texture-only pages. The
+        // placement and its source allocation are live for this call.
+        if reclaim && !reclaim_failed() && unsafe { reclaim_texture(a, len) } {
+            discarded += len as u64;
+            continue;
+        }
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and
         // which nothing reads here again (above).
@@ -192,6 +199,98 @@ fn give_up(pages: &[(usize, usize)]) {
         }
     }
     crate::mips::given_up(discarded, reset, refused);
+}
+
+fn reclaim_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_MACOS_RECLAIM").as_deref() == Ok("1")
+    })
+}
+
+static RECLAIM_BYTES: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_RANGES: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_NS: AtomicU64 = AtomicU64::new(0);
+static DECOMMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static RECOMMIT_RETRIES: AtomicU64 = AtomicU64::new(0);
+static RECOMMIT_FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reclaim_failed() -> bool {
+    RECOMMIT_FAILED.load(Relaxed) != 0
+}
+
+/// These are bytes processed, not a measurement of macOS resident memory.
+pub(crate) fn reclaim_summary() {
+    if larp_core::host::on_macos() {
+        tracing::info!(
+            enabled = reclaim_enabled(),
+            discarded_total_mb = crate::mips::given_up_bytes() >> 20,
+            reclaimed_total_mb = RECLAIM_BYTES.load(Relaxed) >> 20,
+            reclaimed_live_mb = crate::pager::reclaimed_bytes() >> 20,
+            ranges = RECLAIM_RANGES.load(Relaxed),
+            total_ms = RECLAIM_NS.load(Relaxed) / 1_000_000,
+            decommit_refused = DECOMMIT_REFUSED.load(Relaxed),
+            recommit_retries = RECOMMIT_RETRIES.load(Relaxed),
+            recommit_failed = RECOMMIT_FAILED.load(Relaxed),
+            "Mac texture source pages"
+        );
+    }
+}
+
+/// Skip the change if a reader, remap or pager operation conflicts. The
+/// change guard covers both calls, so late accesses wait for the mapping.
+///
+/// # Safety
+/// The placement owns the range throughout the call. All its bytes are
+/// disposable after the detiler took a snapshot or finished synchronously.
+pub(crate) unsafe fn reclaim_texture(at: usize, len: usize) -> bool {
+    let start = std::time::Instant::now();
+    if crate::pager::pending_texture_write(at, len) {
+        return false;
+    }
+    let Some(guard) = crate::watch::try_title_memory_remapping(at, len) else { return false };
+    let mut failed = false;
+    let done = crate::pager::try_reclaim(at, len, || {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: fully covered pages in one live, private, multipage GPU
+        // block. No file read remains and no retained data overlaps them.
+        if unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } == 0 {
+            DECOMMIT_REFUSED.fetch_add(1, Relaxed);
+            return false;
+        }
+        // SAFETY: the same reservation is still ours. Recommit with the
+        // protection used by the pager, preserving MEM_WRITE_WATCH.
+        let commit = |a: usize, n| !unsafe { VirtualAlloc(a as *const _, n, MEM_COMMIT, PAGE_READWRITE) }.is_null();
+        if !commit(at, len) {
+            RECOMMIT_RETRIES.fetch_add(1, Relaxed);
+            if !restore_pages(at, len, commit) {
+                // Publish before dropping the pager lock. This block must
+                // go through a full commit on its next hand-out even if
+                // there is room in the returned-page cache.
+                RECOMMIT_FAILED.fetch_add(1, Relaxed);
+                failed = true;
+            }
+        }
+        true
+    });
+    drop(guard);
+    if failed {
+        tracing::error!(len, "Mac texture page recommit failed, disabling reclaim and returned-page caching");
+    }
+    RECLAIM_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    if done {
+        RECLAIM_RANGES.fetch_add(1, Relaxed);
+        RECLAIM_BYTES.fetch_add(len as u64, Relaxed);
+    }
+    done
+}
+
+fn restore_pages(at: usize, len: usize, mut commit: impl FnMut(usize, usize) -> bool) -> bool {
+    let mut restored = true;
+    for page in (at..at + len).step_by(4096) {
+        restored &= commit(page, 4096);
+    }
+    restored
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy
@@ -312,6 +411,16 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::placement_chunks;
+
+    #[test]
+    fn page_repair_attempts_every_page_even_after_failure() {
+        let mut attempts = Vec::new();
+        assert!(!super::restore_pages(4096, 3 * 4096, |page, size| {
+            attempts.push((page, size));
+            page != 8192
+        }));
+        assert_eq!(attempts, [(4096, 4096), (8192, 4096), (12288, 4096)]);
+    }
 
     #[test]
     fn placement_chunks_filter_zero_ranges_without_spilling() {
