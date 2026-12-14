@@ -71,7 +71,7 @@ fn empty_config_has_the_windows_wire_defaults() {
     let defaults = json!({
         "language": "auto",
         "rememberWindowState": true,
-        "theme": {"preset": "ember", "colors": {}},
+        "theme": {"preset": "cobalt", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
             "bindings": "", "shaderReplace": "", "modsDir": ""

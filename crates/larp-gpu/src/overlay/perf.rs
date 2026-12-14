@@ -634,10 +634,10 @@ mod sampler {
     /// A pool's colour, harmonized with the Puffin launcher theme palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange
+            Pool::Streamed => super::super::accent_rgb(),
             Pool::Textures => [0xfb, 0xbf, 0x24],   // Warm amber
             Pool::Copies => [0x4a, 0xde, 0x80],     // Ready green
-            Pool::FedHeap => [0x38, 0xbd, 0xf8],    // Crisp sky
+            Pool::FedHeap => [0x54, 0xe5, 0xf2],    // Cyan
             Pool::Geometry => [0xc0, 0x84, 0xfc],   // Soft violet
             Pool::RayTracing => [0xf8, 0x71, 0x71], // Coral red
             Pool::Bind => [0x2d, 0xd4, 0xbf],       // Teal
@@ -646,7 +646,7 @@ mod sampler {
             Pool::RayReconstruction => [0x81, 0x8c, 0xf8], // Periwinkle
             Pool::Upload => [0xa3, 0xe6, 0x35],     // Lime
             Pool::ReadBack => [0xd6, 0xb2, 0x8a],   // Sand
-            Pool::Diagnostics => [0xa8, 0x9f, 0x96],// Warm stone
+            Pool::Diagnostics => super::super::palette().fg_muted,
             Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright gold
         }
     }

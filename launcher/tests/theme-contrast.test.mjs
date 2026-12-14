@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { PALETTE_PRESETS } from '../src/palette.ts'
+import { DEFAULT_PRESET, PALETTE_PRESETS, buildThemeForPreset, resolveEffectiveTokens } from '../src/palette.ts'
 
 const css = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 const rgb = hex => hex.match(/[a-f0-9]{2}/gi).map(pair => parseInt(pair, 16) / 255)
@@ -18,6 +18,22 @@ function readable(label, foreground, background) {
   const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
   assert.ok(contrast >= 4.5, label + ' contrast ' + contrast.toFixed(2))
 }
+
+test('both launchers start in Cobalt and keep blue controls readable', () => {
+  const theme = buildThemeForPreset(DEFAULT_PRESET)
+  assert.deepEqual(theme, { preset: 'cobalt', colors: {} })
+  const tokens = resolveEffectiveTokens(theme)
+  const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+  for (const [page, config] of [['index.html', 'tauri.conf.json'], ['mac.html', 'tauri.macos.conf.json']]) {
+    assert.ok(read(page).includes(`data-theme="${DEFAULT_PRESET}"`))
+    const window = JSON.parse(read('src-tauri/' + config)).app.windows[0]
+    assert.equal(window.backgroundColor, tokens.bg)
+  }
+  const blue = rgb(tokens.accent)
+  readable('Play and selected options', rgb(tokens['accent-fg']), blue)
+  readable('accent on raised controls', blue, rgb(tokens.surface))
+  readable('accent on hover', blue, rgb(tokens['surface-hover']))
+})
 
 test('theme defaults keep descriptions and warnings readable on their actual surfaces', () => {
   const themes = css('theme.css')

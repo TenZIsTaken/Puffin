@@ -10,7 +10,7 @@
       "height": 680,
       "minWidth": 800,
       "minHeight": 560,
-      "backgroundColor": "#0c0b0a"
+      "backgroundColor": "#06080c"
     }]
   },
   "bundle": { "icon": ["icons/icon.png", "icons/icon.icns"] }

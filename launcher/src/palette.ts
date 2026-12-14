@@ -33,26 +33,27 @@ export const THEME_TOKENS: ThemeTokenMeta[] = [
 ]
 
 export const CORE_TOKEN_KEYS = ['bg', 'surface', 'fg', 'accent'] as const
+export const DEFAULT_PRESET = 'cobalt'
 
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
-    id: 'ember',
-    backendPreset: 'ember',
-    name: 'Ember',
-    tagline: 'Dark volcanic charcoal & orange',
+    id: DEFAULT_PRESET,
+    backendPreset: DEFAULT_PRESET,
+    name: 'Cobalt',
+    tagline: 'Black with bright blue accents',
     scheme: 'dark',
     tokens: {
-      bg: '#0c0b0a',
-      'bg-elevated': '#141210',
-      surface: '#1c1917',
-      'surface-hover': '#26221f',
-      border: '#2a2522',
-      'border-strong': '#433b35',
-      fg: '#f5f2ee',
-      'fg-muted': '#a89f96',
-      'fg-subtle': '#736a62',
-      accent: '#f97316',
-      'accent-fg': '#140900',
+      bg: '#06080c',
+      'bg-elevated': '#0d1118',
+      surface: '#161d28',
+      'surface-hover': '#202b3b',
+      border: '#263244',
+      'border-strong': '#40526c',
+      fg: '#f2f7ff',
+      'fg-muted': '#a6b5ca',
+      'fg-subtle': '#8494ab',
+      accent: '#469dff',
+      'accent-fg': '#04101f',
       ok: '#4ade80',
       warn: '#fbbf24',
       danger: '#f87171',
@@ -205,7 +206,7 @@ export function detectActivePreset(theme: Theme): PresetId {
   const found = PALETTE_PRESETS.find(
     preset => preset.id !== 'ink' && preset.backendPreset === theme.preset,
   )
-  return found ? found.id : 'ember'
+  return found ? found.id : DEFAULT_PRESET
 }
 
 export function hasCustomTokenOverrides(theme: Theme): boolean {

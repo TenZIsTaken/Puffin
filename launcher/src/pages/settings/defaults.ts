@@ -1,7 +1,7 @@
 import { pinKeys, type Pin } from '../../runner-settings'
 import { flashSaved } from '../../feedback'
 import { t } from '../../i18n'
-import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
+import { DEFAULT_PRESET, applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
 import { flushSettingWrites, saveConfig } from '../../persistence'
 import { isFieldModified, tx } from '../../render'
 import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
@@ -21,7 +21,7 @@ export function changedSettings(sections: Section[]): Set<string> {
         const id = key.slice(7) as Pin
         if (state.config.linux.pins[id] !== state.boot.platform.defaultPins?.[id]) changed.add(key)
       } else if (key === 'theme') {
-        if (detectActivePreset(state.config.theme) !== 'ember' || hasCustomTokenOverrides(state.config.theme)) changed.add(key)
+        if (detectActivePreset(state.config.theme) !== DEFAULT_PRESET || hasCustomTokenOverrides(state.config.theme)) changed.add(key)
       } else if (key === 'language') {
         if (state.config.language !== 'auto') changed.add(key)
       } else if (key === 'uiScale') {
@@ -114,7 +114,7 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
     await applyUiScale()
     flashSaved(t('Saved'))
   } else if (key === 'theme') {
-    state.config.theme = buildThemeForPreset('ember')
+    state.config.theme = buildThemeForPreset(DEFAULT_PRESET)
     applyThemeToDocument(state.config.theme)
     views.renderPane()
     await saveConfig(t('Color Theme'))

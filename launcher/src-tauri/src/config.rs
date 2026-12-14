@@ -159,14 +159,27 @@ impl Default for LaunchOptions {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Theme {
+    #[serde(deserialize_with = "read_preset")]
     pub preset: String,
     pub colors: settings::Values,
+}
+
+const DEFAULT_PRESET: &str = "cobalt";
+
+// Accept the old default in saved profiles without touching custom colors.
+fn read_preset<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let preset = String::deserialize(input)?;
+    Ok(if preset == "ember" {
+        DEFAULT_PRESET.into()
+    } else {
+        preset
+    })
 }
 
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "ember".into(),
+            preset: DEFAULT_PRESET.into(),
             colors: Default::default(),
         }
     }
@@ -366,7 +379,7 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+                DEFAULT_PRESET | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
         );
@@ -672,6 +685,15 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, puffin);
+    }
+
+    #[test]
+    fn legacy_ember_uses_cobalt_and_preserves_custom_colors() {
+        let profile = r##"{"theme":{"preset":"ember","colors":{"accent":"#abcdef"}}}"##;
+        let config: Config = serde_json::from_str(profile).unwrap();
+        assert_eq!(config.theme.preset, "cobalt");
+        assert_eq!(config.theme.colors["accent"], "#abcdef");
+        config.validate().unwrap();
     }
 
     #[test]
