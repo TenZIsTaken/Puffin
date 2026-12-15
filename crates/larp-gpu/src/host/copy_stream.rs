@@ -1,7 +1,66 @@
 //! Bypass the copy-span planner when uploads are already disjoint.
 
-use super::{CopySpan, copy_spans};
+/// One upload's surviving destination bytes, `[from, to)`.
+#[derive(Clone, Copy)]
+pub(super) struct CopySpan {
+    pub(super) copy: usize,
+    pub(super) from: u64,
+    pub(super) to: u64,
+}
 
+/// Find the last upload to each destination byte. The input gives the
+/// destination buffer, offset and length in upload order. Sources are
+/// immutable staging memory and destinations are separate, non-aliasing
+/// buffers. The resulting copies write disjoint ranges in destination order.
+pub(super) fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
+    let mut starts = Vec::with_capacity(places.len());
+    starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
+        (len != 0).then_some((buffer, at, index, at + len))
+    }));
+    starts.sort_unstable();
+    let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
+    let mut active = std::collections::BinaryHeap::new();
+    for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        let mut next = buffer.iter().peekable();
+        let mut at = buffer[0].1;
+        loop {
+            while let Some(&&(_, from, index, end)) = next.peek() {
+                if from > at {
+                    break;
+                }
+                active.push((index, end));
+                next.next();
+            }
+            while active.peek().is_some_and(|&(_, end)| end <= at) {
+                active.pop();
+            }
+            let chosen = active.peek().copied();
+            let boundary = next.peek().map(|s| s.1);
+            let Some((copy, end)) = chosen else {
+                let Some(from) = boundary else { break };
+                at = from;
+                continue;
+            };
+            let to = boundary.map_or(end, |from| from.min(end));
+            if let Some(last) = spans.last_mut()
+                && last.copy == copy && last.to == at
+            {
+                last.to = to;
+            } else {
+                spans.push(CopySpan { copy, from: at, to });
+            }
+            at = to;
+        }
+    }
+    spans
+}
+
+#[cfg(feature = "replay")]
+mod capture;
+#[cfg(feature = "replay")]
+pub(super) use capture::record;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Upload {
     pub(super) to: usize,
     pub(super) from: usize,

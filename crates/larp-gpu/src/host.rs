@@ -471,60 +471,8 @@ fn pairable_uploads<R: Copy>(owned: &[CopyUp<R>], heap: &[CopyUp<R>], key: impl 
         })
 }
 
-/// One upload's surviving destination bytes, `[from, to)`.
-#[derive(Clone, Copy)]
-struct CopySpan {
-    copy: usize,
-    from: u64,
-    to: u64,
-}
-
-/// Find the last upload to each destination byte. The input gives the
-/// destination buffer, offset and length in upload order. Sources are
-/// immutable staging memory and destinations are separate, non-aliasing
-/// buffers. The resulting copies write disjoint ranges in destination order.
-fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
-    let mut starts = Vec::with_capacity(places.len());
-    starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
-        (len != 0).then_some((buffer, at, index, at + len))
-    }));
-    starts.sort_unstable();
-    let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
-    let mut active = std::collections::BinaryHeap::new();
-    for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
-        let mut next = buffer.iter().peekable();
-        let mut at = buffer[0].1;
-        loop {
-            while let Some(&&(_, from, index, end)) = next.peek() {
-                if from > at {
-                    break;
-                }
-                active.push((index, end));
-                next.next();
-            }
-            while active.peek().is_some_and(|&(_, end)| end <= at) {
-                active.pop();
-            }
-            let chosen = active.peek().copied();
-            let boundary = next.peek().map(|s| s.1);
-            let Some((copy, end)) = chosen else {
-                let Some(from) = boundary else { break };
-                at = from;
-                continue;
-            };
-            let to = boundary.map_or(end, |from| from.min(end));
-            if let Some(last) = spans.last_mut()
-                && last.copy == copy && last.to == at
-            {
-                last.to = to;
-            } else {
-                spans.push(CopySpan { copy, from: at, to });
-            }
-            at = to;
-        }
-    }
-    spans
-}
+#[cfg(test)]
+use copy_stream::copy_spans;
 
 #[cfg(test)]
 mod copy_span_tests {
@@ -8887,7 +8835,7 @@ impl Host {
 
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in one list. For each destination byte
-    /// only the last upload wins ([`copy_spans`]), so the list has disjoint
+    /// only the last upload wins ([`copy_stream::copy_spans`]), so the list has disjoint
     /// writes. Separate sends keep their execution boundaries and order.
     /// Submission preparation signals the copy queue's fence once behind
     /// uploads of all classes ([`Host::signal_copies`]). The lists
@@ -8909,6 +8857,8 @@ impl Host {
         batches: [&[CopyUp<R>]; N],
     ) {
         let _zone = larp_tracy::zone!("copy_send");
+        #[cfg(feature = "replay")]
+        copy_stream::record(&batches);
         let plans = batches.map(|copies| copy_stream::prepare(copies.len(), |i| copies[i].upload()));
         if plans.iter().all(copy_stream::Plan::is_empty) {
             return;
