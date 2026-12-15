@@ -44,7 +44,23 @@ def cover(rows, begin, end):
     return rows[before[-1]:after[0] + 1]
 
 
+def check_display(root, start, end):
+    states = []
+    for line in (root / "monitor.jsonl").read_text().splitlines():
+        t, windows = json.loads(line)
+        stamp = datetime.fromisoformat(t).astimezone(timezone.utc).replace(tzinfo=None)
+        if states and stamp <= states[-1][0]:
+            raise ValueError("unordered monitor changes")
+        states.append((stamp, windows))
+    first = [w for t, w in states if t <= start][-1:]
+    changes = [w for t, w in states if start < t <= end]
+    if not first or any(len(w) != 1 or w[0][1:] != [0, 0, 3840, 2160, True] for w in first + changes):
+        raise ValueError("4K display or foreground focus lost")
+
+
 def prepare(root, out, sequence, treatment):
+    if (root / "INVALID.txt").exists():
+        raise ValueError("operator invalidated this run")
     meta = json.loads((root / "run.json").read_text())
     env = meta["env"].copy()
     if json.loads((root / "exit.json").read_text()) != {"marks": 6, "status": 0}:
@@ -62,6 +78,7 @@ def prepare(root, out, sequence, treatment):
     left = [timestamp(s) for s in lines if "input script: frame" in s and "stick l 0 0" in s]
     if len(left) != 2:
         raise ValueError("expected two settling markers")
+    check_display(root, left[0], play.marks[-1][0])
     dates = dict(zip(SHOTS, [*left, *(play.marks[i][0] + timedelta(seconds=4) for i in (1, 3))]))
     images = {}
     for file in (root / "images").glob("frame-*.png"):

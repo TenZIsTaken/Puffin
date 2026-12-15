@@ -19,7 +19,7 @@ SWITCHES = ("COMPACT_PC_HEAPS", "TRIM_UPLOAD_SPARE", "HEAP_SHORT_GAPS", "HEAP_DE
             "HEAP_DIRECT", "OBJECT_DIRECT", "TEX_BLOCK_MB")
 OBSERVERS = ("CARD_TIMES", "SUBMIT_TIMINGS", "GPU_TIMING", "CAPTURE", "TABLE_REPLAY_CAPTURE",
              "REPLAY_CAPTURE", "THIN_TRACE_MS", "THIN_GAPS", "ALIAS_AUDIT", "FULLSCREEN_CAPTURE",
-             "STREAM_TRACE", "ROOT_REPLAY_CAPTURE")
+             "STREAM_TRACE", "ROOT_REPLAY_CAPTURE", "COPY_REPLAY_CAPTURE")
 
 
 def workload(lines, start, end):
@@ -80,6 +80,8 @@ def paired(arms, values):
 
 
 def read(root, offset, treatment):
+    if (root / "INVALID.txt").exists():
+        raise ValueError("operator invalidated this run")
     meta = json.loads((root / "run.json").read_text())
     if meta["kind"] != "score" or json.loads((root / "exit.json").read_text()) != {"status": 0, "marks": 6}:
         raise ValueError("incomplete or instrumented session")
