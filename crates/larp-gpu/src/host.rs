@@ -7919,6 +7919,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 fn read_backs(list: &HostList) {
     #[cfg(feature = "replay")]
     crate::sharpen::replay::record::land(list);
+    #[cfg(feature = "replay")]
+    crate::draw::fullscreen_capture::land(list);
     // Diagnostics: the constants the list read in the heap view, against
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
@@ -13287,7 +13289,7 @@ impl HostList {
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "replay"))]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -13927,6 +13929,14 @@ impl HostList {
                 len: len as u64,
             })
         });
+    }
+
+    /// Resolve a raw table view's identity against live list-owned chunks.
+    /// Larger standalone uploads aren't in the chunk set and are refused.
+    #[cfg(feature = "replay")]
+    pub(crate) fn capture_scratch(&self, raw: usize) -> Option<ID3D12Resource> {
+        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        s.chunks.iter().find(|(c, _)| c.buffer.as_raw() as usize == raw).map(|(c, _)| c.buffer.clone())
     }
 
     /// The scratch chunk of this list in a GPU upload heap that holds

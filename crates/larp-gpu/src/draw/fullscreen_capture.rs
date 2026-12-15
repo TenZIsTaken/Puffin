@@ -1,0 +1,596 @@
+//! One private inventory of the original fullscreen draw. Only the target
+//! and 26 lookup words are GPU observations. No replay format accepts this.
+
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+use super::{Arg, Had, HostList, HostPipeline, Root, RootArgs, State, This};
+use crate::barriers;
+
+// Shader order in scripts/fullscreen_reference.py. Three constants, three
+// raw views, twenty typed views. Each pair is (guest table, 32-byte entry).
+const ENTRIES: [(usize, u32); 26] = [
+    (1, 42),
+    (1, 41),
+    (1, 40),
+    (0, 4),
+    (0, 6),
+    (1, 3),
+    (1, 38),
+    (1, 4),
+    (1, 36),
+    (0, 21),
+    (1, 37),
+    (1, 29),
+    (1, 39),
+    (1, 22),
+    (1, 18),
+    (1, 32),
+    (1, 24),
+    (1, 35),
+    (1, 6),
+    (1, 31),
+    (1, 0),
+    (1, 8),
+    (1, 14),
+    (1, 1),
+    (1, 5),
+    (1, 33),
+];
+const TABLE_BYTES: usize = 4 * ENTRIES.len();
+
+struct Request {
+    path: PathBuf,
+    after: u64,
+    claimed: AtomicBool,
+}
+
+fn request() -> Option<&'static Request> {
+    static REQUEST: OnceLock<Option<Request>> = OnceLock::new();
+    REQUEST
+        .get_or_init(|| {
+            let path = PathBuf::from(std::env::var_os("LARP_FULLSCREEN_CAPTURE")?);
+            if crate::host::on_wine() {
+                tracing::warn!("fullscreen inventory requires the Windows D3D12 path");
+                return None;
+            }
+            if !path.is_absolute()
+                || path.extension().and_then(|s| s.to_str()) != Some("fsprobe")
+                || !matches!(path.try_exists(), Ok(false))
+            {
+                tracing::warn!(
+                    "LARP_FULLSCREEN_CAPTURE requires an absolute new .fsprobe directory"
+                );
+                return None;
+            }
+            let after = match std::env::var("LARP_FULLSCREEN_AFTER") {
+                Err(std::env::VarError::NotPresent) => 120,
+                value => match value.ok().and_then(|s| s.parse::<u64>().ok()) {
+                    Some(n) => n,
+                    None => {
+                        tracing::warn!("LARP_FULLSCREEN_AFTER requires an unsigned present count");
+                        return None;
+                    }
+                },
+            };
+            Some(Request {
+                path,
+                after,
+                claimed: AtomicBool::new(false),
+            })
+        })
+        .as_ref()
+}
+
+fn argument(args: &RootArgs, param: u32, kind: Arg) -> Option<&Had> {
+    let had = args.params.get(param as usize)?;
+    (had.generation == args.generation && had.kind == kind as u8).then_some(had)
+}
+
+fn table_indices(ud: &[u32; 12], capacity: u64) -> Option<[u32; ENTRIES.len()]> {
+    let mut indices = [0; ENTRIES.len()];
+    for (index, (table, entry)) in indices.iter_mut().zip(ENTRIES) {
+        let address = ud[8 + table].checked_add(entry * 32)?;
+        *index = address >> 5;
+        if address & 31 != 0 || (u64::from(*index) + 1) * 4 > capacity {
+            return None;
+        }
+    }
+    Some(indices)
+}
+
+fn lookup_words(
+    state: &State,
+    p: &HostPipeline,
+    list: &HostList,
+    out: &mut String,
+) -> Option<ID3D12Resource> {
+    let stage = &p.stages[1];
+    let args = &state.sent.args[0];
+    writeln!(
+        out,
+        "root_constants={:?}\nroot_srvs={:?}",
+        stage.user_data, stage.root_srvs
+    )
+    .ok()?;
+    let (param, count) = stage.user_data?;
+    let constants = argument(args, param, Arg::Constants)?;
+    if count != 12 || constants.len != 12 {
+        return None;
+    }
+    let first = usize::from(constants.first);
+    let ud: &[u32; 12] = args.words.get(first..first + 12)?.try_into().ok()?;
+    writeln!(out, "pixel_words={ud:?}").ok()?;
+    let binding = |slot, kind| {
+        let &(_, param) = stage.root_srvs.iter().find(|&&(reg, _)| reg == slot)?;
+        Some(argument(args, param, kind)?.value)
+    };
+    let table = binding(larp_shader::emit::SLOT_TABLES, Arg::Table)?;
+    let shifts = binding(larp_shader::emit::SLOT_SHIFTS, Arg::Srv)?;
+    if state.heaps[0] == 0 || state.host_heaps != state.heaps {
+        return None;
+    }
+    let heap = crate::descriptor::heap(state.heaps[0] as This);
+    let host = heap.host()?;
+    if heap.samplers() || host.shifts_gpu()? != shifts {
+        return None;
+    }
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    let mut chunks = state
+        .list_views
+        .iter()
+        .filter_map(|(&(key, chunk), &slot)| {
+            (key == heap_key && chunk != 0 && host.gpu_handle(slot).ptr == table).then_some(chunk)
+        });
+    let chunk = list.capture_scratch(chunks.next()?)?;
+    if chunks.next().is_some() {
+        return None;
+    }
+    // SAFETY: the list owns this upload chunk. State::place made the
+    // corresponding raw SRV at byte zero across its entire width.
+    let indices = table_indices(ud, unsafe { chunk.GetDesc() }.Width)?;
+    writeln!(out, "table_indices={indices:?}\nshift_buffer_bound=true").ok()?;
+    // Validate each guest handle against the currently bound heap. A
+    // recording-time view can change before submission, so this is only
+    // a hint for designing the independent capture of the real inputs.
+    for (i, (table, entry)) in ENTRIES.into_iter().enumerate() {
+        let observed = (|| {
+            let &Root::Table(base) = state.graphics.get(table)? else {
+                return None;
+            };
+            let handle = base.checked_add(u64::from(entry) * 32)?;
+            let index = heap.index(handle)?;
+            if heap.handle(index)? != handle {
+                return None;
+            }
+            let view = crate::descriptor::view(handle)?;
+            Some((index, host.slot_shift(index), host.slot_shape(index), view))
+        })();
+        writeln!(out, "recording_view[{i}]={observed:?}").ok()?;
+    }
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..crate::poolheap::buffer_desc(TABLE_BYTES as u64)
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let device = &crate::host::host()?.device;
+    // SAFETY: COPY_DEST is the readback heap's only state. These list
+    // words are read from the same upload or GPU upload chunk as the
+    // pixel shader, after the submission's fills. All regions fit.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+        let buffer = buffer?;
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &properties, &buffer);
+        list.keep(&buffer);
+        list.keep(&chunk);
+        for (i, index) in indices.into_iter().enumerate() {
+            list.list
+                .CopyBufferRegion(&buffer, i as u64 * 4, &chunk, u64::from(index) * 4, 4);
+        }
+        Some(buffer)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    format: i32,
+    width: usize,
+    height: usize,
+    row: usize,
+}
+
+fn shape(desc: D3D12_RESOURCE_DESC) -> Option<Shape> {
+    let bpp = match desc.Format.0 {
+        9..=14 => 8,
+        23..=25 | 27..=32 | 87 | 90 | 91 => 4,
+        _ => return None,
+    };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !(1..=4096).contains(&desc.Width)
+        || !(1..=2160).contains(&desc.Height)
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.SampleDesc.Quality != 0
+    {
+        return None;
+    }
+    let width = desc.Width as usize;
+    Some(Shape {
+        format: desc.Format.0,
+        width,
+        height: desc.Height as usize,
+        row: width * bpp,
+    })
+}
+
+struct Copy {
+    buffer: ID3D12Resource,
+    row: usize,
+    pitch: usize,
+    rows: usize,
+}
+
+fn copy(list: &HostList, texture: &ID3D12Resource, shape: Shape) -> Option<Copy> {
+    let device = &crate::host::host()?.device;
+    let [to_copy, restore] = barriers::read_first(texture, 4, false)?;
+    barriers::record_textures(&list.list, &[to_copy]);
+    let result = crate::capture::read_back(device, &list.list, texture);
+    barriers::record_textures(&list.list, &[restore]);
+    let (buffer, footprint) = result?;
+    // The recording can survive a failed second copy or run again.
+    list.keep(&buffer);
+    list.keep(texture);
+    let f = footprint.Footprint;
+    if footprint.Offset != 0
+        || f.Format.0 != shape.format
+        || f.Width as usize != shape.width
+        || f.Height as usize != shape.height
+        || f.Depth != 1
+        || f.RowPitch as usize != shape.row.next_multiple_of(256)
+    {
+        return None;
+    }
+    Some(Copy {
+        buffer,
+        row: shape.row,
+        pitch: f.RowPitch as usize,
+        rows: shape.height,
+    })
+}
+
+pub(super) struct Pending {
+    path: &'static Path,
+    report: String,
+    texture: ID3D12Resource,
+    shape: Shape,
+    before: Copy,
+    words: Option<ID3D12Resource>,
+}
+
+#[inline]
+pub(super) fn begin(state: &State, list: &HostList, draw: [u32; 4]) -> Option<Box<Pending>> {
+    if draw != [3, 1, 0, 0] {
+        return None;
+    }
+    let request = request()?;
+    let presented = crate::queue::presented();
+    if request.claimed.load(Relaxed) || presented < request.after {
+        return None;
+    }
+    let p = crate::pipeline::peek_host_pipeline(state.pipeline as This)?;
+    let [vs, ps] = p.stages.as_slice() else {
+        return None;
+    };
+    if p.compute
+        || p.mesh
+        || vs.shader.hash != "7affbd5bbaa830f3"
+        || ps.shader.hash != "7c649c422f6208e4"
+        || request.claimed.swap(true, Relaxed)
+    {
+        return None;
+    }
+    // Consume even a rejected attempt. Never keep allocating on failure.
+    match record(state, list, p, request, presented) {
+        Ok(pending) => Some(Box::new(pending)),
+        Err(reason) => {
+            tracing::warn!(reason, presented, "fullscreen inventory refused");
+            None
+        }
+    }
+}
+
+fn record(
+    state: &State,
+    list: &HostList,
+    p: &HostPipeline,
+    request: &'static Request,
+    presented: u64,
+) -> Result<Pending, &'static str> {
+    let ps = &p.stages[1];
+    if state.host_pipeline != p.pso.as_raw() as usize
+        || state.host_roots[0] != p.root.as_raw() as usize
+        || !ps.translated().replaced
+        || ps.quad
+        || ps.fallback
+        || ps.lean
+        || !ps.promoted_cbvs.is_empty()
+        || !ps.promoted_table_srvs.is_empty()
+        || list.queries().open()
+    {
+        return Err("unexpected pipeline variant, binding or open query");
+    }
+    let code = ps
+        .shader
+        .dxil_bytes(false, false)
+        .ok_or("missing pixel code")?;
+    let digest = blake3::hash(&code);
+    if code.len() != 16960 || &digest.to_hex()[..16] != "104f3b4fe5710bbb" {
+        return Err("pixel program differs from measured original");
+    }
+    let ([key], [view]) = (state.targets.as_slice(), state.target_views.as_slice()) else {
+        return Err("expected one bound color view");
+    };
+    if *key == 0
+        || view.resource as usize != *key
+        || state.depth != 0
+        || state.depth_view.is_some()
+        || state.target_handles.len() != 1
+        || p.samples != 1
+    {
+        return Err("unexpected target, depth or sample count");
+    }
+    let target = crate::resource::host_copy_made(*key as This).ok_or("target unavailable")?;
+    if list.last_use(&target) != Some(4) {
+        return Err("unknown render target layout");
+    }
+    // SAFETY: live host texture held by the current recording.
+    let desc = unsafe { target.texture.GetDesc() };
+    let shape = shape(desc).ok_or("unsupported target shape")?;
+    let rtv = view.desc().map(|v| (v.Format.0, v.ViewDimension.0));
+    let mut report = format!(
+        "FS_PROBE_1\nreplay_allowed=false\ncomplete=false\n\
+        missing=host_view_identity,raw_shifts,resource_payloads,vertex_and_pso_reconstruction,original_output_replay\n\
+        presents_at_record={presented}\nlist={}\ndraw=[3, 1, 0, 0]\nvertex={}\npixel={}\npixel_blake3={digest}\n\
+        state={:?}\nsample_mask={}\nvertex_slots={}\ninputs={}\ntopology={:?}\n\
+        target={desc:?}\nrtv={rtv:?}\nwidth={}\nheight={}\nformat={}\nrow_bytes={}\n\
+        viewports={:?}\nscissors={:?}\nblend={:?}\nstencil={:?}\n",
+        list.id(),
+        p.stages[0].shader.hash,
+        ps.shader.hash,
+        p.state,
+        p.sample_mask,
+        p.slots,
+        p.inputs.len(),
+        state.host_topology,
+        shape.width,
+        shape.height,
+        shape.format,
+        shape.row,
+        state.viewports,
+        state.scissors,
+        state.blend,
+        state.stencil
+    );
+    let words = lookup_words(state, p, list, &mut report);
+    let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
+    tracing::info!(
+        presented,
+        table = words.is_some(),
+        "fullscreen inventory recorded before original draw"
+    );
+    Ok(Pending {
+        path: &request.path,
+        report,
+        texture: target.texture.clone(),
+        shape,
+        before,
+        words,
+    })
+}
+
+type Pair = (Box<Pending>, Copy);
+static SUBMITTED: OnceLock<(u64, Mutex<Option<Pair>>)> = OnceLock::new();
+
+impl Pending {
+    pub(super) fn finish(self: Box<Self>, list: &HostList) {
+        let Some(after) = copy(list, &self.texture, self.shape) else {
+            tracing::warn!("fullscreen inventory refused after second copy failed");
+            return;
+        };
+        let id = list.id();
+        let pair = Mutex::new(Some((self, after)));
+        // A recording abandoned before submit drops its callback and
+        // consumes the one-shot request without publishing anything.
+        list.defer_host(move || {
+            if let Some(pair) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = SUBMITTED.set((id, Mutex::new(Some(pair))));
+            }
+        });
+    }
+
+    fn save(mut self, after: Copy) -> io::Result<()> {
+        std::fs::create_dir(self.path)?;
+        if let Some(buffer) = self.words.take() {
+            let words = Copy {
+                buffer,
+                row: TABLE_BYTES,
+                pitch: TABLE_BYTES,
+                rows: 1,
+            };
+            let mut bytes = Vec::with_capacity(TABLE_BYTES);
+            words.write(&mut bytes)?;
+            let values: Vec<_> = bytes
+                .chunks_exact(4)
+                .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                .collect();
+            writeln!(self.report, "table_words={values:?}").map_err(io::Error::other)?;
+        } else {
+            self.report.push_str("table_words=unavailable\n");
+        }
+        for (name, image) in [("before", self.before), ("after", after)] {
+            let file = std::fs::File::create_new(self.path.join(format!("{name}.bin")))?;
+            let digest = image.write(file)?;
+            writeln!(self.report, "{name}_blake3={digest}").map_err(io::Error::other)?;
+        }
+        // Last file is the inventory, never a replay-ready marker.
+        let mut file = std::fs::File::create_new(self.path.join("inventory.txt"))?;
+        file.write_all(self.report.as_bytes())
+    }
+}
+
+fn last_byte(row: usize, pitch: usize, rows: usize, capacity: u64) -> Option<usize> {
+    if row == 0 || row > pitch {
+        return None;
+    }
+    let end = (rows.checked_sub(1)?)
+        .checked_mul(pitch)?
+        .checked_add(row)?;
+    (end as u64 <= capacity && end <= isize::MAX as usize).then_some(end)
+}
+
+impl Copy {
+    fn write(self, mut out: impl io::Write) -> io::Result<blake3::Hash> {
+        // SAFETY: caller holds the readback through this recording's fence.
+        let capacity = unsafe { self.buffer.GetDesc() }.Width;
+        let end = last_byte(self.row, self.pitch, self.rows, capacity)
+            .ok_or_else(|| io::Error::other("invalid readback footprint"))?;
+        let range = D3D12_RANGE { Begin: 0, End: end };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: fence completed. Only bytes copied by the GPU enter a
+        // slice. Row pitch padding and the tail of the allocation are skipped.
+        unsafe {
+            self.buffer
+                .Map(0, Some(&range), Some(&mut data))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let result = (|| {
+                if data.is_null() {
+                    return Err(io::Error::other("null readback mapping"));
+                }
+                let mut hash = blake3::Hasher::new();
+                for y in 0..self.rows {
+                    let row =
+                        std::slice::from_raw_parts(data.cast::<u8>().add(y * self.pitch), self.row);
+                    hash.update(row);
+                    out.write_all(row)?;
+                }
+                Ok(hash.finalize())
+            })();
+            self.buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+            result
+        }
+    }
+}
+
+/// The host calls this after the recording's fence, before reuse.
+pub(crate) fn land(list: &HostList) {
+    let Some((id, pair)) = SUBMITTED.get() else {
+        return;
+    };
+    if list.id() != *id {
+        return;
+    }
+    let Some((pending, after)) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    match pending.save(after) {
+        Ok(()) => tracing::info!("fullscreen inventory saved, replay remains disabled"),
+        Err(error) => tracing::warn!(%error,"fullscreen inventory incomplete"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_words_are_buffer_offsets_in_dwords() {
+        let mut data = [0; 12];
+        data[8] = 32 * 10;
+        data[9] = 32 * 80;
+        let indices = table_indices(&data, 123 * 4).unwrap();
+        assert_eq!(&indices[..6], &[122, 121, 120, 14, 16, 83]);
+        assert!(table_indices(&data, 123 * 4 - 1).is_none());
+        data[8] += 1;
+        assert!(table_indices(&data, u64::MAX).is_none());
+        data[8] = u32::MAX - 31;
+        assert!(table_indices(&data, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn stale_or_different_argument_never_confirms_a_binding() {
+        let mut args = RootArgs::default();
+        args.begin();
+        args.change(1, Arg::Table, 100);
+        assert_eq!(argument(&args, 1, Arg::Table).unwrap().value, 100);
+        assert!(argument(&args, 1, Arg::Srv).is_none());
+        args.begin();
+        assert!(argument(&args, 1, Arg::Table).is_none());
+    }
+
+    #[test]
+    fn only_single_sample_single_plane_color_and_bounded_shapes() {
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2560,
+            Height: 1440,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ..Default::default()
+        };
+        desc.SampleDesc.Count = 1;
+        assert_eq!(shape(desc).unwrap().row, 2560 * 8);
+        for invalid in [
+            D3D12_RESOURCE_DESC {
+                Width: 4097,
+                ..desc
+            },
+            D3D12_RESOURCE_DESC { Height: 0, ..desc },
+            D3D12_RESOURCE_DESC {
+                MipLevels: 2,
+                ..desc
+            },
+            D3D12_RESOURCE_DESC {
+                DepthOrArraySize: 2,
+                ..desc
+            },
+            D3D12_RESOURCE_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
+                ..desc
+            },
+        ] {
+            assert!(shape(invalid).is_none());
+        }
+        desc.SampleDesc.Count = 2;
+        assert!(shape(desc).is_none());
+    }
+
+    #[test]
+    fn footprint_ends_on_the_last_real_texel() {
+        assert_eq!(last_byte(36, 256, 2, 292), Some(292));
+        assert_eq!(last_byte(36, 256, 2, 291), None);
+        assert_eq!(last_byte(36, 35, 2, 292), None);
+        assert_eq!(last_byte(36, 256, 0, 292), None);
+        assert_eq!(last_byte(36, usize::MAX, 2, u64::MAX), None);
+    }
+}
