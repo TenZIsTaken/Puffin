@@ -1,0 +1,13 @@
+# On-foot pilot from the waterfront save. Step away from the railing,
+# move along the open lane before the timed turns and pause for each view.
+f700 press A 350
+foot+16s stick l 0.64 -0.35
+foot+18s stick l 0 0
+foot+21s stick l -0.55 0.56
+foot+24s stick l 0 0
+foot+30s stick r 0.58 0
+foot+60s stick r 0 0
+foot+70s stick r -0.58 0
+foot+100s stick r 0 0
+foot+110s stick r 0.68 0
+foot+140s stick r 0 0

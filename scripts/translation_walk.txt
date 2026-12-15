@@ -1,0 +1,25 @@
+# Separate moving workload for a copied on-foot waterfront save.
+# Right-stick events keep the six time boundaries used by translation_route.
+# Movement is relative to the current camera. Inspect landmarks after each run.
+f700 press A 350
+foot+18s stick l 0.75 0.28
+foot+22s stick l 0 0
+foot+25s stick l 0 0
+foot+30s stick r 0.58 0
+foot+33s stick l 0 0.7
+foot+40s stick l 0 0
+foot+45s stick l 0.52 0.5
+foot+52s stick l 0 0
+foot+60s stick r 0 0
+foot+70s stick r -0.58 0
+foot+73s stick l -0.52 0.5
+foot+80s stick l 0 0
+foot+85s stick l 0 0.72
+foot+93s stick l 0 0
+foot+100s stick r 0 0
+foot+110s stick r 0.68 0
+foot+114s stick l 0 0.8
+foot+123s stick l 0 0
+foot+127s stick l 0.52 0.5
+foot+135s stick l 0 0
+foot+140s stick r 0 0

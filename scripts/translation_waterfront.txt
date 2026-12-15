@@ -1,0 +1,11 @@
+f700 press A 350
+foot+20s stick l 0 0
+foot+25s stick l 0 0
+# LARP_INPUT_SCRIPT for a stationary camera sweep from a copied on-foot save.
+# Let the script finish before moving the camera manually.
+foot+30s stick r 0.58 0
+foot+60s stick r 0 0
+foot+70s stick r -0.58 0
+foot+100s stick r 0 0
+foot+110s stick r 0.68 0
+foot+140s stick r 0 0
