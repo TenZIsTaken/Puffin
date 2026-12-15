@@ -861,3 +861,26 @@ power cap was active 9 of 10 times on Balanced, 3 of 9 and 0 of 10
 on normal M, and 4 of 10 and 2 of 10 on M with the submission thread.
 There were no reported hardware or software thermal slowdown events
 in those samples. No clocks, power limits or voltages were changed.
+
+### Waiting for translation on a worker
+
+Three warm runs used the same 110-second route, DLSS Performance with
+preset M requested, and `LARP_SUBMIT_AHEAD=1`. The baseline at `e079c48`
+finished pending translation and detached command lists on the game's
+thread. The experiments moved those steps to the submission worker or
+to a separate worker feeding it.
+
+| Thread finishing translation | Route FPS | Heavy hold FPS | Intervals over 50 ms |
+| --- | ---: | ---: | ---: |
+| Game thread (baseline) | 27.23 | 24.28 | 97 |
+| Submission worker | 26.58 | 22.32 | 154 |
+| Separate worker | 26.81 | 22.60 | 140 |
+
+With one run per design, these results give no reason to replace the
+existing path. Both experiments recorded more long frames.
+
+In older logs, including the baseline above, the submit-ahead report
+divided five seconds of work by the last one-second frame count.
+For example, one window used 33 frames instead of 160. This inflated
+per-frame submission counts and times. Route FPS and long-frame counts
+come from separate measurements and are unaffected.
