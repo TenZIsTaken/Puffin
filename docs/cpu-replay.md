@@ -286,6 +286,86 @@ and unused word bits, so offline replay cannot establish hit rates or
 validate the live path. Replay rejects an active reuse setting. Keep this
 experiment off by default pending live evidence.
 
+### Dense transient descriptor programs
+
+The `replay` build supports a separate experiment with
+`LARP_REPLAY_TABLE_PROGRAM=1`. It is disabled by default. The
+[program selector](../crates/larp-gpu/src/tablefill/program.rs) shares
+immutable slot instructions across frames, command lists and graphics
+or compute recording threads. The
+[executor](../crates/larp-gpu/src/draw/table_program.rs) performs the
+host table fill after the guest has written the whole transient table.
+Guest fill functions and their side effects remain unchanged.
+
+This targets repeated structural work. In C02's final 193-frame window,
+the live counters reported 12,647 transient and 86 persistent builds
+per frame, 102,081 total entries and 29,548 carried entries. Of the
+8,892 builds carrying from a previous list, just 404 reported no word
+change. The original code already avoids much of the resource work for
+carried entries. Verified dense layouts also allow one direct walk on
+fresh tables, between unrelated lists and after cache invalidation.
+
+#### Selection and ownership
+
+* Require a transient, non-standing build with 1–64 entries. Read the
+  live layout's count and class lengths again. Check all ten index bits
+  of every source word for exact order from zero through count minus one.
+  Require the identical bound heap handle for the first slot and enough
+  room for every entry. Changes at a reused address are observed again.
+  Missing, sparse, duplicate, reordered, oversized and out-of-range
+  shapes take the ordinary path. Persistent snapshots retain the rewrite
+  guard. No new descriptor reads or driver calls run under that guard.
+* The three class boundaries select precomputed instructions containing
+  the entry, resource kind and a one-bit mask. Storage consists of
+  192 instructions and 64 reverse indices process-wide, approximately
+  3,200 bytes on x64, plus code and counters. There is no per-resource
+  cache. Programs contain no guest addresses, slots from a GPU heap,
+  resource pointers, descriptor contents or table lifetimes.
+* A fresh fill can overwrite each word directly. Its reverse indices
+  come from an immutable slice. Existing vectors may grow on demand.
+  The prior-fill kernel runs only after the original
+  part, list ID, live serial, heap, stage movement and layout checks, plus
+  an ordered shape comparison. It may keep a word only after reading the
+  full descriptor through the normal writer-stripe protocol, matching
+  all 32 bytes of a nonzero record and checking ownership. Scratch
+  constants, single views, null substitutions, deferred uploads and
+  changed records retain the original resolution rules.
+* Both kernels call the original fed-heap and descriptor resolution
+  functions in slot order. A failed resolution aborts without publishing
+  the incomplete build. Local masks track carried work, rebuilt slots and
+  outstanding reads. The shared tail still refreshes raw shifts, places
+  GPU words, retains host resources, counts carries and processes pending
+  work. A changed record naming the same bytes still forces placement
+  when the stage's own view list depends on its identity.
+
+#### Verification and limits
+
+Table capture, active exact reuse, diagnostics and non-production
+decoder settings disable this experiment. `replay-tables`
+rejects an active program flag in either decoder mode. The VKTABLE1
+decoder replay lacks descriptor contents, prior state and hazard epochs.
+It cannot measure the new executor. Use the `table_program` unit-test
+filter on the replay library for shape validation, malformed inputs,
+ordered resolution calls, lifetime changes, deferred work, dirty masks,
+failure and recovery against the existing walk's bookkeeping helpers.
+
+In a batched diagnostic run, `LARP_CARD_TIMES=1` adds a separate
+`dense transient program per frame` line. Compare builds, eligible
+prior fills and entries against the existing descriptor counts. The
+counts bound coverage. At most one generic layout
+materialization per eligible build and one ordinary bookkeeping step
+per eligible entry can be displaced. No extra resource-resolution skip
+is assumed. Program selection, slot checks and prior-shape validation
+can offset these savings. This cannot directly remove submit waits,
+descriptor creation, guest fill cost or GPU shading.
+
+For live evaluation retain an isolated default configuration and a
+second configuration changing only the program switch. Verify shader
+coverage, carry behavior, deferred reads, drops, visual regression,
+queue ordering and memory. Compare recording-thread cycles and exposed
+translation stalls alongside paired uninstrumented frame timings.
+The C02 counts and decoder pilots supply no estimate of gameplay gains.
+
 ## Live CPU headroom diagnostic
 
 With `LARP_THIN_TRACE_MS` enabled, a slow submission can include two records about its last recording to finish. The lifetime record includes work before submission. Use the second record to measure time inside the submission window. `translate_overlap_us` counts elapsed time inside translation, including any blocking. `close_chunk_overlap_us` is a subset and can include earlier calls in the same chunk. `uncovered_us` combines leading, inter-chunk and trailing gaps. An overflow retains the newest 64 chunks and marks the missing interval as `unknown_us`.

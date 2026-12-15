@@ -32,6 +32,8 @@ use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
 mod water;
+#[cfg(feature = "replay")]
+mod table_program;
 
 /// A missing copy may have a defined fallback. A refused upload must
 /// instead drop the bind so the next draw can retry it.
@@ -3898,6 +3900,9 @@ macro_rules! once {
     }};
 }
 
+#[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod bind_program;
+
 /// Resolve before taking a dynamic slot. A refused upload leaves the
 /// entry vacant, while an ordinary missing or read-only copy gets a null.
 #[inline]
@@ -5519,6 +5524,21 @@ impl State {
                 };
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
+            }
+            // Promotion, table staging, RT setup and memory readiness above
+            // always use the current list. Only the remaining shape is static.
+            #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+            if let Some(program) = bind_program::get(stage) {
+                let ok = program.execute(
+                    self, list, compute, writes, &made, promoted_srv_shifts, list_view, memory.as_ref(),
+                );
+                self.scratch.made = made;
+                // A dynamic failure must take the original drop path. Never
+                // repeat side effects through the generic binder after a bind.
+                if !ok {
+                    return false;
+                }
+                continue;
             }
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
@@ -9019,7 +9039,13 @@ impl State {
             && built.heap == heap_key
             && built.counts.moved == now.moved;
         #[cfg(feature = "replay")]
-        let reuse = if stands { None } else {
+        let program = if stands { None } else {
+            tablefill::program::select(described, in_heap).filter(|_| heap.handle(first) == Some(table))
+        };
+        #[cfg(feature = "replay")]
+        let reuse = if let Some(p) = program {
+            Some((p.count(), eligible && p.matches(built.count, &built.entries)))
+        } else if stands { None } else {
             tablefill::replay::reuse::prepare(
                 described, eligible.then_some(built.count), &mut built.entries, &mut built.before,
             )
@@ -9056,7 +9082,16 @@ impl State {
         // Work for rebuilt slots is already done for this bind. Only the
         // carried slots can still owe work. Keep the common mask local.
         let mut found_low = 0u64;
-        if !stands {
+        let mut completed = None;
+        #[cfg(feature = "replay")]
+        if let (Some(p), Some((_, from_before))) = (program, reuse) {
+            let run = self.run_table_program(
+                p, from_before, list, host, heap_key, staged_here, table, first, now, reads, built,
+            )?;
+            found_low = run.found;
+            completed = Some((from_before, run.changed, run.carried, run.carried_owed));
+        }
+        if !stands && completed.is_none() {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -9157,6 +9192,9 @@ impl State {
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
             }
             built.lasts_mask = lasts_mask;
+            completed = Some((from_before, changed, carried, carried_owed));
+        }
+        if let Some((from_before, changed, carried, carried_owed)) = completed {
             built.refresh_shifts(host);
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;

@@ -2810,6 +2810,18 @@ impl Shadow {
         self.has_pending.store(true, Ordering::Release);
     }
 
+    /// A compiled window already declared this exact range on this copy
+    /// during this submission. Flights::declare counts a submission once.
+    /// Its pending entry stays until copy_back_done for that submission.
+    /// The first writing also promoted any closed-only range. Preserve the
+    /// same mapped-window counter on subsequent declarations.
+    #[inline]
+    pub(crate) fn repeat_declaration(&self) {
+        if !self.owned && self.mapped {
+            MAPPED[3].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// At submission, after the range's refresh: a submitted list's shaders
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
     /// one snapshot per copy and submission, each byte taken once, when the

@@ -12,11 +12,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from translation_telemetry import analyze
 from translation_stats import complete_report, summarize
+from translation_programs import PROGRAMS, verify_programs
 
 
 SWITCHES = ("COMPACT_PC_HEAPS", "TRIM_UPLOAD_SPARE", "HEAP_SHORT_GAPS", "HEAP_DENSE_BATCH",
             "HEAP_SCATTER", "REPLAY_TABLE_REUSE", "REPLAY_TABLE_DECODER", "SHARPEN_RCAS_TILE",
-            "HEAP_DIRECT", "OBJECT_DIRECT", "TEX_BLOCK_MB")
+            "HEAP_DIRECT", "OBJECT_DIRECT", "TEX_BLOCK_MB", *PROGRAMS)
 OBSERVERS = ("CARD_TIMES", "SUBMIT_TIMINGS", "GPU_TIMING", "CAPTURE", "TABLE_REPLAY_CAPTURE",
              "REPLAY_CAPTURE", "THIN_TRACE_MS", "THIN_GAPS", "ALIAS_AUDIT", "FULLSCREEN_CAPTURE",
              "STREAM_TRACE", "ROOT_REPLAY_CAPTURE", "COPY_REPLAY_CAPTURE")
@@ -102,6 +103,7 @@ def read(root, offset, treatment):
     if route["Covered drops"] or route["Covered indirect skips"]:
         raise ValueError("lost work in a covered window")
     lines = (root / "launcher.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    verify_programs(lines, meta["env"], treatment)
     work = summarize(lines)
     for key in ("Render shader_misses", "Render made_without", "Render damaged", "Render refused",
                 "Order or dependency violations", "Max missing pipelines/frame (window avg)"):

@@ -11,6 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from translation_route import measure, plays, timestamp
+from translation_programs import PROGRAMS, verify_programs
 from visual_compare import check_rendering
 
 
@@ -71,6 +72,7 @@ def prepare(root, out, sequence, treatment):
     if hashlib.sha256((root / "input.txt").read_bytes()).hexdigest() != meta["script"]:
         raise ValueError("changed input script")
     lines = (root / "launcher.log").read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    verify_programs(lines, env, treatment)
     play, = plays(lines)
     metrics = measure(play)
     if metrics.get("Covered drops") != 0 or metrics.get("Covered indirect skips") != 0:
@@ -137,6 +139,7 @@ def main():
     parser.add_argument("--treatment", required=True, choices=[
         "LARP_COMPACT_PC_HEAPS", "LARP_HEAP_SHORT_GAPS", "LARP_HEAP_SCATTER", "LARP_HEAP_DENSE_BATCH",
         "LARP_REPLAY_TABLE_DECODER", "LARP_SHARPEN_RCAS_TILE",
+        *("LARP_" + k for k in PROGRAMS),
     ])
     args = parser.parse_args()
     try:

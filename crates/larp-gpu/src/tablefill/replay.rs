@@ -46,13 +46,34 @@ fn decoder() -> Decoder {
 }
 
 fn decoder_label() -> Result<&'static str, String> {
-    if reuse::enabled() {
+    if std::env::var_os("LARP_FRAME_PROGRAM").is_some_and(|v| v == "1") {
+        return Err("LARP_FRAME_PROGRAM requires live translation".into());
+    }
+    let program = std::env::var("LARP_REPLAY_TABLE_PROGRAM").ok();
+    offline_label(decoder(), reuse::enabled(), program.as_deref())
+}
+
+fn offline_label(mode: Decoder, reuse: bool, program: Option<&str>) -> Result<&'static str, String> {
+    if reuse {
         return Err("LARP_REPLAY_TABLE_REUSE requires live transient table binds".into());
     }
-    match decoder() {
+    if program == Some("1") {
+        return Err("LARP_REPLAY_TABLE_PROGRAM requires live transient table binds".into());
+    }
+    match mode {
         Decoder::Production => Ok("production"),
         Decoder::Blocks => Ok("blocks"),
         Decoder::Invalid => Err("LARP_REPLAY_TABLE_DECODER must be production or blocks".into()),
+    }
+}
+
+#[test]
+fn table_program_cannot_label_an_offline_decoder_run() {
+    for mode in [Decoder::Production, Decoder::Blocks] {
+        assert!(offline_label(mode, false, Some("1")).is_err());
+        assert!(offline_label(mode, true, None).is_err());
+        assert!(offline_label(mode, false, Some("0")).is_ok());
+        assert!(offline_label(mode, false, None).is_ok());
     }
 }
 

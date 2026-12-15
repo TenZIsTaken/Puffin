@@ -25,6 +25,7 @@ use crate::hostmem::Pool;
 pub(crate) use larp_core::host::on_wine;
 
 mod cardwait;
+mod dependency_plan;
 mod framecost;
 mod sweepfree;
 mod twin_cost;
@@ -2443,6 +2444,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             );
         }
         tracing::info!("host device: D3D12 device made");
+        let _ = crate::programs::selected();
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
@@ -7829,7 +7831,7 @@ fn push_declared_range<T>(
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+fn declared_writes(runs: &[&HostList], dependencies: Option<&dependency_plan::Submission>) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
@@ -7841,12 +7843,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             (address, address + len),
         );
     };
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
-            }
-        }
+    for (index, list) in runs.iter().enumerate() {
+        dependency_plan::declarations(dependencies, index, list, &list.deferred().copies, &mut add);
         // What the list's card copies write ([`copy_late`]).
         if list.has_dirty(DIRTY_CARD_DECLARED) {
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -11689,6 +11687,7 @@ impl Host {
         }
         zones.to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
+        let mut dependencies = dependency_plan::Submission::new(runs.len());
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
@@ -11701,12 +11700,12 @@ impl Host {
                     *span = (span.0.min(a), span.1.max(b));
                 }
             };
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len, _) = step {
-                        add(shadow, *address, *address + *len);
-                    }
+            for (index, list) in runs.iter().enumerate() {
+                let deferred = list.deferred();
+                if let Some(plan) = &mut dependencies {
+                    plan.bind(list, &deferred.copies);
                 }
+                dependency_plan::watch(dependencies.as_ref(), index, list, &deferred.copies, &mut add);
             }
             // The sources of steps done on the card ([`copy_late`],
             // [`refresh_late`]): whether the title wrote them under the
@@ -11807,7 +11806,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch);
+            list.run_deferred(&mut batch, dependencies.as_ref(), i);
             sendprep::prepared();
             zones.to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -12001,7 +12000,8 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         zones.to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs);
+        let back = declared_writes(runs, dependencies.as_ref());
+        drop(dependencies);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
@@ -14585,9 +14585,7 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
-        #[cfg(feature = "diagnostics")]
-        use crate::copystat::{C, add};
+    fn run_deferred(&self, batch: &mut Batch, dependencies: Option<&dependency_plan::Submission>, index: usize) {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
@@ -14618,7 +14616,18 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        for step in &self.deferred().copies {
+        let deferred = self.deferred();
+        if dependencies.is_none() {
+            self.run_steps(batch, &deferred.copies);
+        } else {
+            dependency_plan::run(dependencies, index, self, &deferred.copies, batch);
+        }
+    }
+
+    fn run_steps(&self, batch: &mut Batch, steps: &[Step]) {
+        #[cfg(feature = "diagnostics")]
+        use crate::copystat::{C, add};
+        for step in steps {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -15966,6 +15975,7 @@ impl Meter {
                 costs.report(&times);
             }
             crate::submitzones::report(times.len());
+            dependency_plan::report();
             TitleCloses::report(times.len());
             if crate::cardzones::draws_by_pipeline() {
                 crate::draw::promoted_srv_report(times.len() as f64);

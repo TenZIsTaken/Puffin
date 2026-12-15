@@ -32,6 +32,8 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "replay")]
 pub mod replay;
+#[cfg(feature = "replay")]
+pub(crate) mod program;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -479,6 +481,24 @@ pub(crate) enum N {
     ReuseHit,
     #[cfg(feature = "replay")]
     ReuseMiss,
+    #[cfg(feature = "replay")]
+    ProgramBuild,
+    #[cfg(feature = "replay")]
+    ProgramPrior,
+    #[cfg(feature = "replay")]
+    ProgramEntries,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    BoundProgram,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    BoundPrior,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    BindFallback,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    PatchWords,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    PatchOps,
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    BindingOps,
     /// Root arguments at a bind (`crate::draw`'s `Sent`): tables, views and
     /// blocks of constants sent to the host list, and those not sent as the
     /// list had them.
@@ -631,6 +651,34 @@ pub(crate) fn line(frames: f64) {
 /// since the last report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    if crate::programs::selected().bind {
+        static BIND: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+        let n = since(&BIND, frames);
+        let (live_bytes, peak_bytes, compiled_total) = crate::draw::bind_program::memory();
+        tracing::info!(
+            selected = n[N::BoundProgram as usize],
+            prior = n[N::BoundPrior as usize],
+            fallback = n[N::BindFallback as usize],
+            words = n[N::PatchWords as usize],
+            patches = n[N::PatchOps as usize],
+            bindings = n[N::BindingOps as usize],
+            setters = n[N::RootTables as usize] + n[N::RootViews as usize] + n[N::RootConstants as usize],
+            live_bytes, peak_bytes, compiled_total,
+            "stage binding programs per frame"
+        );
+    }
+    #[cfg(feature = "replay")]
+    if program::enabled() {
+        static PROGRAM: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+        let counts = since(&PROGRAM, frames);
+        tracing::info!(
+            built = counts[N::ProgramBuild as usize],
+            eligible_prior = counts[N::ProgramPrior as usize],
+            entries = counts[N::ProgramEntries as usize],
+            "dense transient program per frame"
+        );
+    }
     #[cfg(feature = "replay")]
     if replay::reuse::enabled() {
         static REUSE: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);

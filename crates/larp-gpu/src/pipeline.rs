@@ -310,6 +310,10 @@ pub(crate) struct Translated {
 pub(crate) struct StagePlan {
     translation: Arc<Translated>,
     bindings: Arc<host::Plan>,
+    // Root indices depend on the complete PSO. Never share an executable
+    // between two uses of the same translation.
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) bind_program: OnceLock<Option<Box<crate::draw::bind_program::Program>>>,
 }
 
 impl std::ops::Deref for StagePlan {
@@ -335,6 +339,8 @@ impl Translated {
         StagePlan {
             translation: Arc::clone(self),
             bindings: Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self)))),
+            #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+            bind_program: OnceLock::new(),
         }
     }
 }

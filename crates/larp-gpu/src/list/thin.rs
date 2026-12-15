@@ -95,6 +95,8 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+#[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+mod plans;
 mod trace;
 use trace::RecordingTrace;
 pub(crate) use trace::gaps;
@@ -113,6 +115,8 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    plans::frame();
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -2566,10 +2570,12 @@ fn bind_state(s: &mut crate::draw::State, op: u64, w: &[u64]) {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
-    let mut stream = Commands(stream);
+    let mut stream = Commands(words);
+    #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+    let mut templates = plans::acquire();
     while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
@@ -2591,6 +2597,14 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         }
         if state_bind(op) {
             with_state(list, |_, s| {
+                #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
+                if let Some(templates) = templates.as_mut() {
+                    // Include the header just consumed. The first setter
+                    // already counted against the next abandonment poll.
+                    let start = words.len() - stream.0.len() - w.len() - 1;
+                    templates.run(s, &words[start..], (op, w), &mut stream, &mut calls);
+                    return;
+                }
                 state_run((op, w), &mut stream, &mut calls, |op, w| bind_state(s, op, w));
             });
             continue;
