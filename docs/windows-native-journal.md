@@ -197,6 +197,20 @@ Hold the compiler at 4ee5e47. In a dedicated process select disjoint source hash
 
 The first offscreen fixture build failed on a ManuallyDrop borrow. Explicitly taking and dropping the transition resource fixed the test code before any execution. Keep `tests\holdout-01.log`. At fixed compiler 4ee5e47 the previously unseen A4/A5 groups passed 143 pairs, 286 DXIL modules, 21 lean comparisons. 135 layouts shrank, from a total of 2,572 to 776 DWORDs across the full sample. See `tests\holdout-02.log`. The synthetic driver check passed all 20,480 words across 320 dispatches in 0.41 s in `tests\dense-readback-01.log`. This is [correctness evidence](windows-dense-user-data.md) for specific compiler paths only. No game, timing or integrated candidate runs are active.
 
+### 23:47 UTC • indexed resource interface
+
+Implemented an opt-in path from the shader emitter through both binders. Retain every original promotion, shift lane, description and resource check. Eligible stages carry SRV indices in b0 in lieu of individual or bundled descriptor tables. Guard the total root size against the original layout. Inputs are resolved afresh. Keep this opt-in separate from compact rows alone and the frame programs.
+
+In `tests\idx-01.log` the SDK rejected record 2037 for an extra raw-buffer declaration bit after moving the last raw SRV into the heap. The corrected emitter clears this bit when no raw binding remains. The ordinary and indexed 00/01 development pairs then passed all 290 modules from 145 successful translations and one matching failure. 16 lean pairs were identical. 106 stages moved 277 individual and 175 grouped views in 22 bundles, 275 raw in all. The 2,588 original user DWORDs became 1,320 with indices included. This is static and unweighted. See `tests\idx-02.log`.
+
+Decision for this batch: require unchanged stage metadata apart from the specified physical relocation, matching shader support, no additional root cost and valid modules on C2/C3 fresh inputs. Check five high-cost stats01 graphics pairs in both standard and masked modes against the control. Test actual slots across two heaps on an isolated synthetic driver workload including bounds, typed values, unaligned biases, nulls and sparse bundles. Any discrepancy blocks gameplay evaluation. Keep diagnostics separate from scored gameplay. No gameplay run is scheduled.
+
+### 23:50 UTC • integrated development checks
+
+The [indexed path](windows-indexed-srvs.md) at 0f9d646 passed 128 new C2/C3 pairs, 256 modules and 18 identical lean controls. 94 stages indexed 411 slots. All five source pairs in the graphics check passed both standard and quad-masked compilation. Seven of ten unmasked stages indexed at least one slot. No pair needed the relinking branches. The 7c649c42 source comparison does not represent its active replacement. The short offscreen driver check passed all 4,096 words across two heaps. Logs under `$HOME\PuffinLab\tests` are `indexed-holdout-01.log`, `indexed-links-01.log` and `indexed-device-01.log`.
+
+The replay integration selection passed 58 tests including [deferred draw packets](windows-packet-capture.md), [Object snapshots](windows-owned-versions.md), compiler cache round-trip and rejection, live word patching, arena packing and pre-existing sharded tests in `plan-integration-03.log`. Removed one unused import. Python discovery ran 201 tests with one skip in `python-integrated-03.log`. No game, driver benchmark or large test run is queued. No independent native acceptance criterion has been established.
+
 ## Priorities and next measurements
 
 1. Use the [physical shader interface](windows-dense-user-data.md) to move validated SRV heap indices into available root words. Preserve budget limits, the NVIDIA dynamic row dependency, lean and replacement layouts, resource ownership and shift words. Validate emitted code and real mesh/pixel linking before a new game trial.
