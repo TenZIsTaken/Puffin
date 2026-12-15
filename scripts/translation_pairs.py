@@ -11,14 +11,47 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from translation_telemetry import analyze
-from translation_stats import summarize
+from translation_stats import complete_report, summarize
 
 
 SWITCHES = ("COMPACT_PC_HEAPS", "TRIM_UPLOAD_SPARE", "HEAP_SHORT_GAPS", "HEAP_DENSE_BATCH",
-            "HEAP_SCATTER", "REPLAY_TABLE_REUSE", "REPLAY_TABLE_DECODER", "SHARPEN_RCAS_TILE")
+            "HEAP_SCATTER", "REPLAY_TABLE_REUSE", "REPLAY_TABLE_DECODER", "SHARPEN_RCAS_TILE",
+            "HEAP_DIRECT", "OBJECT_DIRECT", "TEX_BLOCK_MB")
 OBSERVERS = ("CARD_TIMES", "SUBMIT_TIMINGS", "GPU_TIMING", "CAPTURE", "TABLE_REPLAY_CAPTURE",
              "REPLAY_CAPTURE", "THIN_TRACE_MS", "THIN_GAPS", "ALIAS_AUDIT", "FULLSCREEN_CAPTURE",
-             "STREAM_TRACE")
+             "STREAM_TRACE", "ROOT_REPLAY_CAPTURE")
+
+
+def workload(lines, start, end):
+    """Frame-weight complete wall-clock windows, excluding both partial edges."""
+    keys = ("frames", "draws", "dropped", "prep_us", "present_us", "thin_wait_us", "thin_inline_us",
+            "thin_sleep_us", "pso_wait_us", "gpu_wait_us")
+    previous = None
+    totals = dict.fromkeys(keys, 0)
+    windows = 0
+    for line in lines:
+        if "frame budget frames=" not in line:
+            continue
+        now = datetime.fromisoformat(line.split()[0].replace("Z", "+00:00"))
+        if previous and now <= previous:
+            raise ValueError("unordered frame budgets")
+        if now > end:
+            break
+        if previous and previous >= start:
+            row = complete_report(line, keys)
+            if not row or not row["frames"] or row["dropped"] or (now - previous).total_seconds() >= 10:
+                raise ValueError("invalid or missing frame budget")
+            for key in keys:
+                totals[key] += row[key]
+            windows += 1
+        previous = now
+    else:
+        raise ValueError("no frame budget after route")
+    if not windows:
+        raise ValueError("no complete frame budgets")
+    n = totals["frames"]
+    return dict(frames=n, windows=windows, draws_per_frame=round(totals["draws"] / n, 2),
+                **{k[:-3] + "_ms": round(v / n / 1000, 5) for k, v in totals.items() if k.endswith("_us")})
 
 
 def check_order(arms):
@@ -57,7 +90,8 @@ def read(root, offset, treatment):
             or env["LARP_WAIT_PIPELINES"] != "1" or env["LARP_QUAD_VARIANT_WAIT"] != "1"):
         raise ValueError("require real frames, pipeline waits and ordered intervals")
     setting = env.pop("LARP_" + treatment, None)
-    if setting not in (None, "blocks" if treatment == "REPLAY_TABLE_DECODER" else "1"):
+    expected = {"REPLAY_TABLE_DECODER": "blocks", "TEX_BLOCK_MB": "64"}.get(treatment, "1")
+    if setting not in (None, expected):
         raise ValueError(f"unexpected {treatment} value")
     for path in ("DATA_DIR", "INPUT_SCRIPT", "MNK_BINDINGS"):
         env.pop("LARP_" + path)
@@ -103,7 +137,7 @@ def read(root, offset, treatment):
               "resident_mib": host["working_set_mib"]["mean"], "device_mib": gpu["device_used_mib"]["mean"],
               "gpu_mhz": gpu["graphics_mhz"]["mean"], "power_w": gpu["power_w"]["mean"]}
     return key, dict(name=meta["run"], arm="B" if setting else "A", first=first, last=last,
-                     intervals=route["Present intervals"], metrics=fields)
+                     intervals=route["Present intervals"], metrics=fields, workload=workload(lines, a, b))
 
 
 def compare(paths, offset, treatment):
