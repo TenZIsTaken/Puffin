@@ -13,10 +13,57 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
+mod blocks;
+mod native;
+pub(crate) mod reuse;
+
 const MAGIC: &[u8; 8] = b"VKTABLE1";
 const CALLS: u32 = 65_536;
 const MAX_BYTES: usize = 32 << 20;
 const INDEX_BITS: u32 = 0x03ff_0000;
+
+#[derive(Clone, Copy)]
+enum Decoder {
+    Production,
+    Blocks,
+    Invalid,
+}
+
+fn decoder() -> Decoder {
+    static MODE: OnceLock<Decoder> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_REPLAY_TABLE_DECODER") {
+        Err(std::env::VarError::NotPresent) => Decoder::Production,
+        Ok(v) if v == "production" => Decoder::Production,
+        Ok(v) if v == "blocks" => {
+            tracing::info!("descriptor table replay: experimental block decoder enabled");
+            Decoder::Blocks
+        }
+        _ => {
+            tracing::warn!("invalid LARP_REPLAY_TABLE_DECODER, retaining production for live calls");
+            Decoder::Invalid
+        }
+    })
+}
+
+fn decoder_label() -> Result<&'static str, String> {
+    if reuse::enabled() {
+        return Err("LARP_REPLAY_TABLE_REUSE requires live transient table binds".into());
+    }
+    match decoder() {
+        Decoder::Production => Ok("production"),
+        Decoder::Blocks => Ok("blocks"),
+        Decoder::Invalid => Err("LARP_REPLAY_TABLE_DECODER must be production or blocks".into()),
+    }
+}
+
+#[inline]
+pub(super) fn decode_candidate(
+    header: Layout,
+    words: &[[u8; 4]],
+    out: &mut Vec<u32>,
+) -> Option<u32> {
+    matches!(decoder(), Decoder::Blocks).then(|| blocks::decode(header, words, out))
+}
 
 struct Recorder {
     path: PathBuf,
@@ -376,20 +423,9 @@ fn paired(wall: &[u64]) -> Vec<f64> {
 /// Compare identical decoder batches in alternating ABBA/BAAB order. The
 /// output measures decoder throughput and A/A noise, never frame rate.
 pub fn run(path: &Path, out: &Path, iterations: u32, workers: usize) -> Result<(), String> {
+    let decoder = decoder_label()?;
     let started = Instant::now();
-    if !(2..=64).contains(&iterations)
-        || !iterations.is_multiple_of(2)
-        || !(1..=32).contains(&workers)
-    {
-        return Err("use 2..=64 even blocks and 1..=32 workers".into());
-    }
-    if path.extension().and_then(|s| s.to_str()) != Some("vkt") || out.exists() {
-        return Err("use a private .vkt trace and a new output directory".into());
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| e.to_string())?;
+    let bytes = read_capture(path, out, iterations, workers)?;
     let trace = parse(&bytes, workers)?;
     let times = measure(&trace, iterations as usize * 4)?;
     let mut sorted = times.wall_ns.clone();
@@ -401,6 +437,7 @@ pub fn run(path: &Path, out: &Path, iterations: u32, workers: usize) -> Result<(
     let report = format!(
         r#"{{
   "scope":"Table layout decode only. No title reads, locking, device work or FPS inference.",
+  "decoder":"{decoder}",
   "capture_hash":"{}", "skipped_calls":{}, "calls_per_batch":{CALLS}, "persistent_calls":{},
   "entries_per_batch":{}, "captured_threads":{}, "workers":{workers}, "calls_per_worker":{counts:?},
   "partition":"capture lane modulo workers, original order within worker",
@@ -425,15 +462,55 @@ pub fn run(path: &Path, out: &Path, iterations: u32, workers: usize) -> Result<(
         sorted.last().unwrap(),
         started.elapsed().as_millis()
     );
-    std::fs::create_dir(out)
-        .and_then(|_| std::fs::File::create_new(out.join("run.json")))
-        .and_then(|mut f| f.write_all(report.as_bytes()))
-        .map_err(|e| e.to_string())?;
+    publish_report(out, &report)?;
     println!(
         "Verified {CALLS} descriptor layouts on {workers} workers. Median batch {} ns.",
         percentile(&sorted, 50)
     );
     Ok(())
+}
+
+/// Compare the selected decoder against an independently compiled binding list.
+pub fn run_native(
+    path: &Path,
+    out: &Path,
+    iterations: u32,
+    workers: usize,
+    passes: usize,
+) -> Result<(), String> {
+    if workers != 1 {
+        return Err("use --workers 1 for the native comparison".into());
+    }
+    let bytes = read_capture(path, out, iterations, workers)?;
+    let trace = parse(&bytes, workers)?;
+    let report = native::compare(&trace, iterations as usize, passes)?;
+    publish_report(out, &report)?;
+    println!("Verified {CALLS} descriptor layouts against the native binding list.");
+    Ok(())
+}
+
+fn read_capture(path: &Path, out: &Path, iterations: u32, workers: usize) -> Result<Vec<u8>, String> {
+    if !(2..=64).contains(&iterations)
+        || !iterations.is_multiple_of(2)
+        || !(1..=32).contains(&workers)
+    {
+        return Err("use 2..=64 even blocks and 1..=32 workers".into());
+    }
+    if path.extension().and_then(|s| s.to_str()) != Some("vkt") || out.exists() {
+        return Err("use a private .vkt trace and a new output directory".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn publish_report(out: &Path, report: &str) -> Result<(), String> {
+    std::fs::create_dir(out)
+        .and_then(|_| std::fs::File::create_new(out.join("run.json")))
+        .and_then(|mut f| f.write_all(report.as_bytes()))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -475,6 +552,11 @@ mod tests {
         assert_eq!(trace.after, 42);
         assert_eq!(trace.groups[0][0].words[0], 0x10000u32.to_le_bytes());
         assert!(verify(&trace.groups[0], &mut Vec::new()).is_ok());
+        let report = native::compare(&trace, 2, 2).unwrap();
+        assert!(report.contains(r#""unique_input_layouts":1, "baked_entry_bytes":8,"#));
+        assert!(report.contains(r#""calls_per_batch":131072"#));
+        assert!(native::compare(&trace, 2, 0).is_err());
+        assert!(native::compare(&trace, 2, 33).is_err());
         assert!(parse(&data, 2).is_err());
         assert!(parse(&data[..data.len() - 1], 1).is_err());
         let reseal = |bytes: &mut [u8]| {
@@ -489,6 +571,7 @@ mod tests {
         reseal(&mut data);
         let wrong = parse(&data, 1).unwrap();
         assert!(verify(&wrong.groups[0], &mut Vec::new()).is_err());
+        assert!(native::compare(&wrong, 2, 1).is_err());
     }
 
     #[test]

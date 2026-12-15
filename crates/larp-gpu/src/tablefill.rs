@@ -118,6 +118,18 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    with_layout(described, |header, words| {
+        #[cfg(feature = "replay")]
+        let start = out.len();
+        let slots = decode(header, words, out);
+        #[cfg(feature = "replay")]
+        replay::record(header, matches!(described, Described::Persistent(_)), words, slots, &out[start..]);
+        slots
+    })
+}
+
+#[inline(always)]
+fn with_layout<T>(described: Described, read: impl FnOnce(Layout, &[[u8; 4]]) -> T) -> Option<T> {
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -145,12 +157,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         // arrays require no alignment, including for transient layouts.
         unsafe { std::slice::from_raw_parts((layout + 24) as *const [u8; 4], header.len()) }
     };
-    #[cfg(feature = "replay")]
-    let start = out.len();
-    let slots = decode(header, words, out);
-    #[cfg(feature = "replay")]
-    replay::record(header, persistent, words, slots, &out[start..]);
-    Some(slots)
+    Some(read(header, words))
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +182,10 @@ impl Layout {
 
 #[inline]
 fn decode(header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
+    #[cfg(feature = "replay")]
+    if let Some(count) = replay::decode_candidate(header, words, out) {
+        return count;
+    }
     let count = u32::from(header.count);
     let runs = header.runs();
     let len = header.len();
@@ -464,6 +475,10 @@ pub(crate) enum N {
     /// (the list's word shows the same view until the list ends).
     #[cfg(feature = "diagnostics")]
     CarrySetEnded,
+    #[cfg(feature = "replay")]
+    ReuseHit,
+    #[cfg(feature = "replay")]
+    ReuseMiss,
     /// Root arguments at a bind (`crate::draw`'s `Sent`): tables, views and
     /// blocks of constants sent to the host list, and those not sent as the
     /// list had them.
@@ -616,6 +631,16 @@ pub(crate) fn line(frames: f64) {
 /// since the last report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    #[cfg(feature = "replay")]
+    if replay::reuse::enabled() {
+        static REUSE: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+        let counts = since(&REUSE, frames);
+        tracing::info!(
+            hits = counts[N::ReuseHit as usize],
+            misses = counts[N::ReuseMiss as usize],
+            "transient layout reuse per frame"
+        );
+    }
     tracing::info!(
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))

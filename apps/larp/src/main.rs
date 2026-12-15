@@ -102,6 +102,12 @@ enum Command {
         /// Number of worker threads across independent recorded lanes.
         #[arg(long, default_value_t = 1)]
         workers: usize,
+        /// Compare against native baked binding lists (one worker only).
+        #[arg(long)]
+        native: bool,
+        /// Full trace passes per timed sample in native mode, from 1 through 32.
+        #[arg(long, default_value_t = 1, requires = "native")]
+        passes: usize,
     },
     /// Replay one private HDR sharpening capture without starting the title.
     #[cfg(feature = "replay")]
@@ -288,9 +294,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         #[cfg(feature = "replay")]
-        Command::ReplayTables { capture, out, iterations, workers } => {
-            larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
-                .map_err(anyhow::Error::msg)
+        Command::ReplayTables { capture, out, iterations, workers, native, passes } => {
+            use larp_gpu::tablefill::replay;
+            if native {
+                replay::run_native(&capture, &out, iterations, workers, passes)
+            } else {
+                replay::run(&capture, &out, iterations, workers)
+            }
+            .map_err(anyhow::Error::msg)
         }
         #[cfg(feature = "replay")]
         Command::Replay { capture, out, candidate, blocks } => {

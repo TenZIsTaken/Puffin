@@ -1978,7 +1978,8 @@ struct Built {
     layout: u64,
     records: Vec<[u64; 4]>,
     /// The entries and the bytes' slots of the list before, while a build
-    /// reads them (kept for their room).
+    /// reads them (kept for their room). The replay reuse experiment keeps
+    /// prior entries in place and uses `before` for an exact layout snapshot.
     before: Vec<u32>,
     before_bytes: Vec<u32>,
     /// Scratch for rebuilt slots beyond the first 64 during a carry.
@@ -8980,17 +8981,44 @@ impl State {
             && built.heap == heap_key
             && built.writes == writes;
         let prior = !stands && std::mem::take(&mut built.prior);
+        let layout = match described {
+            Described::Transient(layout) => layout,
+            _ => 0,
+        };
+        // The old list must still stand but for this fill. The layout
+        // address is necessary but never sufficient for reusing entries.
+        let eligible = prior && layout != 0
+            && built.layout == layout
+            && built.part == self.part
+            && built.list == list.id()
+            && built.live == self.live.serial()
+            && built.heap == heap_key
+            && built.counts.moved == now.moved;
+        #[cfg(feature = "replay")]
+        let reuse = if stands { None } else {
+            tablefill::replay::reuse::prepare(
+                described, eligible.then_some(built.count), &mut built.entries, &mut built.before,
+            )
+        };
+        #[cfg(not(feature = "replay"))]
+        let reuse: Option<(u32, bool)> = None;
         let count = if stands {
             built.count
         } else {
             built.made = false;
             if prior {
-                std::mem::swap(&mut built.entries, &mut built.before);
                 std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             }
-            built.entries.clear();
             built.bytes.clear();
-            tablefill::entries(described, &mut built.entries)?
+            if let Some((count, _)) = reuse {
+                count
+            } else {
+                if prior {
+                    std::mem::swap(&mut built.entries, &mut built.before);
+                }
+                built.entries.clear();
+                tablefill::entries(described, &mut built.entries)?
+            }
         };
         let persistent = matches!(described, Described::Persistent(_));
         if persistent {
@@ -9011,23 +9039,12 @@ impl State {
             // the title's list, host list, live serial and view heap, with
             // no staged slot moved since its words were taken, and the
             // layout is the same one and, read now, names the same entries.
-            let layout = match described {
-                Described::Transient(layout) => layout,
-                _ => 0,
-            };
-            let from_before = prior
-                && layout != 0
-                && built.layout == layout
-                && built.part == self.part
-                && built.list == list.id()
-                && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.counts.moved == now.moved;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let from_before = reuse.map_or_else(|| {
+                eligible && count == built.count
+                    && built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+            }, |(_, keep)| keep);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -9057,7 +9074,10 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && built.records[i] == record && record != [0; 4]).then(|| built.before[i]);
+                // An in-place walk reads each prior entry exactly once before
+                // write_entry or carry_entry replaces its bookkeeping bits.
+                let before = (from_before && built.records[i] == record && record != [0; 4])
+                    .then(|| if reuse.is_some() { e } else { built.before[i] });
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -13221,5 +13241,25 @@ mod lasts_tests {
         built.lasts_mask = mask;
         assert_matches_owe(&built);
         assert!(built.owes(5));
+    }
+
+    #[cfg(feature = "replay")]
+    #[test]
+    fn in_place_rebuild_replaces_all_old_bookkeeping_bits() {
+        use super::{Entry, Own, entry_kind, walked};
+
+        for class in [crate::tablefill::SRV, crate::tablefill::UAV, crate::tablefill::CBV] {
+            let shape = (class << crate::tablefill::CLASS_SHIFT) | 13;
+            for flags in 0..64u32 {
+                let old = shape | (flags << LASTS_SHIFT);
+                assert_eq!(entry_kind(old), entry_kind(shape));
+                for own in [Own::None, Own::View, Own::Refused, Own::Place, Own::Deferred] {
+                    for owed in [false, true] {
+                        let found = Entry { word: 1, owed, lasts: Lasts::Textures, own };
+                        assert_eq!(walked(old, &found), walked(shape, &found));
+                    }
+                }
+            }
+        }
     }
 }
