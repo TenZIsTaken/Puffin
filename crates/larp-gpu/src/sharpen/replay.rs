@@ -311,6 +311,64 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires D3D12 and a trusted LARP_TEST_RCAS_DXIL file"]
+    fn native_rcas_edges() -> Result<(), String> {
+        let path = std::env::var_os("LARP_TEST_RCAS_DXIL").ok_or("set LARP_TEST_RCAS_DXIL")?;
+        let shader = candidate(Some(Path::new(&path)))?;
+        let direct = compile(&source(Mode::Rcas, true, false))?;
+        let host = crate::host::offline_host()?;
+
+        // One full tile, every possible partial row/column count, then
+        // a larger input to expose small arithmetic differences at FP16 ties.
+        for (width, height, strength) in (0..8)
+            .map(|n| (8 + n, 8 + (n * 5) % 8, 0.2))
+            .chain([(65, 33, 1.0), (513, 257, 0.37)])
+        {
+            let len = image_len(width, height, strength)?;
+            let mut input = Vec::with_capacity(len);
+            let mut state = width * 1024 + height;
+            let special: [u16; 12] = [
+                0, 0x8000, 0xbc00, 1, 0x0380, 0x3400, 0x3c00, 0x4900, 0x7bff, 0x7c00, 0xfc00,
+                0x7e00,
+            ];
+            for i in 0..len / 8 {
+                for channel in 0..3 {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let value = if i < special.len() {
+                        special[(i + 5 * channel) % special.len()]
+                    } else {
+                        (state % 0x7c00) as u16
+                    };
+                    input.extend(value.to_le_bytes());
+                }
+                input.extend(((i % 0x3c01) as u16).to_le_bytes());
+            }
+            let mut pass = Capture {
+                width,
+                height,
+                strength,
+                input,
+                expected: vec![0; len],
+            };
+            // Re-create the runner to poison every output bit with the
+            // complement of the newly measured direct reference.
+            pass.expected = device::Engine::new(&host.device, &pass, &[&direct])?
+                .run(0)?
+                .1;
+            let mut engine = device::Engine::new(&host.device, &pass, &[&direct, &shader])?;
+            verify("restored", &engine.run(0)?.1, &pass)?;
+            verify(
+                &format!("{width}x{height} strength {strength}"),
+                &engine.run(1)?.1,
+                &pass,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_cycle_compares_both_orders_with_identical_code_controls() {
         let expected = [
             "aa-A", "aa-B", "aa-B", "aa-A", "ab-A", "ab-B", "ab-B", "ab-A", "aa-B", "aa-A", "aa-A",

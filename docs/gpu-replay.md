@@ -59,6 +59,24 @@ dxc.exe -T cs_6_0 -E main -O3 -Fo "$work\tiled-mad.dxil" "$work\tiled-mad.hlsl"
 python -B scripts/replay_stats.py "$work\tiled-mad\samples.csv" --output "$work\tiled-mad\report.json"
 ```
 
+## Wave32 native RCAS experiment
+
+[`scripts/native/rcas.hlsl`](../scripts/native/rcas.hlsl) is a separate D3D12 implementation for this pass. It uses the recorded root layout, dimensions, strength and group counts. One 32-lane wave produces an 8×8 region. Each lane transforms two vertically adjacent pixels and one border pixel, then exchanges full-precision values with neighbouring lanes. All lanes participate before any edge store is skipped. A full tile needs 96 texture loads and HDR conversions instead of the direct implementation's 320. This reduces repeated work but introduces shuffles and more live registers. Only measured GPU times can establish the effect.
+
+Use a device with Shader Model 6.6 and 32-lane waves. From the repository root in a Windows SDK shell, set `$exe` and `$work` as above, then compile outside the checkout. The ordered build constrains the neighbour sums and their upstream calculations. The fast build permits reassociation. Each must pass the same exact checks.
+
+```powershell
+$env:LARP_DXIL = Join-Path (Split-Path (Get-Command dxc.exe).Source) 'dxil.dll'
+dxc.exe -HV 2021 -T cs_6_6 -E main -O3 -WX -DRCAS_ORDERED=1 -Fo "$work\ordered.dxil" scripts/native/rcas.hlsl
+dxc.exe -HV 2021 -T cs_6_6 -E main -O3 -WX -Fo "$work\wave.dxil" scripts/native/rcas.hlsl
+$env:LARP_TEST_RCAS_DXIL = "$work\ordered.dxil"
+cargo test --locked -p larp-gpu --features replay --lib sharpen::replay::tests::native_rcas_edges -- --ignored --exact --nocapture --test-threads=1
+& $exe replay "$work\scene.vkr" --candidate $env:LARP_TEST_RCAS_DXIL --out "$work\ordered-01" --blocks 24
+python -B scripts/replay_stats.py "$work\ordered-01\samples.csv" --output "$work\ordered-01\report.json"
+```
+
+Use only locally compiled, trusted DXIL. The ignored test checks a whole tile, all partial row and column counts, extreme values and a larger synthetic input against the production shader on the same device. Repeat with the second binary and fresh output directories. Retain failures and exclude those variants from scoring. Alternate eligible implementations on several captures, then repeat on held-out scenes. Record compiler, driver, hardware, hashes, clock and memory screens. The experiment measures isolated dispatch time including compiler effects. The shader is outside the runtime replacement directory and cannot establish whole-frame translation overhead.
+
 ## What the measurements mean
 
 - `run.json` records exact dimensions, groups, strength, bytecode and data hashes, frequency and elapsed time. `samples.csv` includes every scored dispatch. Keep both files with the report, build identity, driver, GPU and test settings.
