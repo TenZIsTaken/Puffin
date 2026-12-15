@@ -407,6 +407,7 @@ pub(crate) fn second() {
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed, force_info);
     if force_info {
+        crate::poolheap::audit::sample();
         if let Some(pools) = crate::heaps::pc_space() {
             for (kind, s) in ["upload", "readback", "shared"].into_iter().zip(pools) {
                 tracing::info!(

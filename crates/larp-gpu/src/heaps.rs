@@ -225,16 +225,24 @@ fn native_discrete(device: &ID3D12Device) -> bool {
 }
 
 // A few MiB of long-lived readback or CPU-visible scratch can pin a
-// whole 64 MiB heap in each pool. Try one small initial heap per kind.
+// whole 64 or 128 MiB heap in each pool. Try one small initial heap per kind.
 // Subsequent bursts get the normal capacity, including after any failure.
 const FIRST_PC_HEAP: u64 = 8 << 20;
 static PC_GROWTH_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+// A larger local video memory budget does not imply larger readback and
+// shared buffers. Test that independently of upload and card heap sizing.
+fn compact_pc_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMPACT_PC_HEAPS").as_deref() == Ok("1"))
+}
 
 fn first_pc_size(
     kind: Kind,
     normal: u64,
     len: u64,
     started: &AtomicUsize,
+    compact: bool,
     discrete: impl FnOnce() -> bool,
 ) -> u64 {
     if !matches!(kind, Kind::ReadBack | Kind::Shared) || len == 0 || len > MOST {
@@ -243,9 +251,10 @@ fn first_pc_size(
     // The allocator can allow simultaneous creators. Claim the first
     // attempt even if the host is not known yet. Never resize a live heap.
     let bit = 1usize << (kind as usize);
-    // These pools use automatic sizing, so 64 MiB already requires a
-    // known, small adapter. Also require a positive non-UMA result.
-    if started.fetch_or(bit, Ordering::Relaxed) & bit != 0 || normal != SMALL_CARD_HEAP || !discrete() {
+    // The 128 MiB default includes unknown VRAM sizes. For either size
+    // require a positive non-UMA result on the device creating the heap.
+    let eligible = normal == SMALL_CARD_HEAP || (compact && normal == HEAP);
+    if started.fetch_or(bit, Ordering::Relaxed) & bit != 0 || !eligible || !discrete() {
         return normal;
     }
     len.max(FIRST_PC_HEAP).next_power_of_two()
@@ -541,6 +550,36 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
     }
 }
 
+fn trim_upload_spare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(windows) && !larp_core::host::on_wine()
+            && std::env::var("LARP_TRIM_UPLOAD_SPARE").as_deref() == Ok("1")
+    })
+}
+
+// After a burst, two idle 128 MiB heaps can outlive the entire scene.
+// Keep the newest one if it alone can satisfy both chunks of the
+// proactive refill reserve. A reuse clears empty_since under the same
+// pool lock as the sweep. Leave the existing pressure policy alone.
+fn cold_upload_spare<T>(heaps: &[Option<Heap<T>>], growth: Growth, now: u64) -> Option<usize> {
+    if growth != Growth::Ready {
+        return None;
+    }
+    let mut empty = heaps.iter().enumerate().filter_map(|(i, slot)| {
+        slot.as_ref().filter(|h| h.empty()).map(|h| (i, h))
+    });
+    let (mut old, mut warm) = (empty.next()?, empty.next()?);
+    if empty.next().is_some() {
+        return None;
+    }
+    if old.1.empty_since? > warm.1.empty_since? {
+        std::mem::swap(&mut old, &mut warm);
+    }
+    (warm.1.largest >= 2 * MOST && now.saturating_sub(old.1.empty_since?) >= UPLOAD_IDLE_MS)
+        .then_some(old.0)
+}
+
 // D3DMetal reports the same usage in both DXGI segments. A lower
 // launcher budget should trim cold excess without suppressing refill.
 fn near_unified_budget(system: u64, used: u64, budget: u64) -> bool {
@@ -574,8 +613,10 @@ pub(crate) fn second() {
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
     }
+    let trim_extra = !pressure && !near && trim_upload_spare_enabled();
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
+    let mut extra_bytes = 0;
     {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
@@ -584,13 +625,21 @@ pub(crate) fn second() {
         });
         let empty = empties.clone().count();
         let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
+        let extra = if trim_extra && empty == 2 {
+            cold_upload_spare(&pool.heaps, pool.growth, now)
+        } else {
+            None
+        };
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|h| h.empty() && if near && !pressure {
                 trim_unified_upload(empty, h.empty_since, now)
             } else {
-                trim_upload(empty, h.empty_since, now, limit, newest == Some(i))
+                extra == Some(i) || trim_upload(empty, h.empty_since, now, limit, newest == Some(i))
             }) {
                 if let Some(heap) = slot.take() {
+                    if extra == Some(i) {
+                        extra_bytes = heap.size;
+                    }
                     retired.push((Kind::Upload, heap));
                 }
                 if !pressure {
@@ -601,6 +650,9 @@ pub(crate) fn second() {
     }
     if !retired.is_empty() {
         retire_heaps(retired);
+    }
+    if extra_bytes != 0 {
+        tracing::info!(extra_bytes, "upload heaps: retired second cold spare");
     }
 }
 
@@ -752,7 +804,8 @@ fn heap_name(kind: Kind, size: u64) -> String {
 // heap must never blacklist normal allocations.
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let normal = heap_size_of(kind);
-    let size = first_pc_size(kind, normal, len, &PC_GROWTH_STARTED, || native_discrete(device));
+    let compact = matches!(kind, Kind::ReadBack | Kind::Shared) && compact_pc_heaps();
+    let size = first_pc_size(kind, normal, len, &PC_GROWTH_STARTED, compact, || native_discrete(device));
     if len > size {
         return None;
     }

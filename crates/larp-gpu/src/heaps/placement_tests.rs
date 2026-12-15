@@ -43,13 +43,19 @@ fn tight_hole_keeps_room_for_the_next_large_buffer() {
 
 #[test]
 fn first_pc_heaps_fit_every_eligible_cut_and_burst_independently() {
+    for (normal, compact) in [(SMALL_CARD_HEAP, false), (SMALL_CARD_HEAP, true), (HEAP, true)] {
+        check_first_pc_heaps(normal, compact);
+    }
+}
+
+fn check_first_pc_heaps(normal: u64, compact: bool) {
     let started = AtomicUsize::new(0);
     for kind in [Kind::ReadBack, Kind::Shared] {
-        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || true), FIRST_PC_HEAP);
-        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || panic!()), SMALL_CARD_HEAP);
+        assert_eq!(first_pc_size(kind, normal, STEP, &started, compact, || true), FIRST_PC_HEAP);
+        assert_eq!(first_pc_size(kind, normal, STEP, &started, compact, || panic!()), normal);
         for len in (STEP..=MOST).step_by(STEP as usize) {
             let initial = AtomicUsize::new(0);
-            let size = first_pc_size(kind, SMALL_CARD_HEAP, len, &initial, || true);
+            let size = first_pc_size(kind, normal, len, &initial, compact, || true);
             assert!(size >= len && size.is_multiple_of(STEP));
             let expected = if len <= FIRST_PC_HEAP {
                 FIRST_PC_HEAP
@@ -65,37 +71,45 @@ fn first_pc_heaps_fit_every_eligible_cut_and_burst_independently() {
 
 #[test]
 fn concurrent_pc_growth_claims_one_small_heap_per_pool() {
-    let started = AtomicUsize::new(0);
-    for kind in [Kind::Shared, Kind::ReadBack] {
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = (0..4)
-                .map(|_| scope.spawn(|| first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || true)))
-                .collect();
-            let mut sizes: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
-            sizes.sort_unstable();
-            assert_eq!(sizes, [FIRST_PC_HEAP, SMALL_CARD_HEAP, SMALL_CARD_HEAP, SMALL_CARD_HEAP]);
-        });
+    for (normal, compact) in [(SMALL_CARD_HEAP, false), (HEAP, true)] {
+        let started = AtomicUsize::new(0);
+        for kind in [Kind::Shared, Kind::ReadBack] {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..4)
+                    .map(|_| scope.spawn(|| first_pc_size(kind, normal, STEP, &started, compact, || true)))
+                    .collect();
+                let mut sizes: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+                sizes.sort_unstable();
+                assert_eq!(sizes, [FIRST_PC_HEAP, normal, normal, normal]);
+            });
+        }
     }
 }
 
 #[test]
 fn first_pc_heap_leaves_other_devices_and_pools_unchanged() {
     for kind in [Kind::Card, Kind::Upload, Kind::CardObjects, Kind::CardTilesFixed] {
-        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &AtomicUsize::new(0), || panic!()), SMALL_CARD_HEAP);
+        for normal in [SMALL_CARD_HEAP, HEAP] {
+            assert_eq!(first_pc_size(kind, normal, STEP, &AtomicUsize::new(0), true, || panic!()), normal);
+        }
     }
     for kind in [Kind::Shared, Kind::ReadBack] {
         let started = AtomicUsize::new(0);
         for len in [0, MOST + STEP] {
-            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, len, &started, || panic!()), SMALL_CARD_HEAP);
+            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, len, &started, true, || panic!()), SMALL_CARD_HEAP);
         }
         assert_eq!(started.load(Ordering::Relaxed), 0);
-        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || false), SMALL_CARD_HEAP);
+        for normal in [SMALL_CARD_HEAP, HEAP] {
+            assert_eq!(first_pc_size(kind, normal, STEP, &AtomicUsize::new(0), true, || false), normal);
+        }
+        let unified = unified_heap_size(kind).unwrap();
+        assert_eq!(first_pc_size(kind, unified, STEP, &started, true, || panic!()), unified);
         for normal in [heap_size_for(0), heap_size_for(SMALL_CARD), unified_heap_size(kind).unwrap()] {
             let initial = AtomicUsize::new(0);
-            assert_eq!(first_pc_size(kind, normal, STEP, &initial, || panic!()), normal);
+            assert_eq!(first_pc_size(kind, normal, STEP, &initial, false, || panic!()), normal);
             // If the adapter became known after initial growth, never
             // introduce a tiny heap in the middle of the working set.
-            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &initial, || panic!()), SMALL_CARD_HEAP);
+            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &initial, false, || panic!()), SMALL_CARD_HEAP);
         }
     }
 }
@@ -120,6 +134,134 @@ fn pc_spare_keeps_the_burst_heap_and_reuses_its_full_range() {
             }
         }
     }
+}
+
+#[test]
+fn cold_upload_spare_keeps_the_refill_reserve_and_skips_failed_growth() {
+    let spare = |size, since| Some(Heap::new((), size, 0, since));
+    let now = 20 + UPLOAD_IDLE_MS;
+    let mut heaps = [spare(HEAP, Some(21)), None, spare(HEAP, Some(20))];
+    assert_eq!(cold_upload_spare(&heaps, Growth::Ready, now - 1), None);
+    assert_eq!(cold_upload_spare(&heaps, Growth::Ready, now), Some(2));
+    for growth in [Growth::RetryAfter(0), Growth::Unsupported] {
+        assert_eq!(cold_upload_spare(&heaps, growth, now), None);
+    }
+    heaps.swap(0, 2);
+    assert_eq!(cold_upload_spare(&heaps, Growth::Ready, now), Some(0));
+    heaps[1] = spare(HEAP, Some(0));
+    assert_eq!(cold_upload_spare(&heaps, Growth::Ready, now), None);
+    heaps[1] = None;
+    for warm in [None, spare(MOST, Some(21)), spare(HEAP, None)] {
+        heaps[2] = warm;
+        assert_eq!(cold_upload_spare(&heaps, Growth::Ready, now), None);
+    }
+    heaps[2] = spare(2 * MOST, Some(21));
+    let old = cold_upload_spare(&heaps, Growth::Ready, now).unwrap();
+    heaps[old] = None;
+    assert_eq!(reserve(&mut heaps, MOST, false), Some((2, 0)));
+    assert_eq!(reserve(&mut heaps, MOST, false), Some((2, MOST)));
+}
+
+#[test]
+fn upload_reuse_on_either_side_of_a_sweep_keeps_the_live_cut() {
+    let now = 100 + UPLOAD_IDLE_MS;
+    for allocate_first in [true, false] {
+        let mut heaps = [
+            Some(Heap::new((), HEAP, 0, Some(50))),
+            Some(Heap::new((), HEAP, 0, Some(100))),
+        ];
+        // The pool lock serializes these two operations in either order.
+        let mut cut = None;
+        for allocate in [allocate_first, !allocate_first] {
+            if allocate {
+                cut = reserve(&mut heaps, MOST, false);
+            } else if let Some(i) = cold_upload_spare(&heaps, Growth::Ready, now) {
+                heaps[i] = None;
+            }
+        }
+        let (slot, offset) = cut.unwrap();
+        let h = heaps[slot].as_mut().unwrap();
+        assert_eq!(h.empty_since, None);
+        assert_eq!(h.free_bytes, HEAP - MOST);
+        h.put(offset, MOST);
+        h.empty_since = Some(now);
+        // A continuously idle neighbor can go, never the reused heap.
+        assert_ne!(cold_upload_spare(&heaps, Growth::Ready, now), Some(slot));
+    }
+}
+
+// Fill exactly the small initial heap with two adjacent resources, cross
+// its boundary, then retire and reuse the retained spare. Check every byte
+// after GPU transfer in both policies, including a one-byte-short request.
+#[test]
+#[ignore = "fresh native Windows D3D12 process, discrete GPU >=10 GiB"]
+fn pc_heap_d3d12_roundtrip() -> windows::core::Result<()> {
+    let device = &crate::host::offline_host().expect("hardware device").device;
+    assert!(native_discrete(device));
+    assert_eq!(heap_size_of(Kind::ReadBack), HEAP);
+    assert_eq!(heap_size_of(Kind::Shared), HEAP);
+    let compact = compact_pc_heaps();
+    // SAFETY: each mapped range fits the declared buffer. Both resources
+    // and the recording allocator remain live until the copy fence passes.
+    unsafe {
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: kind, ..Default::default()
+        })?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        for pass in 1..=2 {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
+            let mut pairs = Vec::new();
+            let mut used = 0;
+            for (i, len) in [STEP - 1, FIRST_PC_HEAP - STEP, STEP].into_iter().enumerate() {
+                let source = buffer(
+                    device, Kind::Shared, crate::hostmem::Pool::Bind, len,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ).expect("shared placement");
+                let dest = buffer(
+                    device, Kind::ReadBack, crate::hostmem::Pool::ReadBack, len,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE,
+                ).expect("readback placement");
+                let mut data = std::ptr::null_mut();
+                source.Map(0, None, Some(&mut data))?;
+                assert!(!data.is_null());
+                let value = (pass * 32 + i as u64) as u8;
+                data.cast::<u8>().write_bytes(value, len as usize);
+                source.Unmap(0, None);
+                list.CopyBufferRegion(&dest, 0, &source, 0, len);
+                pairs.push((source, dest, value, len as usize));
+                used += len.next_multiple_of(STEP);
+                let [_, readback, shared] = pc_space().unwrap();
+                assert_eq!(readback, shared);
+                let capacity = if compact && pass == 1 {
+                    FIRST_PC_HEAP + if used > FIRST_PC_HEAP { HEAP } else { 0 }
+                } else {
+                    HEAP
+                };
+                assert_eq!(readback.capacity, capacity);
+                assert_eq!(readback.free, capacity - used);
+                eprintln!("compact={compact} pass={pass} readback_and_shared_each={readback:?}");
+            }
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, pass)?;
+            fence.SetEventOnCompletion(pass, Default::default())?;
+            assert_eq!(fence.GetCompletedValue(), pass);
+            for (_, dest, value, len) in pairs {
+                let mut data = std::ptr::null_mut();
+                dest.Map(0, None, Some(&mut data))?;
+                assert!(!data.is_null());
+                let result = std::slice::from_raw_parts(data.cast::<u8>(), len);
+                assert!(result.iter().all(|&byte| byte == value));
+                dest.Unmap(0, Some(&D3D12_RANGE::default()));
+            }
+        }
+    }
+    let [_, readback, shared] = pc_space().unwrap();
+    assert_eq!(readback, shared);
+    assert_eq!((readback.heaps, readback.empty, readback.grows), (1, HEAP, 1 + u64::from(compact)));
+    Ok(())
 }
 
 fn next(seed: &mut u64) -> u64 {

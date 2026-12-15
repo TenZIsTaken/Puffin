@@ -99,7 +99,10 @@ use windows::core::Interface;
 
 const PAGE: usize = 64 << 10;
 
+pub(crate) mod audit;
+
 /// A title object at an address of the pool.
+#[derive(Clone)]
 struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
@@ -112,6 +115,7 @@ struct Member {
     /// (`crate::formatviews::casts_for`).
     desc: D3D12_RESOURCE_DESC,
     casts: Box<[u32]>,
+    request: audit::Request,
 }
 
 /// Where a member's host copy lies.
@@ -276,7 +280,9 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
         return;
     }
     let placement = crate::regions::pool_placements();
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, placement, end, desc, casts });
+    state().get_or_insert_with(State::default).members.insert(
+        address, Member { object, placement, end, desc, casts, request: audit::Request::None },
+    );
 }
 
 /// `object` at `address` ended.
@@ -372,6 +378,9 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
+    if audit::enabled() {
+        audit::requested(address, desc);
+    }
     if !crate::cardmem::share_pool() {
         return None;
     }
