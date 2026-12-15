@@ -137,6 +137,14 @@ impl<B> Staging<B> {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
+    /// Largest aligned ordinary cut that cannot change arenas. Measured
+    /// under the same lock as the following cut, without reserving anything.
+    pub(crate) fn packed_room(&self) -> u64 {
+        self.current
+            .and_then(|i| self.arenas[i].as_ref())
+            .map_or(0, |a| (ARENA - a.used).min(ARENA_PIECE_MOST))
+    }
+
     /// Select backing for the aligned cut. Keep the original length for
     /// a dedicated allocation if an arena cannot be made.
     fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
@@ -367,6 +375,34 @@ mod tests {
             used: ARENA - left,
             usage: Usage { waiting, sent_in, idle_since: None },
         })
+    }
+
+    #[test]
+    fn packed_room_never_moves_or_rewinds_an_arena() {
+        let mut staging = Staging {
+            arenas: vec![arena(0, 48, 1, 12), arena(1, ARENA, 0, 0)],
+            current: None,
+            name: "packed test",
+            made: |_, _| {},
+        };
+        assert_eq!(staging.packed_room(), 0);
+        staging.current = Some(1);
+        assert_eq!(staging.packed_room(), ARENA_PIECE_MOST);
+        staging.current = Some(0);
+        assert_eq!(staging.packed_room(), 48);
+        let a = staging.arenas[0].as_mut().unwrap();
+        assert_eq!(a.append(48), ARENA - 48);
+        assert_eq!(staging.packed_room(), 0);
+        staging.taken(Some(0), 23);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert_eq!(usage.waiting, 1);
+        assert_eq!(usage.sent_in, 23);
+        assert!(!usage.reusable(23));
+        staging.taken(Some(0), 17);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert!(!usage.reusable(22));
+        assert!(usage.reusable(23));
+        assert_eq!(staging.current, Some(0));
     }
 
     #[test]

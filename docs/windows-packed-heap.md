@@ -1,0 +1,32 @@
+# Packing sharded uploads into shared staging reservations
+
+The opt-in `LARP_HEAP_PACKED=1` changes the CPU staging path for sharded heap uploads. It retains one upload reservation and one source handle for a run of small blocks. The existing planner receives the same individual copies and addresses. No destination byte, queue or fence is omitted.
+
+## Why this path
+
+The [short-gap study](windows-short-gaps.md) found no consistent benefit from changing the selected holes. The ordinary C02 diagnostic spent about 0.809 ms per busy frame staging the heap. These archived reports describe the input to copy planning over complete route windows. Figures are frame-weighted means of rounded counters.
+
+| Run | Windows | Frames | Small blocks | Large pieces | Heap sends | Queued copies | Starts before prior reach | Adjacent at both ends |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| C01 short gaps | 107 | 4,534 | 231.55 | 129.15 | 16.10 | 360.27 | 2.85 | 0.063 |
+| C02 ordinary | 108 | 4,597 | 554.32 | 129.68 | 16.24 | 683.54 | 2.86 | 0.058 |
+
+Use the complete windows returned by `python -B scripts/translation_uploads.py RUN` with `--paired` for C01. For each window end, take the preceding `sharded gaps` and `copies by where they lie` records since the previous queue report. Weight each value by the window's frame count, sum, then divide by total frames. The last two columns are the count of overlapping starts in destination order and of neighboring copies touching at both source and destination. A small count of overlaps leaves their byte sizes unknown. No corresponding evidence establishes cross-drain content equality for these buffers.
+
+Each ordinary small block invokes a staging cut, clones an arena resource reference, updates the waiting and submission counters and appends a full queue entry. The C02 count gives a reason to target this recurring work. The number actually eligible depends on clean drains and available arena space. Packing preserves the gap choice and command count, so fewer CPU operations are the intended benefit. There is no predicted PCIe, VRAM or frame-time saving from these counts.
+
+## Invariant
+
+* [Heapfeed](../crates/larp-gpu/src/heapfeed.rs) first detaches producers at the existing cut and partitions conflicts. If even one small write requires a separate sequence epoch, the entire drain stays on the original path. The subsequent queue sort could otherwise invalidate packet indices. Large writes and single-lock staging retain their own sources.
+* Under the existing coalescer lock, [the staging allocator](../crates/larp-gpu/src/staging.rs) reports the smaller of the remaining current-arena bytes and the ordinary 4 MiB piece limit. A pending allocation, a missing current arena or room for fewer than two blocks keeps the single-block path. Taking that block can switch arenas as usual. A rejected packet request retries the ordinary first block before allocating anything.
+* [The prefix planner](../crates/larp-gpu/src/heapfeed/packed.rs) charges the sum of each individual length rounded up to 16 bytes. Every block receives the same relative offset and alignment it would have had under successive cuts from that arena. No block crosses a reservation or consumes another block's padding. The same code assembles the exact snapshots in order, including chronological overlap replay, clipped windows and guarded gap reads. The planner never reads a mapped upload.
+* The first row owns the arena reference. Subsequent rows store its queue index, their source displacement, destination and length. The cap is 4,096 additional rows per drain, or 96 KiB of row payload on x64. The submit thread reuses the vector. After exhaustion each remaining block takes its own cut. The same submission takes the entire reservation once after every store has finished. Arena reuse still requires zero waiting cuts and completion of the highest submission.
+* Expand the rows before the ordinary send while borrowing the live source references. The original large writes, packet heads and packet tails occupy their logical positions. Command counts, pairing limits, scatter selection, last-writer resolution, diagnostics and the ordinary [copy replay](windows-copy-replay.md) all see the expanded inputs. Dedicated buffers keep the existing retirement path. The new packet rows never own standalone uploads or extend a resource's lifetime across drains.
+
+## Checks and outstanding evidence
+
+The focused CPU harness passed six tests on 2026-12-15. Four [planner tests](../crates/larp-gpu/src/heapfeed/packed_tests.rs) check exact source maps, identity, lifetimes, alignment and the metadata cap. The 256 deterministic randomized layouts compare all simulated arena bytes, including untouched sentinel padding, with one cut per block. A staging test checks the current tail, unrelated waiting work, highest submission and rewind eligibility.
+
+The sixth check used a temporary CPU fixture with mock resources around the actual sharded assembly, staging and dispatch code. It initialized a title buffer with byte `i % 251`, 2,048 groups spaced by 256 bytes with offsets 0, 7 and 32 and respective lengths `3 + i % 64`, 13 and 11. It then added 95 reverse-ordered 4,096-byte writes spaced by 3,200 bytes beginning at 540,000. Each snapshot used its one-based sequence modulo 209 as its fill byte. With a 24-byte gap allowance and a fresh arena, both paths produced 2,050 identical destination, source-offset and byte-string tuples with identical remaining arena room. There were 2,050 ordinary reservations and two packed reservations. This constructed case exercises internal overlaps and a split chain. It does not measure a live COM implementation, GPU execution, timing or actual gameplay coverage.
+
+For the coordinated library test run, include `heapfeed::packed`, `staging::tests::packed` and the existing sharded conflict and partial-retry tests. In the next [grouped diagnostic](windows-native-goal.md), keep the ordinary gap policy fixed. With `LARP_CARD_TIMES` enabled the existing sharded report adds `packed_saved_cuts` per frame, counted from the actual expanded rows. Confirm equivalent captured work, allocation pressure, queue order, waits, staging and dispatch costs, images and stability. Reject any correctness loss. Extra row expansion, scratch storage or lock time could erase the gain. Use an isolated on/off comparison before considering promotion.

@@ -62,6 +62,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+mod packed;
 mod short_gaps;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
@@ -1642,6 +1643,7 @@ fn flush_sharded_batch(
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
     made: &mut Option<Made>,
+    mut tails: Option<&mut Vec<packed::Tail>>,
 ) {
     if writes.is_empty() {
         return;
@@ -1671,24 +1673,11 @@ fn flush_sharded_batch(
         }
     }
     let mut sequence = GroupSequence::default();
-    for block in blocks.iter() {
+    // Every caller below supplies a disjoint mapped slice of at least
+    // block.end - block.start bytes. Keep the original gap reads and overlap
+    // replay, including consecutive windows of the same overlap component.
+    let mut write = |block: &CoalescedBlock, data: *mut u8| {
         let block_len = (block.end - block.start) as usize;
-        let piece = loop {
-            match staging.cut_from(block_len as u64, made) {
-                Ok(p) => break p,
-                Err(want) => {
-                    drop(made.take());
-                    match want.make() {
-                        Some(m) => *made = Some(m),
-                        None => {
-                            no_upload_memory();
-                            return;
-                        }
-                    }
-                }
-            }
-        };
-        let Piece { buffer, offset, data, arena } = piece;
         let group = &mut writes[block.first..block.first + block.count];
         let mut block_seq = 0;
         if !block.has_overlap {
@@ -1717,11 +1706,69 @@ fn flush_sharded_batch(
                 take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
             });
             block_seq = seq;
-            // SAFETY: data is a separate mapped upload of exactly block_len bytes.
+            // SAFETY: data is a separate mapped range of at least block_len bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, block_len) };
         }
+        block_seq
+    };
+    let mut remaining = blocks.as_slice();
+    while let Some(block) = remaining.first() {
+        let len_u64 = block.end - block.start;
+        // Under SUBMIT_COALESCE the current tail cannot move between
+        // packed_room and cut_from. Never consume a pending Made with a
+        // larger request, or request a new allocation just for a packet.
+        let mut run = if let Some(rows) = &tails
+            && remaining.len() > 1 && made.is_none()
+        {
+            packed::prefix(remaining.iter().map(|b| b.end - b.start), staging.packed_room(), rows.len())
+        } else {
+            None
+        };
+        let piece = loop {
+            match staging.cut_from(run.map_or(len_u64, |r| r.bytes), made) {
+                Ok(p) => break p,
+                // The room check currently makes this unreachable. If the
+                // allocator later imposes another limit, retry the ordinary
+                // cut before considering any allocation.
+                Err(_) if run.is_some() => run = None,
+                Err(want) => {
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => *made = Some(m),
+                        None => {
+                            no_upload_memory();
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        let Piece { buffer, offset, data, arena } = piece;
+        let block_seq = write(block, data);
+        if let Some(run) = run {
+            debug_assert!(arena.is_some());
+            let rows = tails.as_deref_mut().expect("packet expansion enabled");
+            let mut displacement = len_u64.next_multiple_of(16);
+            for next in &remaining[1..run.count] {
+                let len = next.end - next.start;
+                debug_assert!(displacement + len <= run.bytes);
+                // SAFETY: prefix charged this exact aligned stride in the
+                // one mapped arena cut, in the same order as these blocks.
+                write(next, unsafe { data.add(displacement as usize) });
+                rows.push(packed::Tail {
+                    owner: queued.len(),
+                    at: next.start,
+                    displacement: displacement as u32,
+                    len: len as u32,
+                });
+                displacement += len.next_multiple_of(16);
+            }
+            debug_assert_eq!(displacement, run.bytes);
+        }
+        remaining = &remaining[run.map_or(1, |r| r.count)..];
         staging.taken(arena, number);
-        let len_u64 = block_len as u64;
+        // A packet head only exposes the first block. No padding or tail
+        // may be consumed by subsequent in-place staging.
         let room = if arena.is_some() { len_u64.next_multiple_of(16) } else { len_u64 };
         queued.push(Queued {
             seq: block_seq,
@@ -3615,6 +3662,7 @@ pub(crate) fn line(frames: f64) {
             coalesce = coalesce_on(),
             max_gap = coalesce_gap(),
             dense_batch = dense_batch_on(),
+            packed_saved_cuts = n(PACKED_SAVED_CUTS.swap(0, Ordering::Relaxed)),
             "the fed graphics heap's sharded gaps (LARP_CARD_TIMES), per frame small_blocks={blocks:.1} \
              large_pieces={:.1} scratch_spills={:.1} gaps_65_4096 zero_gap={off:.1} barrier={barrier:.1} \
              span={span:.1} width={width:.1} budget={budget:.1} budget_kb={:.1} budget_batches={batches:.2} \
@@ -3640,6 +3688,7 @@ const LIE_CLOSE: u64 = 4096;
 
 static DENSE_MERGES: AtomicU64 = AtomicU64::new(0);
 static DENSE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PACKED_SAVED_CUTS: AtomicU64 = AtomicU64::new(0);
 static SHARDED_GAPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Diagnose the 65..=4096 byte gaps within each sharded small-write plan
@@ -3688,13 +3737,13 @@ fn sharded_gaps(
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
+fn lie(queued: &[CopyUp<&ID3D12Resource>]) {
+    let mut order: Vec<_> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
     // The copy before that reaches furthest.
-    let mut reach: Option<&Queued> = None;
+    let mut reach: Option<&CopyUp<&ID3D12Resource>> = None;
     for q in order {
         if let Some(r) = reach {
             let end = r.at + r.len;
@@ -3702,7 +3751,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(q.from == r.from && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -3758,6 +3807,27 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Construct the ordinary per-block input while borrowing each arena
+/// reference from its head. Large and standalone copies retain their
+/// original positions. Keep this separate from the normal stack fast path.
+#[inline(never)]
+fn send_packed(
+    buffer: &ID3D12Resource,
+    queued: &[Queued],
+    tails: &[packed::Tail],
+    send: impl FnOnce(&[CopyUp<&ID3D12Resource>]),
+) {
+    if crate::cardzones::times() {
+        PACKED_SAVED_CUTS.fetch_add(tails.len() as u64, Ordering::Relaxed);
+    }
+    let rows = packed::expand(queued, tails, |q| (q.at, q.offset, q.len));
+    let mut copies = smallvec::SmallVec::<[CopyUp<&ID3D12Resource>; 128]>::with_capacity(rows.len());
+    for (q, at, offset, len) in rows {
+        copies.push(CopyUp { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset, at, len });
+    }
+    send(&copies);
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
@@ -3768,6 +3838,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut timing = HeapTiming::start();
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TAILS: std::cell::RefCell<Vec<packed::Tail>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut queued = SPARE.take();
     let mut made = None;
@@ -3811,6 +3882,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    let mut tails = None;
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -3843,6 +3915,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         );
         timing.finish(Drain::Partition);
         if !writes.is_empty() {
+            // Conflict epochs restore sequence order by sorting the queue.
+            // Packet rows rely on stable head indices, so keep those drains
+            // entirely on the original path, including their clean prefix.
+            if overlap_writes.is_empty() && packed::enabled() {
+                tails = Some(TAILS.take());
+            }
             // No bridged gap can fall outside [small_min, small_max).
             // Reuse the candidate spans retained by the partitioner, even
             // ones that lie entirely in holes between snapshots.
@@ -3864,6 +3942,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 block_buf,
                 &mut queued,
                 &mut made,
+                tails.as_mut(),
             );
         }
         if !overlap_writes.is_empty() {
@@ -3886,6 +3965,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                         block_buf,
                         &mut queued,
                         &mut made,
+                        None,
                     );
                 }
                 cursor = split;
@@ -3903,6 +3983,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                     block_buf,
                     &mut queued,
                     &mut made,
+                    None,
                 );
             }
             queued.sort_unstable_by_key(|q| q.seq);
@@ -3933,11 +4014,16 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let send = |copies: &[CopyUp<&ID3D12Resource>]| {
+        if crate::cardzones::times() {
+            lie(copies);
+        }
+        send(copies);
+    };
     const STACK_COPIES: usize = 128;
-    if queued.len() <= STACK_COPIES {
+    if let Some(rows) = tails.as_deref().filter(|rows| !rows.is_empty()) {
+        send_packed(&buffer, &queued, rows, send);
+    } else if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
         let mut stack = [const { std::mem::MaybeUninit::<CopyUp<&ID3D12Resource>>::uninit() }; STACK_COPIES];
         for (dst, q) in stack.iter_mut().zip(queued.iter()) {
@@ -3971,6 +4057,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         send(&copies);
     }
     timing.finish(Drain::Send);
+    if let Some(mut rows) = tails {
+        rows.clear();
+        TAILS.set(rows);
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
