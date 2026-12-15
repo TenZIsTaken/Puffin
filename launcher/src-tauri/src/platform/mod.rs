@@ -22,8 +22,9 @@ use tauri::{State, async_runtime};
 
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
-// Keep local builds on manual updates until Puffin has its own release repository.
-pub(crate) const UPDATES: bool = cfg!(windows) && !crate::updater::REPO.is_empty();
+// Opening the releases page is independent of in-place installation.
+// Keep portable builds on manual updates, including Windows.
+pub(crate) const UPDATES: bool = false;
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
         Ok(())
@@ -89,7 +90,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     };
     let mut facts = host_facts(base, c, facts);
     if !crate::updater::REPO.is_empty() {
-        facts.actions.extend(["releases", "report-issue"]);
+        facts.actions.push("releases");
     }
     facts
 }

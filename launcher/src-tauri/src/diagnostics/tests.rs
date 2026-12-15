@@ -93,6 +93,15 @@ fn log_payload_preserves_stream_and_adds_filter_fields() {
 }
 
 #[test]
+fn release_link_opens_puffin_without_enabling_in_place_updates() {
+    assert_eq!(
+        project_link(crate::updater::REPO, "releases").as_deref(),
+        Some("https://github.com/TenZIsTaken/Puffin/releases")
+    );
+    assert!(crate::platform::authorize_update().is_err());
+}
+
+#[test]
 fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
     assert!(project_link("", "report-issue").is_none());
     assert!(project_link("", "releases").is_none());

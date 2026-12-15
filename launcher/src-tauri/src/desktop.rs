@@ -486,11 +486,9 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
-const COMMUNITY_LINKS: &[(&str, &str)] = &[
+/// External links outside the configured Puffin repository.
+const EXTERNAL_LINKS: &[(&str, &str)] = &[
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
@@ -547,7 +545,7 @@ fn open_link(name: String) -> Reply<()> {
         if let Some(url) = diagnostics::project_link(updater::REPO, &name) {
             return platform::open(url.as_ref());
         }
-        let url = COMMUNITY_LINKS
+        let url = EXTERNAL_LINKS
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)

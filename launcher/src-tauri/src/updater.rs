@@ -21,8 +21,8 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-// Set to the fork's owner/repository when publishing paired Puffin builds.
-pub const REPO: &str = "";
+// Project links and release metadata must refer to the same Puffin fork.
+pub const REPO: &str = "TenZIsTaken/Puffin";
 const MIRROR_REPO: &str = "";
 
 /// Read the release stamp without executing the configured runtime.

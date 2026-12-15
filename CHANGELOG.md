@@ -4,7 +4,7 @@
 
 - Forked [VODKA 0.7.3 by skuza](https://github.com/skuza-oss/vodka/tree/8ae22b02f19c15bf0da60a8f0d4fb076004e88f7) on 2026-12-14. The release notes below describe upstream builds.
 - Renamed the runtime, launcher, installer, and portable packages. Added the Puffin logo and application icons.
-- Switched to manual updates until Puffin has a release repository.
+- Pointed manual updates at [Puffin releases](https://github.com/TenZIsTaken/Puffin/releases) and removed upstream support and community links.
 - Ported the [Apple silicon preview](docs/macos.md) to Puffin, including the native launcher, memory and streaming controls, shader and pipeline preparation, MetalFX and local test tools. The translated shader cache key changes with this build. Allow time for shader compilation on first use.
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
@@ -594,7 +594,7 @@ Drop-in update over `v0.4.13` with **zero shader-cache or PSO-cache invalidation
 
 - **Borderless fullscreen keeps the picture's shape (PR #22 by @SixEyedVixen):** on monitors that are not 16:9 (16:10 such as 2560x1600 or 1920x1200, ultrawide such as 3440x1440), borderless mode no longer stretches the 16:9 picture. The game window is sized to the picture and centred, with black bars over the rest of the monitor; the bars hide when the game is minimized and follow the window to another monitor or after a display or scaling change. 16:9 monitors behave as before. `LARP_BORDERLESS_STRETCH=1` brings back the stretched picture. Not applied under Wine.
 - **Launcher:** new **Join Fluxer** (VODKA community server) and **Support VODKA** (Ko-fi) buttons at the bottom of the sidebar, above the version card. They open in your default browser.
-- **README:** links to the [VODKA Fluxer server](https://fluxer.gg/KWtkSeP9) and [Ko-fi](https://ko-fi.com/skuza).
+- **README:** added upstream community and support links.
 
 ## 0.4.7 — AMD RX 9070 XT `amdxc64.dll` Crash Fix, Async Opus/DSP Audio Crackling Cure, O(1) XMA Cursor & Fixed Launcher Crash Log Reader
 

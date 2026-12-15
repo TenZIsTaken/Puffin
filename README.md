@@ -8,9 +8,7 @@ Puffin is an Xbox Series compatibility layer for Windows x64 with experimental L
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
-## Upstream project
-
-Visit the [VODKA community on Fluxer](https://fluxer.gg/KWtkSeP9), [support skuza on Ko-fi](https://ko-fi.com/skuza), or browse the [upstream mirror](https://git.gtahub.st/skuza/vodka).
+Find builds on the [Puffin releases page](https://github.com/TenZIsTaken/Puffin/releases).
 
 ## Requirements
 
@@ -48,7 +46,7 @@ Keep `puffin-launcher.exe` beside `puffin.exe`. Start on **Play**, choose your g
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-Puffin uses manual updates. Extract the new build into a fresh folder and keep your saves, settings and custom shaders. Always use the launcher and runtime from the same build.
+Puffin uses manual updates. Choose **Updates → Open releases** in the launcher to visit [Puffin releases](https://github.com/TenZIsTaken/Puffin/releases). Extract the new build into a fresh folder and keep your saves, settings and custom shaders. Always use the launcher and runtime from the same build.
 
 ### First-person camera
 

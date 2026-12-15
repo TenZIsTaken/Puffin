@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { DEFAULT_PRESET, PALETTE_PRESETS, buildThemeForPreset, resolveEffectiveTokens } from '../src/palette.ts'
 
-const css = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
+const source = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
 const rgb = hex => hex.match(/[a-f0-9]{2}/gi).map(pair => parseInt(pair, 16) / 255)
 const mix = (a, b, weight) => a.map((channel, i) => channel * weight + b[i] * (1 - weight))
 
@@ -36,7 +36,7 @@ test('both launchers start in Cobalt and keep blue controls readable', () => {
 })
 
 test('theme defaults keep descriptions and warnings readable on their actual surfaces', () => {
-  const themes = css('theme.css')
+  const themes = source('theme.css')
   for (const { id, tokens } of PALETTE_PRESETS) {
     const rules = themes.split(`[data-theme="${id}"] {`)[1].split('}')[0]
     for (const [key, value] of Object.entries(tokens)) assert.ok(rules.includes(`--${key}: ${value};`), id + ' ' + key)
@@ -54,20 +54,9 @@ test('theme defaults keep descriptions and warnings readable on their actual sur
   }
 })
 
-test('both support links use opaque official brand ink on readable resting and hover backgrounds', () => {
-  const shell = css('shell.css')
-  const link = shell.split('\n.rail-link {')[1].split('}')[0]
-  assert.match(link, /color: var\(--link-fg\);/)
-  for (const selector of ['.rail-link', '.rail-link.kofi']) {
-    const rules = shell.split('\n' + selector + ' {')[1].split('}')[0]
-    const fg = rules.split('--link-fg: ')[1].split(';')[0]
-    for (const key of ['--link-bg', '--link-hi']) {
-      const color = rules.split(key + ': ')[1].split(';')[0]
-      readable(selector + ' ' + key, rgb(fg), rgb(color))
-    }
-  }
-  for (const tag of ['strong', 'small']) {
-    const rules = shell.split('\n.rail-link-text ' + tag + ' {')[1].split('}')[0]
-    assert.doesNotMatch(rules, /opacity:|color:|text-overflow: ellipsis/)
-  }
+test('sidebar keeps the version menu and has no direct external links', () => {
+  const sidebar = source('shell.ts').match(/<aside class="rail"[^>]*>([\s\S]*?)<\/aside>/)?.[1]
+  assert.ok(sidebar, 'launcher navigation')
+  assert.match(sidebar, /<div class="rail-footer">\s*\$\{updateMenu\(\)\}\s*<\/div>/)
+  assert.doesNotMatch(sidebar, /<a\b|data-action=["']open-link["']|data-link=/)
 })
