@@ -54,10 +54,14 @@ use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
+#[cfg(feature = "replay")]
+mod owned_audit;
 
-/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+/// Direct writes and replay staging totals with the frame line, when enabled.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
+    #[cfg(feature = "replay")]
+    owned_audit::line(frames);
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -4581,11 +4585,15 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    #[cfg(feature = "replay")]
+    audit: owned_audit::Batch,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    #[cfg(feature = "replay")]
+    audit: owned_audit::Batch::EMPTY,
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -4737,6 +4745,9 @@ fn owned_upload_held(
 ) {
     let len = upload_len(shadow.len, shadow.recycled_tail, why);
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    #[cfg(feature = "replay")]
+    let started = (crate::submitzones::measuring() && shadow.readback.is_none())
+        .then(std::time::Instant::now);
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let (into, padding) = unsafe { std::slice::from_raw_parts_mut(data, len as usize) }
         .split_at_mut(shadow.len as usize);
@@ -4775,6 +4786,16 @@ fn owned_upload_held(
             }
         }
     }
+    #[cfg(feature = "replay")]
+    if let Some(started) = started {
+        let ns = started.elapsed().as_nanos() as u64;
+        let class = if shadow.uploaded.is_some() {
+            &mut sends.audit.object
+        } else {
+            &mut sends.audit.taken
+        };
+        class.record(why, shadow.len, len, arena.is_none(), ns);
+    }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
@@ -4798,6 +4819,12 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);
+    }
+    #[cfg(feature = "replay")]
+    if crate::submitzones::measuring() {
+        let batch = std::mem::take(&mut s.audit);
+        drop(s);
+        owned_audit::publish(batch);
     }
     sends
 }

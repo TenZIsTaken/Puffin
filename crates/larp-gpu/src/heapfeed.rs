@@ -3544,6 +3544,21 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    // These are announcement totals, before coalescing and last-writer
+    // resolution. The copy queue has a separate actual-transfer report.
+    #[cfg(feature = "replay")]
+    if crate::submitzones::measuring() {
+        let counts: [u64; EVENTS] = std::array::from_fn(|i| c[2 * i]);
+        let bytes: [u64; EVENTS] = std::array::from_fn(|i| c[2 * i + 1]);
+        tracing::info!(
+            frames = frames as u64,
+            ?counts, ?bytes,
+            refused = c[REFUSED],
+            dropped = c[DROPPED],
+            faults = c[FAULTED],
+            "heap announcement totals (LARP_SUBMIT_TIMINGS)"
+        );
+    }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));

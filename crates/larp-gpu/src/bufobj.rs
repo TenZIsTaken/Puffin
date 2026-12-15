@@ -671,6 +671,14 @@ const N: usize = BORROWED_RELEASED + 1;
 /// Since the start.
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+/// First uses, subsequent writes (including open-lock submissions), then
+/// the open-lock subset. Each pair is count and payload bytes, staged or direct.
+#[cfg(feature = "replay")]
+pub(crate) fn upload_totals() -> [u64; 6] {
+    [FIRST_USES, FIRST_BYTES, CLOSES, CLOSE_BYTES, AT_SUBMIT, AT_SUBMIT_BYTES]
+        .map(|i| EVER[i].load(Relaxed))
+}
+
 #[inline]
 fn add(what: usize, n: u64) {
     EVER[what].fetch_add(n, Relaxed);
