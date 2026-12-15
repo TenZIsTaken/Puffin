@@ -4665,7 +4665,7 @@ impl Module {
         false
     }
 
-    fn instruction_uses(&self) -> Vec<u32> {
+    pub(super) fn instruction_uses(&self) -> Vec<u32> {
         let mut uses = vec![0u32; self.insts.len()];
         for blk in &self.blocks {
             for &id in blk.phis.iter().chain(&blk.body) {

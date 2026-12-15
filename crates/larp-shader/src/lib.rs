@@ -85,6 +85,7 @@ pub fn sources() -> &'static [&'static str] {
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/user_rows.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -143,6 +144,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
+    "LARP_DENSE_USER_DATA",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",

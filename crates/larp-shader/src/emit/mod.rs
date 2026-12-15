@@ -614,7 +614,8 @@ pub fn promoted_tables_of(table_srvs: usize, bundle: u8, samplers: usize, table_
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
-    /// Dword in the user-data buffer (the console's user-data index).
+    /// Physical dword in the host's user-data buffer. The source is always
+    /// described separately by slot, root and dword, including packed rows.
     pub index: u32,
     /// Root parameter index in the title's root signature.
     pub slot: u8,

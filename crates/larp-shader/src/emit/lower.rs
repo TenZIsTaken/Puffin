@@ -348,6 +348,25 @@ pub fn promote_bindings_enabled() -> bool {
     *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_DENSE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Replacements and the lean fallback have a fixed physical interface.
+/// Keep the unpromoted retry on that interface too.
+fn dense_user_data() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if PROMOTE_CBVS_DISABLED.get() || larp_core::host::on_macos() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(wanted) = TEST_DENSE_ROWS.get() {
+        return wanted;
+    }
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_DENSE_USER_DATA").is_some_and(|v| v == "1"))
+}
+
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
 /// root parameters come out past its cap with promoted bindings is lowered
 /// again with a smaller promotion budget, then with none.
@@ -373,7 +392,9 @@ fn root_overshoot(stage: HwStage, l: &Lowered) -> Option<u32> {
     {
         return None;
     }
-    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    // Keep resource promotion identical across the two layouts. Letting
+    // compaction change the retry here changes the shader's inputs.
+    let user = l.promotion_user_dwords;
     let dwords = super::root_dwords_of(
         user,
         &l.root_cbvs,
@@ -446,6 +467,8 @@ fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8
 }
 
 pub(crate) struct Lowered {
+    /// Pre-packing space used to choose resource promotions.
+    promotion_user_dwords: u32,
     /// A split console wave synchronizes its two halves in a loop with per-lane exits.
     /// This belongs to this attempt only. A later form can eliminate the loop.
     pub loop_barriers: bool,
@@ -4955,6 +4978,16 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
+        // Relocate only complete programs, before lane pairing can duplicate
+        // reads and before finish seals the size of the annotated buffer.
+        let promotion_user_dwords = self.s.user_data.next_multiple_of(4);
+        let mut user_data: Vec<_> = self.user_reads.values().copied().collect();
+        if dense_user_data()
+            && let Some(handle) = self.user_data
+            && let Some(size) = self.s.m.pack_user_rows(handle, self.user_zero, &mut user_data)
+        {
+            self.s.user_data = size;
+        }
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
                 self.s.m.coalesce_exchanges(
@@ -5011,7 +5044,6 @@ impl<'a> Lower<'a> {
         if larp_core::host::on_macos() {
             super::mesh_link::apply(&mut self.s).map_err(|w| unsupported(0, w))?;
         }
-        let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let mut promoted_cbvs: Vec<(u8, u8, u32)> = self
@@ -5086,6 +5118,7 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            promotion_user_dwords,
             loop_barriers,
             split_lds_atomics,
             wave_size,
