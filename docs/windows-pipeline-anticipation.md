@@ -1,0 +1,182 @@
+# First-use pipeline waits on Windows
+
+## Why the warm manifest did not prevent the stalls
+
+The unscored `walk01` probe on 15 December 2026 ran on the 9800X3D and
+RTX 5070 Ti with the Series X profile, 2560 × 1440 output, strict graphics
+and quad waits, and full creation replay. The launch log showed
+
+| Startup observation | Count |
+| --- | ---: |
+| Cached creation records / generated quad variants | 83,502 / 7,051 |
+| Warm-manifest entries | 87,871 |
+| Passed over via manifest / other on-disk check | 79,084 / 4 |
+| Resident compute / graphics pipeline objects | 2,682 / 8,783 |
+| Draw-history preload marks | 1,576 |
+| Preloads refused for memory | 0 |
+| Host loads using a cached blob | 11,465 |
+| New creations without a blob / refused / damaged at the startup checkpoint | 0 / 0 / 0 |
+
+The 90,553 queue entries include skipped jobs. In
+[`Pending::make`](../crates/larp-gpu/src/pipeline/make.rs), a graphics job
+with no retention requirement and no request or hint is eligible for
+warming. [`manifest::warm_decision`](../crates/larp-gpu/src/pipeline/manifest.rs)
+can skip even describing a job whose cached blob is indexed. A skipped
+job is released with `warmed=true`. That flag says nothing about whether
+the process holds a usable D3D12 pipeline state object (PSO).
+
+A first demand can still require shader and root-signature work, disk
+access and [a driver creation call](../crates/larp-gpu/src/pipeline/blobs.rs).
+An absent, damaged or rejected blob can force an uncached call. The
+startup checkpoint cannot distinguish these paths for later requests.
+In particular, zero uncached creations at startup cannot establish the
+cost or cache outcome of the first depth-tested draw.
+
+The full `walk01` log contained 64 waits of at least 50 ms on 34 distinct
+keys. All were depth-tested graphics with tier 0 and no prior draw. Of
+these, 60 waits on 33 keys had `warmed=true`. Four threads waited on
+the same remaining key. The earlier seed manifest named 33 of the 34
+keys. Their existing files occupied approximately 2.75 MiB in total.
+This measures local file lengths only. The post-run probe draw history
+contained all 34 keys. It must be excluded from predictor training for
+this test.
+
+Summing the logged waits across recording threads yields 18,454 ms.
+Merging overlapping intervals gives approximately 7,073 ms. The first
+through sixth right-stick markers bracketed 57 waits on 31 keys. The
+remaining seven waits happened **after** the final marker. One 959 ms
+frame logged 3,864.5 ms of cumulative worker PSO waits and 937.3 ms of
+deferred-list wait. These overlap. Neither metric can be subtracted
+directly from frame time.
+
+Keep `LARP_WAIT_PIPELINES=1` and `LARP_QUAD_VARIANT_WAIT=1` on both
+arms. Disabling the manifest leaves the on-disk skip path. The broader
+`LARP_PRELOAD_NO_DEPTH=all` policy also leaves unseen tier-0 geometry
+outside the preload tiers. Loading every graphics PSO would discard
+the current memory savings.
+
+## Reproducible diagnostic
+
+The [Rust exporter](../crates/larp-gpu/src/pipeline/make/anticipation.rs)
+is test-only. It uses the real record decoder and key function without
+opening a device, reading shader containers or writing the cache. Supply
+a **frozen** `pipelines` directory from before any evaluation run. This
+test must run in its own process because the cache location is global.
+The output path must be new and outside the seed. Keep the TSV private.
+It contains PSO key hashes and numeric identifiers for equal stage sets,
+producer, pixel and graphics state. No title content belongs in the
+repository.
+
+```powershell
+$lab = "$HOME\PuffinLab"
+$python = "$lab\venv\Scripts\python.exe"
+$env:LARP_TEST_PSO_CACHE = "$lab\seed\cache\pipelines"
+$env:LARP_TEST_PSO_CATALOG = "$lab\seed-catalog.tsv"
+cargo test -p larp-gpu --lib pipeline::make::anticipation -- --include-ignored --test-threads=1
+& $python -IB -m unittest discover -s scripts/tests -p test_translation_anticipation.py
+& $python -IB scripts/translation_anticipation.py "$lab\seed-catalog.tsv" "$lab\runs\walk01\launcher.log" --budget-mib 32
+```
+
+Use the last command separately for each log. Run the export and analysis
+outside scored gameplay. The launch environment for benchmarks should
+omit test-only variables. The two Rust tests and six Python tests passed.
+
+| Frozen input | SHA-256 |
+| --- | --- |
+| `created-pipelines.bin` | `a47a6e4673ab3205c992742643c48702f3a402258d68827b19a3d443529bb6bf` |
+| `drawn-pipelines.txt` | `e6c848d8fc4e94f44b6d379142c393ddcdf5497ef61460581d5c66cf1500aee4` |
+| `quad-pipelines.txt` | `b375cf5224d3ab0e60b8f855f3eb2bfbdfc079cf08ce5d62073b6ffd58cde0c8` |
+| Exported TSV | `a08fd58342a544a492b8b2dc1cf6c89ee86b61aead885c8becb0239b08b38ef2` |
+| `walk01/launcher.log` | `6311b01c6ab955f1cf55ad14c898478a890388411cb94e5e2b84e6c6ad25f8cc` |
+
+The frozen seed had 83,499 creation records, 1,453 draw keys and 130
+quad-mask history entries. The export resolved 80,817 distinct base
+graphics keys, including 17,388 depth-tested keys and 1,323 known bases.
+Two walk keys were outside this base catalog. A missing base match can
+also indicate a quad variant. All misses remain in the denominator.
+
+## What the offline comparison tests
+
+The [Python evaluator](../scripts/translation_anticipation.py) compares
+fixed startup lists and two bounded reactive strategies. It never
+changes runtime scheduling. Startup choices use only the seed.
+
+* Cuts and siblings use existing `cut_limit` and `sibling_keys` logic in
+  list order. Actual admissions can differ through memory gating, live
+  creation races or special shader classifications.
+* Related uses the existing Mac stage/state ranker without entry-point
+  names. It is a metadata-only comparison.
+* State distance ranks unseen depth-tested graphics by creation-record
+  distance from the nearest known draw with the same graphics-state
+  description. Ties follow creation order. No key from a test log
+  enters this ranking.
+* Each reactive strategy can propose up to eight distinct neighbors
+  after a first observed stall completes. One requires matching state,
+  the other prioritizes shared ordered shader sets or stages. Each
+  spends its budget even on false positives and never reuses a slot.
+  These triggers model a response to an already logged first-use
+  stall. They cannot model earlier hints from actual asset streaming.
+
+A key counts only when its first observed wait has enough lead. For
+reactive plans the script adds one millisecond to the requested lead
+because logged durations are truncated. Startup sets assume completion
+before gameplay. To avoid double-counting, `exclusive_union_ms` is the
+observed wait-interval union minus the union after removing all waits
+on covered keys. A covered key can contribute zero if other waits
+completely overlap it. This is retrospective coverage. Scheduling,
+critical-path effects, driver work, startup time and retained PSO memory
+are unmeasured.
+
+### Observations
+
+The exploratory walk workload motivated the distance comparison.
+Six earlier strict waterfront captures supplied a disjoint check.
+No wait key in either cohort had a prior draw in the frozen seed.
+These captures differ in diagnostics and route progression. Their
+observed waits are not repeated performance comparisons.
+
+| Log | Waits ≥50 ms | Unique keys | Wait union ms | State distance hits at 512 |
+| --- | ---: | ---: | ---: | ---: |
+| walk01 | 64 | 34 | 7,072.663 | 7 |
+| table01 | 24 | 13 | 2,144.738 | 4 |
+| gpu01 | 12 | 7 | 911.025 | 0 |
+| stats01 | 6 | 3 | 685.011 | 1 |
+| V01 | 10 | 6 | 752.062 | 1 |
+| V02 | 2 | 1 | 467.005 | 0 |
+| V03 | 2 | 1 | 361.003 | 0 |
+
+| Startup choice | Keys proposed | Walk hits / 34 | Walk exclusive ms | Waterfront hits / 31 | Waterfront exclusive ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cuts | 33 | 0 | 0 | 2 | 546.014 |
+| Siblings | 128 | 0 | 0 | 0 | 0 |
+| Related | 512 | 1 | 0 | 5 | 102.463 |
+| State distance | 128 | 3 | 409.000 | 0 | 0 |
+| State distance | 256 | 4 | 802.001 | 0 | 0 |
+| State distance | 512 | 7 | 1,218.125 | 6 | 934.424 |
+
+Both reactive policies missed every key at 100 ms lead. Static state
+distance had better absolute coverage at 512 proposals but used far
+more slots than cuts. The coverage on the second cohort was zero at
+128 and 256 slots. This does not justify a production preload change.
+
+The evaluator reports the largest permissible **average incremental
+cost per proposal** for the requested hypothetical budget. Under
+32 MiB, 128 proposals allow 256 KiB per object, 256 allow 128 KiB and
+512 allow 64 KiB. These are feasibility thresholds, not measured PSO
+sizes or guarantees. The budgets include all proposed objects, even
+those absent from the stall log. Absence can mean a short first use or
+no use at all.
+
+## Next experiment
+
+First verify exact draw-history replay under strict waits on a matched
+route. Count replayed keys and verify that the corresponding stalls
+disappear for draws that actually recur. Keep a separate, never-trained
+holdout. For unseen states, instrument the time from creation or
+recording to first demand, split blob read, cached driver creation,
+fallback compilation and root-signature work, and measure incremental
+private commit, both DXGI segments and startup time in paired batches.
+Use [independent allocation accounting](windows-commit-map.md). Reject
+any candidate that drops work, changes output, exceeds its measured
+memory budget or shifts unacceptable latency to startup. Do not infer
+a frame-rate improvement from the recorded waiting intervals.

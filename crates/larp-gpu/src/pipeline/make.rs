@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[cfg(test)]
+mod anticipation;
 mod metal_late;
 mod metal_prepare;
 mod metal_preload;
