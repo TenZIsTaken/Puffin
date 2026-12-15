@@ -62,6 +62,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+mod short_gaps;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -522,6 +523,20 @@ fn coalesce_spans_into<W: SmallEntry>(
     max_total_gap: u64,
     out: &mut Vec<CoalescedBlock>,
 ) -> u64 {
+    coalesce_with_policy(writes, heap_start, cards_own, max_gap, max_span, max_total_gap, out, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coalesce_with_policy<W: SmallEntry>(
+    writes: &mut [W],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_gap: u64,
+    max_span: u64,
+    max_total_gap: u64,
+    out: &mut Vec<CoalescedBlock>,
+    short_first: bool,
+) -> u64 {
     out.clear();
     if writes.is_empty() {
         return 0;
@@ -529,6 +544,9 @@ fn coalesce_spans_into<W: SmallEntry>(
     // Equal starts always overlap. Only the overlap replay needs capture
     // order, which it establishes from the original sequence numbers.
     writes.sort_unstable_by_key(|w| w.at());
+    let mut priority = short_first
+        .then(|| short_gaps::Budget::new(writes, heap_start, cards_own, max_gap, max_total_gap))
+        .flatten();
     let mut barriers = cards_own;
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
@@ -553,7 +571,7 @@ fn coalesce_spans_into<W: SmallEntry>(
                 }
             } else {
                 let gap = w_at - last.end;
-                let gap_cap = if gap <= 64 { max_total_gap } else { large_gap_budget };
+                let gap_cap = if priority.is_some() || gap <= 64 { max_total_gap } else { large_gap_budget };
                 if max_gap > 0
                     && gap <= max_gap
                     && w_end - last.start <= max_span
@@ -561,7 +579,9 @@ fn coalesce_spans_into<W: SmallEntry>(
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w_at as usize);
-                    if !gap_blocked(gap_from, gap_to, &mut barriers) {
+                    if !gap_blocked(gap_from, gap_to, &mut barriers)
+                        && priority.as_mut().is_none_or(|plan| plan.accept(gap))
+                    {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -1626,8 +1646,13 @@ fn flush_sharded_batch(
     if writes.is_empty() {
         return;
     }
-    let charged =
-        coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    let short_first = max_gap > 64 && short_gaps::enabled() && !dense_batch_on();
+    let charged = coalesce_with_policy(
+        writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks, short_first,
+    );
+    if short_first && crate::cardzones::times() {
+        short_gaps::record(writes, heap_start, cards_own, max_gap, blocks.len(), charged);
+    }
     // Keep the original plan counters comparable with dense batching off.
     if crate::cardzones::times() {
         let counts = sharded_gaps(writes, blocks, heap_start, cards_own, max_gap, MAX_SPAN_BYTES);
@@ -3568,6 +3593,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     if crate::cardzones::times() {
+        short_gaps::report();
         let [blocks, off, barrier, span, width, budget, bytes, batches] =
             SHARDED_GAPS.each_ref().map(|v| n(v.swap(0, Ordering::Relaxed)));
         tracing::info!(
