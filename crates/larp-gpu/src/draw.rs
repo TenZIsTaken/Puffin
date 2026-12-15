@@ -3601,6 +3601,9 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
+#[cfg(feature = "replay")]
+mod root_replay;
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -3720,6 +3723,8 @@ impl RootArgs {
 #[derive(Default)]
 struct Sent {
     args: [RootArgs; 2],
+    #[cfg(feature = "replay")]
+    probe: Option<Box<root_replay::Probe>>,
 }
 
 impl Sent {
@@ -3746,7 +3751,12 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        if !self.args[usize::from(compute)].change(param, kind, value) {
+        let changed = self.args[usize::from(compute)].change(param, kind, value);
+        #[cfg(feature = "replay")]
+        if let Some(probe) = &mut self.probe {
+            probe.view(param, kind, value, changed);
+        }
+        if !changed {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
@@ -3777,7 +3787,12 @@ impl Sent {
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let Some(range) = self.args[usize::from(compute)].changed_words(param, values) else {
+        let range = self.args[usize::from(compute)].changed_words(param, values);
+        #[cfg(feature = "replay")]
+        if let Some(probe) = &mut self.probe {
+            probe.words(param, values, range.as_ref());
+        }
+        let Some(range) = range else {
             add(N::RootConstantsSame, 1);
             return;
         };
@@ -5206,6 +5221,8 @@ impl State {
         let root_changed = self.host_roots[usize::from(compute)] != root;
         let pipeline_changed = self.host_pipeline != pipeline;
         let list_id = list.id();
+        #[cfg(feature = "replay")]
+        root_replay::start(&mut self.sent.probe, list_id, compute, root_changed);
         if (root_changed || pipeline_changed) && self.kept_list != list_id {
             self.kept_list = list_id;
             self.kept_ptrs.clear();
@@ -5724,6 +5741,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        #[cfg(feature = "replay")]
+        if self.sent.probe.is_some() {
+            root_replay::finish(&mut self.sent.probe);
         }
         true
     }
