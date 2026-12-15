@@ -3062,6 +3062,7 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub(crate) use thin::gaps as thin_gaps;
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

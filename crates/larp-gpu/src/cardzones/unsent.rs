@@ -3,6 +3,7 @@
 //! calibration. These durations measure wall-clock overlap only.
 
 use super::{Sending, Sum};
+use crate::list::thin_gaps;
 use std::cell::Cell;
 use std::num::NonZeroU16;
 use std::sync::OnceLock;
@@ -32,6 +33,9 @@ fn counter() -> u64 {
 }
 
 pub(crate) fn begin() {
+    if thin_gaps::enabled() {
+        thin_gaps::clear();
+    }
     let entered = counter();
     CURRENT.set(Some(Call { entered, thin_start: entered, thin_end: entered, immediate: false }));
 }
@@ -40,6 +44,9 @@ pub(crate) fn thin<R>(f: impl FnOnce() -> R) -> R {
     let thin_start = counter();
     let out = f();
     let thin_end = counter();
+    if thin_gaps::enabled() {
+        thin_gaps::seal();
+    }
     // Read the context after the call. A recursive call may have cleared it.
     CURRENT.set(CURRENT.get().map(|c| Call { thin_start, thin_end, ..c }));
     out
@@ -51,6 +58,9 @@ pub(crate) fn immediate() {
 
 pub(crate) fn cancel() {
     CURRENT.set(None);
+    if thin_gaps::enabled() {
+        thin_gaps::clear();
+    }
 }
 
 pub(super) fn at_send(cpu: u64) -> Option<Ages> {
@@ -114,6 +124,7 @@ impl Ages {
 
 #[derive(Default)]
 pub(super) struct Totals {
+    detail: thin_gaps::Totals,
     ticks: [u64; 4],
     other: u64,
     longest: [u64; 4],
@@ -132,6 +143,9 @@ impl Totals {
             *sum += amount;
         }
         self.other += u64::from(parts[3] != 0);
+        if parts[1] != 0 && thin_gaps::enabled() {
+            self.detail.add(sent.submission, parts[1], hz);
+        }
         if ticks > self.longest.iter().sum::<u64>() {
             self.longest = parts;
             self.after.clear();
@@ -141,6 +155,9 @@ impl Totals {
 
     pub(super) fn report(&self, unsent: Sum, hz: u64, frames: f64) {
         debug_assert_eq!(self.ticks.iter().sum::<u64>(), unsent.ticks);
+        if thin_gaps::enabled() {
+            self.detail.report(frames);
+        }
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         let [before, thin, rest, other] = self.ticks.map(|t| ms(t) / frames);
         let [max_before, max_thin, max_rest, max_other] = self.longest.map(ms);

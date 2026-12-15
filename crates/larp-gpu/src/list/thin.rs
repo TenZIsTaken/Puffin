@@ -97,6 +97,7 @@ pub(crate) fn on() -> bool {
 mod adapt;
 mod trace;
 use trace::RecordingTrace;
+pub(crate) use trace::gaps;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -1113,7 +1114,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
+                trace: (trace_us() != 0 || gaps::enabled()).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -1823,7 +1824,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+    let last_done = if gaps::enabled() || (threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold)) {
         trace::last_done(&slots, thin_t0)
     } else {
         None
@@ -1852,6 +1853,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
+    if gaps::enabled() {
+        gaps::capture(last_done.clone());
+    }
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,

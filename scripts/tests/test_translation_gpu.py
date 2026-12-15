@@ -40,6 +40,29 @@ def orbit():
 
 
 class TranslationGPUTests(unittest.TestCase):
+    def test_last_recording_subsets_and_totals(self):
+        detail = line(71, "unsent overlap with last deferred recording (LARP_THIN_GAPS) "
+                      "frames=100 gaps=32 thin_ns=25000000 missing_ns=0 no_late_ns=2000000 overflow_ns=0 "
+                      "translate_ns=20000000 inline_ns=2000000 closing_ns=3000000 between_ns=2000000 "
+                      "after_ns=1000000 sampled_ns=4000000 below_one_ns=100000 cycles=16000000 calls=110 chunks=77")
+        def tagged(seconds, row):
+            *first, unsent, card = window(seconds)
+            return [*first, row, unsent, card]
+
+        prefix = [*orbit(), *tagged(71, detail)]
+        report = summarize(*parse([*prefix, *tagged(74, detail), *tagged(78, detail)]), "hold2")
+        result = report["last_deferred_recording"]
+        self.assertEqual(result["totals"]["gaps"], 64)
+        self.assertEqual(result["ms_per_frame"]["translate"], .2)
+        self.assertEqual(result["sampled_cycles_per_ns"], 4)
+        for bad in (detail.replace("ns=25000000", "ns=27000000"), detail.replace("frames=100", "frames=101"),
+                    detail.replace("inline_ns=2000000", "inline_ns=21000000"),
+                    detail.replace("sampled_ns=4000000", "sampled_ns=0"), detail.replace("chunks=77", "chunks=0")):
+            with self.assertRaises(ValueError):
+                parse([*prefix, *tagged(74, bad)])
+        with self.assertRaises(ValueError):
+            parse([*prefix, *window(74)])
+
     def test_depth_copy_traffic_excludes_the_subsets_and_skipped_payload(self):
         traffic = line(74, "depth twin recording traffic frames=100 depth_in=2 depth_in_bytes=100 "
                        "depth_out=1 depth_out_bytes=100 stencil_in=2 stencil_in_bytes=128 "

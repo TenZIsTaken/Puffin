@@ -18,6 +18,10 @@ COVERAGE = "graphics queue pipeline counter coverage "
 ROW = "graphics queue pipeline counters "
 TWINS = "depth twin recording traffic "
 UNSENT = "graphics queue unsent intervals (LARP_CARD_TIMES)"
+DETAIL = "unsent overlap with last deferred recording (LARP_THIN_GAPS)"
+DETAIL_PARTS = "missing_ns no_late_ns overflow_ns translate_ns between_ns after_ns".split()
+DETAIL_KEYS = DETAIL_PARTS + ("frames gaps thin_ns inline_ns closing_ns sampled_ns below_one_ns "
+                              "cycles calls chunks").split()
 CARD = "the card's time by what ran (LARP_CARD_TIMES), per frame over "
 HEADER = re.compile(
     r"(\d+) frames: graphics queue ([\d.]+) ms in \d+ kinds, compute queue ([\d.]+) ms in \d+ kinds, "
@@ -47,6 +51,7 @@ class Window:
     coverage: dict
     programs: dict
     twins: dict = None
+    detail: dict = None
 
 
 def timings(text, pattern):
@@ -69,7 +74,7 @@ def integers(text, keys):
 def parse(lines):
     """Keep only the small diagnostics and markers from one runtime invocation."""
     markers, windows = [], []
-    coverage, programs, unsent = {}, {}, None
+    coverage, programs, unsent, detail = {}, {}, None, None
     for line in lines:
         if ("puffin: puffin build" in line or "input script: frame" in line or "frame budget frames=" in line
                 or line.startswith(("[launcher] Play ", "[launcher] Game stopped"))):
@@ -94,13 +99,17 @@ def parse(lines):
                     or not row["mesh_samples"] and any(row[k] for k in ROW_KEYS[-3:])):
                 raise ValueError(f"inconsistent or repeated GPU program {key!r}")
             programs[key] = row
+        elif DETAIL in line:
+            if detail or unsent:
+                raise ValueError("duplicate or late deferred recording report")
+            detail = integers(line.partition(DETAIL)[2], DETAIL_KEYS)
         elif UNSENT in line:
             if unsent:
                 raise ValueError("duplicate unsent report")
             unsent = line
         elif TWINS in line:
             row = integers(line.partition(TWINS)[2], TWIN_KEYS)
-            if (not windows or windows[-1].twins or coverage or unsent or windows[-1].frames != row["frames"]
+            if (not windows or windows[-1].twins or coverage or unsent or detail or windows[-1].frames != row["frames"]
                     or row["paired_out"] > row["stencil_out"] or row["paired_out_bytes"] > row["stencil_out_bytes"]
                     or row["compute_bytes"] + row["paired_out_bytes"] > copy_bytes(row)):
                 raise ValueError("inconsistent depth twin report")
@@ -121,14 +130,28 @@ def parse(lines):
                 raise ValueError("inconsistent unsent intervals")
             if split:
                 split["Unsent total"] = stats.fields(unsent.partition("longest_after=")[0])["unsent_ms"]
+            if detail:
+                # The partition is rounded once per gap in nanoseconds.
+                # The independent unsent line is rounded to 0.0001 ms/frame.
+                target = split.get("Unsent in deferred translation", -1) * 1e6 * frames
+                if (detail["frames"] != frames or not split
+                        or abs(target - detail["thin_ns"]) > 50.001 * frames + .5 * detail["gaps"]
+                        or sum(detail[k] for k in DETAIL_PARTS) != detail["thin_ns"]
+                        or max(detail[k] for k in ("closing_ns", "inline_ns", "sampled_ns")) > detail["translate_ns"]
+                        or detail["below_one_ns"] > detail["sampled_ns"]
+                        or not detail["gaps"] and detail["thin_ns"]
+                        or not detail["chunks"] and (detail["cycles"] or detail["calls"] or detail["sampled_ns"])):
+                    raise ValueError("inconsistent deferred recording overlap")
             draws = timings(match[7], DRAW)
             if len(draws) != min(int(match[6]), 30):
                 raise ValueError("incomplete last-stage table")
             windows.append(Window(end, frames, *map(float, match.group(2, 3, 4)), split,
-                                  timings(match[5], STRETCH), draws, coverage, programs))
-            coverage, programs, unsent = {}, {}, None
-    if coverage or programs or unsent:
+                                  timings(match[5], STRETCH), draws, coverage, programs, detail=detail))
+            coverage, programs, unsent, detail = {}, {}, None, None
+    if coverage or programs or unsent or detail:
         raise ValueError("unfinished GPU report")
+    if any(w.detail for w in windows) and not all(w.detail for w in windows):
+        raise ValueError("missing deferred recording report")
     plays = list(route.plays(markers))
     if len(plays) != 1:
         raise ValueError(f"expected one play, got {len(plays)}")
@@ -189,6 +212,19 @@ def twin_traffic(windows):
     return {**totals, "copy_bytes_per_frame": round(copy_bytes(totals) / totals["frames"], 3)}
 
 
+def deferred(windows):
+    if not windows[0].detail:
+        return None
+    totals = Counter()
+    for w in windows:
+        totals.update(w.detail)
+    elapsed = totals["sampled_ns"]
+    return dict(totals=dict(totals),
+                ms_per_frame={k[:-3]: round(v / 1e6 / totals["frames"], 6)
+                              for k, v in totals.items() if k.endswith("_ns")},
+                sampled_cycles_per_ns=round(totals["cycles"] / elapsed, 4) if elapsed else None)
+
+
 def summarize(play, windows, segment):
     a, b = SEGMENTS[segment]
     start, end = play.marks[a][0], play.marks[b][0]
@@ -208,6 +244,7 @@ def summarize(play, windows, segment):
         "compute_ms_per_frame": round(sum(w.compute * w.frames for w in selected) / count, 5),
         "peak_reported_missed_marks_per_frame": max(w.missed for w in selected),
         "unsent": weighted(selected, "unsent"),
+        "last_deferred_recording": deferred(selected),
         "heaviest": weighted(selected, "stretches"),
         "draws_by_last_stage": weighted(selected, "draws"),
         "pipeline_counters": counters(selected),

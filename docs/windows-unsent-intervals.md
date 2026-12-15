@@ -54,3 +54,41 @@ Treat the phases as wall-clock overlaps. They can include preemption and
 unmarked GPU work. The previous marker gives context and may be unrelated
 to the delay. Do not add these times to CPU totals or assume that removing
 a corresponding CPU cost would recover the full interval.
+
+## Late recording overlap
+
+In a replay build set `LARP_CARD_TIMES=lists` and `LARP_THIN_GAPS=1`. Leave
+`LARP_THIN_TRACE_MS` unset to avoid per-wait log I/O. This is a diagnostic
+run. Reading thread cycles and storing command chunks can affect translation.
+Use `python scripts/translation_gpu.py RUN` to aggregate complete windows.
+
+The part of an unsent interval inside the deferred drain ends at the end
+of that drain. Each immediate send carries its original ID into the GPU
+report. A separate circular table keyed by that full ID keeps up to 4096
+snapshots of the last recording to finish, each with at most 64 chunks.
+Split sends can share a snapshot. A stale slot contributes to missing
+time. Snapshots contain timing metadata only. The end instant is sampled
+adjacent to the QPC end read. Existing ages are quantized in 16 µs steps.
+Treat very short overlaps and the last few microseconds as approximate.
+
+The six mutually exclusive fields in `last_deferred_recording.ms_per_frame`
+sum to `thin` before rounding.
+
+| Field | Time within the unsent interval |
+|---|---|
+| missing | No usable submission snapshot |
+| no_late | No deferred recording observed finishing after drain entry |
+| overflow | An unobserved prefix after the chunk history wrapped |
+| translate | Last recording executing a translation chunk, including stalls within it |
+| between | Outside those chunks, up to the recorded finish |
+| after | After that finish until the drain returned |
+
+Within translation, `inline` identifies the submitter's chunks and
+`closing` identifies chunks containing CLOSE, including preceding commands.
+These can overlap. Only complete chunks with thread cycle samples
+contribute to `sampled`, `cycles`, `chunks` and `calls`. The subset
+`below_one` measures time in those chunks with fewer than one thread
+cycle per elapsed nanosecond. This is a descriptive bin. Thread cycles
+and wall time alone cannot separate lock waits, preemption, clock changes
+and driver behavior. Check the proportion of time sampled before drawing
+conclusions about the whole drain.

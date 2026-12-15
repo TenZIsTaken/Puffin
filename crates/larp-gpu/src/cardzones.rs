@@ -593,7 +593,11 @@ impl Sending {
             clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
             ages: if title && queue == crate::queues::GRAPHICS && clock != 0 && hz != 0 {
-                unsent::at_send(cpu)
+                let ages = unsent::at_send(cpu);
+                if ages.is_some() && crate::list::thin_gaps::enabled() {
+                    crate::list::thin_gaps::sent(submission);
+                }
+                ages
             } else {
                 None
             },

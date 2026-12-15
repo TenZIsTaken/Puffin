@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
 
+pub(crate) mod gaps;
+
 #[cfg(windows)]
 fn thread_cycles() -> Option<u64> {
     use windows_sys::Win32::Foundation::HANDLE;
@@ -130,6 +132,9 @@ impl RecordingTrace {
                 w.inter_chunk += start - cursor;
             }
             w.translate += overlap;
+            if !c.worker {
+                w.inline += overlap;
+            }
             if c.closed {
                 // This chunk can contain earlier calls in addition to CLOSE.
                 w.close_chunk += overlap;
@@ -142,6 +147,11 @@ impl RecordingTrace {
                 if let Some(cycles) = c.cycles {
                     w.cycle_samples += 1;
                     w.full_cycles += cycles;
+                    w.sampled += c.duration;
+                    w.sampled_calls += c.calls;
+                    if u128::from(cycles) < c.duration.as_nanos() {
+                        w.below_one += c.duration;
+                    }
                 }
             } else {
                 w.partial_chunks += 1;
@@ -187,6 +197,10 @@ impl RecordingTrace {
 #[derive(Default)]
 struct Window {
     translate: Duration,
+    inline: Duration,
+    sampled: Duration,
+    below_one: Duration,
+    sampled_calls: u64,
     close_chunk: Duration,
     leading: Duration,
     inter_chunk: Duration,
