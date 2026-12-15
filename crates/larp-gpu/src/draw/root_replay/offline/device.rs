@@ -14,6 +14,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMP
 use windows::core::s;
 
 const TAG: u32 = 0xca110000;
+// Each checkpoint owns a separate aligned UAV address. Never infer a
+// destination row from the vertex ID of a one-vertex draw.
+const ROW_BYTES: usize = 256;
 
 /// One point per bind. The vertex shader stores its index and the value of
 /// every argument in disjoint rows. Tables name one raw SRV each. A view
@@ -23,9 +26,7 @@ fn pipeline(device: &ID3D12Device, t: &Trace) -> (ID3D12RootSignature, ID3D12Pip
     let mut ranges = vec![D3D12_DESCRIPTOR_RANGE::default(); t.slots.len()];
     let mut source = String::from("RWByteAddressBuffer sink : register(u0, space63);\n");
     let mut body = format!(
-        "float4 main(uint row : SV_VertexID) : SV_Position {{ uint base = row * {}u; sink.Store(base, {}u + row);\n",
-        4 * (t.stride + 1),
-        TAG
+        "float4 main() : SV_Position {{ uint base = 0; sink.Store(base, {TAG}u + sink.Load(base));\n"
     );
     let mut offset = 4;
     for slot in &t.slots {
@@ -157,7 +158,8 @@ impl Fixture {
         let device = &host.device;
         let (root, pipeline) = pipeline(device, t);
         let input_len = (t.names as u64 + 1) * 256;
-        let output_len = (DRAWS * (t.stride + 1) * 4) as u64;
+        assert!((t.stride + 1) * 4 <= ROW_BYTES);
+        let output_len = (DRAWS * ROW_BYTES) as u64;
         let (upload, map) = host
             .upload_buffer(Pool::Upload, input_len + output_len)
             .unwrap();
@@ -167,9 +169,14 @@ impl Fixture {
         let mut fields = Vec::with_capacity(t.deltas.len());
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: one 256-byte record per validated token followed by the
-        // zeroed output initialization region. All descriptors live in heap.
+        // output initialization region. All descriptors live in heap.
         let heap = unsafe {
             map.write_bytes(0, (input_len + output_len) as usize);
+            for row in 0..DRAWS {
+                map.add(input_len as usize + row * ROW_BYTES)
+                    .cast::<u32>()
+                    .write(row as u32);
+            }
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -305,11 +312,12 @@ impl Fixture {
         // outlives the recording and any associated GPU execution.
         unsafe {
             l.SetGraphicsRootSignature(&self.root);
-            l.SetGraphicsRootUnorderedAccessView(
-                t.slots.len() as u32,
-                self.output.GetGPUVirtualAddress(),
-            );
+            let output = self.output.GetGPUVirtualAddress();
             for (draw, fields) in self.fields.chunks_exact(t.slots.len()).enumerate() {
+                l.SetGraphicsRootUnorderedAccessView(
+                    t.slots.len() as u32,
+                    output + (draw * ROW_BYTES) as u64,
+                );
                 let row = &t.rows[draw * t.stride..][..t.stride];
                 for f in fields {
                     let param = u32::from(f.slot.param);
@@ -342,7 +350,7 @@ impl Fixture {
                         }
                     }
                 }
-                l.DrawInstanced(1, 1, draw as u32, 0);
+                l.DrawInstanced(1, 1, 0, 0);
             }
         }
     }
@@ -391,15 +399,19 @@ impl Fixture {
             let got = std::slice::from_raw_parts(map.cast::<u32>(), range.End / 4).to_vec();
             self.back.Unmap(0, Some(&D3D12_RANGE::default()));
             for (i, (row, expected)) in got
-                .chunks_exact(t.stride + 1)
+                .chunks_exact(ROW_BYTES / 4)
                 .zip(t.rows.chunks_exact(t.stride))
                 .enumerate()
             {
                 assert_eq!(row[0], TAG + i as u32, "missing bind {i}, native={NATIVE}");
                 assert_eq!(
-                    &row[1..],
+                    &row[1..=t.stride],
                     expected,
                     "GPU mismatch on bind {i}, native={NATIVE}"
+                );
+                assert!(
+                    row[1 + t.stride..].iter().all(|&word| word == 0),
+                    "overrun on bind {i}"
                 );
             }
         }
