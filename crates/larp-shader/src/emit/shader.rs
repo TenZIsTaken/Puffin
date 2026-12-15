@@ -289,9 +289,11 @@ pub const USER_ZERO: u32 = 0x10a;
 /// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`).
 pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
 /// One resolved index into the bound resource heap. Slot is the original
-/// table root parameter and dword is its promoted SRV register. Find the
+/// table root parameter and dword is its promoted SRV register, with
+/// INDEXED_KEEP_BUNDLE set if the suffix bundle remains bound. Find the
 /// entry and shape in HostShader::promoted_table_srvs, including raw bias.
 pub const USER_INDEXED_SRV: u32 = 0x10c;
+pub(super) const INDEXED_KEEP_BUNDLE: u32 = 1 << 8;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

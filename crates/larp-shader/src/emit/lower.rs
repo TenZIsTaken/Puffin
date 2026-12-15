@@ -351,16 +351,27 @@ pub fn promote_bindings_enabled() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_DENSE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    pub(super) static TEST_INDEXED_SRVS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_INDEXED_SRVS: std::cell::Cell<Option<IndexMode>> = const { std::cell::Cell::new(None) };
 }
 
-fn indexed_srvs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexMode {
+    Off,
+    All,
+    Adaptive,
+}
+
+fn indexed_srvs() -> IndexMode {
+    static ON: std::sync::OnceLock<IndexMode> = std::sync::OnceLock::new();
     #[cfg(test)]
     if let Some(wanted) = TEST_INDEXED_SRVS.get() {
         return wanted;
     }
-    *ON.get_or_init(|| std::env::var_os("LARP_INDEXED_SRVS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_INDEXED_SRVS").as_deref() {
+        Ok("1") => IndexMode::All,
+        Ok("adaptive") => IndexMode::Adaptive,
+        _ => IndexMode::Off,
+    })
 }
 
 /// Replacements and the lean fallback have a fixed physical interface.
@@ -5011,13 +5022,14 @@ impl<'a> Lower<'a> {
         let promoted_bundle = self.bundle_first.map_or(0, |first| {
             promoted_table_srvs.iter().filter(|e| e.0 >= first).count().min(255) as u8
         });
-        if !promoted_table_srvs.is_empty() && dense_user_data() && indexed_srvs() {
+        if !promoted_table_srvs.is_empty() && dense_user_data() && indexed_srvs() != IndexMode::Off {
             self.s.index_table_srvs(
                 &mut user_data,
                 &promoted_table_srvs,
                 promoted_bundle,
                 promotion_user_dwords,
                 user_zero_wanted(self.x.native.stage),
+                indexed_srvs() == IndexMode::Adaptive,
             );
         }
         if let Some(stride) = self.exchange_bank_stride {

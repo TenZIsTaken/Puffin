@@ -212,7 +212,11 @@ fn frozen_shader_pairs() {
             crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(packed), || {
                 crate::with_translation_setting(
                     &emit::lower::TEST_INDEXED_SRVS,
-                    Some(indexed && packed),
+                    Some(if indexed && packed {
+                        emit::lower::IndexMode::All
+                    } else {
+                        emit::lower::IndexMode::Off
+                    }),
                     || emit::translate(&bytes),
                 )
             })

@@ -39,7 +39,7 @@ fn a_sparse_bundle_keeps_its_registers_shapes_and_dynamic_row() {
     let table = [(2, 3, 15, 11), (4, 3, 7, 10), (7, 8, 14, 0x82)];
     let mut words = vec![input(0, ZERO)];
     s.user_data = 1;
-    assert!(s.index_table_srvs(&mut words, &table, 2, 4, true));
+    assert!(s.index_table_srvs(&mut words, &table, 2, 4, true, false));
     assert!(s.table_srvs.is_empty());
     assert_eq!(s.flags & flags::RAW_BUFFERS, 0);
     assert_eq!(s.user_data, 4);
@@ -96,6 +96,42 @@ fn a_sparse_bundle_keeps_its_registers_shapes_and_dynamic_row() {
 }
 
 #[test]
+fn keep_a_sparse_bundle_and_move_its_independent_prefix() {
+    let mut s = Shader::new(false);
+    let bound = s.table_srv_handle(2, (11, 0));
+    let other = s.table_srv_handle(7, (2, 0x409));
+    s.table_srv_handle(0, (11, 0));
+    let tables = [(0, 4, 3, 11), (2, 1, 7, 11), (7, 1, 8, 2)];
+    let mut words = vec![input(0, RootType::Constants), input(1, RootType::Constants)];
+    s.user_data = 2;
+    assert!(!s.index_table_srvs(&mut words, &tables, 2, 4, false, false));
+    assert!(s.index_table_srvs(&mut words, &tables, 2, 4, false, true));
+    assert_eq!(s.table_srvs.len(), 2);
+    assert_eq!(s.table_srvs[0].3, bound);
+    assert_eq!(s.table_srvs[1].3, other);
+    assert_ne!(s.flags & flags::RAW_BUFFERS, 0);
+    assert_eq!(words[2].dword, INDEXED_KEEP_BUNDLE);
+    #[cfg(feature = "host")]
+    {
+        let mut host = crate::emit::HostShader {
+            user_data: words,
+            promoted_table_srvs: tables.to_vec(),
+            promoted_bundle: 2,
+            ..crate::emit::host::stub_ps()
+        };
+        assert_eq!(host.indexed_srv_inputs().unwrap().len(), 1);
+        assert_eq!(host.bundle_range(), Some((2, 6)));
+        assert!(host.table_srv_split().0.is_empty());
+        assert_eq!(host.root_dwords(), 5);
+        host.user_data[2].dword = 0;
+        assert!(host.indexed_srv_inputs().is_none());
+        host.user_data[2].dword = INDEXED_KEEP_BUNDLE;
+        host.promoted_bundle = 0;
+        assert!(host.indexed_srv_inputs().is_none());
+    }
+}
+
+#[test]
 fn keep_the_raw_flag_for_a_remaining_binding() {
     for binding in 0..3 {
         let mut s = Shader::new(false);
@@ -107,7 +143,7 @@ fn keep_the_raw_flag_for_a_remaining_binding() {
         };
         s.user_data = 1;
         let mut words = vec![input(0, RootType::Constants)];
-        assert!(s.index_table_srvs(&mut words, &[(3, 4, 1, 11)], 0, 4, false));
+        assert!(s.index_table_srvs(&mut words, &[(3, 4, 1, 11)], 0, 4, false, false));
         assert_ne!(s.flags & flags::RAW_BUFFERS, 0);
     }
 }
@@ -135,7 +171,7 @@ fn partial_layout_or_unknown_producer_never_mutates_the_stage() {
             s.m.inst_count(),
             s.flags,
         );
-        assert!(!s.index_table_srvs(&mut words, &table, 0, 4, false));
+        assert!(!s.index_table_srvs(&mut words, &table, 0, 4, false, false));
         assert_eq!((words, s.table_srvs, s.m.inst_count(), s.flags), before);
     }
 }

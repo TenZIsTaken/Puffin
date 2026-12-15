@@ -142,7 +142,7 @@ fn generate(dynamic: bool, indexed: bool) -> HostShader {
             .expect("sparse user layout");
     assert_eq!(s.user_data, if dynamic { 4 } else { 3 });
     if indexed {
-        assert!(s.index_table_srvs(&mut words, &TABLES, 3, 20, dynamic));
+        assert!(s.index_table_srvs(&mut words, &TABLES, 3, 20, dynamic, false));
         assert!(s.table_srvs.is_empty());
     }
     HostShader {

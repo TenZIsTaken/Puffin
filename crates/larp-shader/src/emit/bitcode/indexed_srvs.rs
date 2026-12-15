@@ -1,13 +1,13 @@
 //! Put the physical indices of promoted SRVs in the stage's existing
 //! constant block. No change to view selection, addressing or annotation.
-//! All promoted SRVs move as a group. The original promotion records let
+//! Single tables move as a group. The original promotion records let
 //! the host resolve even sparse bundles without reconstructing registers.
 
 use super::{Attr, Bin, Op, V};
 use crate::RootType;
 use crate::emit::{
-    USER_INDEXED_SRV, USER_ZERO, UserData, promoted_tables_of,
-    shader::{Shader, flags},
+    USER_INDEXED_SRV, USER_ZERO, UserData, bundle_len, promoted_tables_of,
+    shader::{INDEXED_KEEP_BUNDLE, Shader, flags},
 };
 
 const INDEX: RootType = RootType::Other(USER_INDEXED_SRV);
@@ -94,9 +94,20 @@ impl Shader {
         bundle: u8,
         original: u32,
         dynamic: bool,
+        adaptive: bool,
     ) -> bool {
-        if !fits(self.user_data, original, tables.len(), bundle)
-            || self.table_srvs.len() != tables.len()
+        // For a large bundle the indices can exceed the original budget.
+        // Keep the entire suffix unchanged and try only the single tables.
+        let singles = tables.len() - bundle_len(tables.len(), bundle);
+        let (count, kept) = if fits(self.user_data, original, tables.len(), bundle) {
+            (tables.len(), 0)
+        } else if adaptive && singles < tables.len() && fits(self.user_data, original, singles, 0) {
+            (singles, INDEXED_KEEP_BUNDLE)
+        } else {
+            return false;
+        };
+        if self.table_srvs.len() != tables.len()
+            || usize::from(bundle) > tables.len()
             || tables.windows(2).any(|w| w[0].0 >= w[1].0)
             || words.windows(2).any(|w| w[0].index >= w[1].index)
             || words.last().map(|u| u.index) != Some(self.user_data - 1)
@@ -109,6 +120,7 @@ impl Shader {
         if zero.is_some() != dynamic || zero_words.next().is_some() {
             return false;
         }
+        let moved = &tables[..count];
         let Some(bindings) = tables
             .iter()
             .map(|&(reg, _, _, shape)| self.promoted_binding(reg, shape))
@@ -124,7 +136,7 @@ impl Shader {
         let h = self.user_data_handle();
         let z = zero.map(|i| self.index_input(h, i, None));
         let no = self.m.bool(false);
-        for (&(reg, slot, _, _), binding) in tables.iter().zip(bindings) {
+        for (&(reg, slot, _, _), binding) in moved.iter().zip(bindings) {
             let index = self.user_data;
             let value = self.index_input(h, index, z);
             // This value is the shape-checked, live host heap slot itself,
@@ -146,7 +158,7 @@ impl Shader {
                 index,
                 slot,
                 root: INDEX,
-                dword: u32::from(reg),
+                dword: u32::from(reg) | kept,
             });
             self.user_data += 1;
         }
@@ -154,14 +166,16 @@ impl Shader {
         self.flags |= flags::RESOURCE_HEAP;
         // The raw-buffer declaration flag tracks statically bound resources.
         // A heap handle keeps its raw annotation but supplies no declaration.
-        if self.table_srvs.iter().any(|e| e.1 == 11)
+        let last = moved[count - 1].0;
+        self.table_srvs.retain(|e| e.0 > last);
+        if moved.iter().any(|e| e.3 == 11)
+            && !self.table_srvs.iter().any(|e| e.1 == 11)
             && self.root_srvs.is_empty()
             && self.root_uavs.is_empty()
             && !self.table_uavs.iter().any(|e| e.1 == 11)
         {
             self.flags &= !flags::RAW_BUFFERS;
         }
-        self.table_srvs.clear();
         true
     }
 }

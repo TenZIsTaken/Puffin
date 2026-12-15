@@ -41,7 +41,14 @@ fn lower_pair(
     check: &mut Validator,
 ) -> (HostShader, HostShader, bool, bool) {
     crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(candidate), || {
-        crate::with_translation_setting(&emit::lower::TEST_INDEXED_SRVS, Some(candidate), || {
+        let mode = if !candidate {
+            emit::lower::IndexMode::Off
+        } else if std::env::var("LARP_TEST_GRAPHICS_MODE").as_deref() == Ok("adaptive") {
+            emit::lower::IndexMode::Adaptive
+        } else {
+            emit::lower::IndexMode::All
+        };
+        crate::with_translation_setting(&emit::lower::TEST_INDEXED_SRVS, Some(mode), || {
             let geometry = emit::translate(first).unwrap();
             let ps = if masked {
                 emit::translate_quad_masked(pixel)
