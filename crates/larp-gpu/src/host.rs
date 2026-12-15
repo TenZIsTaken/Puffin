@@ -8501,7 +8501,11 @@ impl Host {
         late: Option<&mut crate::submitzones::Submission>,
     ) -> bool {
         let _zone = larp_tracy::zone!("small_send");
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        if !crate::shadow::owned_sends_waiting() {
+            return false;
+        }
+        let batch = crate::shadow::take_owned_batch(number);
+        let owned = batch.sends;
         if owned.is_empty() {
             return false;
         }
@@ -8530,6 +8534,8 @@ impl Host {
             // drain, readback, scatter, or direct heap write. Keep both sets
             // of resources alive through execute and their usual retirement.
             let mut sent = false;
+            #[cfg(feature = "replay")]
+            let mut paired_rows = 0;
             if let Some(zones) = late
                 && coalesce.is_some()
                 && owned.is_empty()
@@ -8546,6 +8552,10 @@ impl Host {
                 crate::heapfeed::send(number, |heap| {
                     if pairable_uploads(&copies, heap, |resource| resource.as_raw() as usize) {
                         self.copy_batches(number, [copies.as_slice(), heap]);
+                        #[cfg(feature = "replay")]
+                        {
+                            paired_rows = heap.len();
+                        }
                         if close_timings() {
                             LATE_HEAP_PAIRS.fetch_add(1, Ordering::Relaxed);
                         }
@@ -8559,6 +8569,12 @@ impl Host {
             // A queued drain can yield no copies, e.g. staging unavailable.
             if !sent {
                 self.copy_send(number, &copies);
+            }
+            // A replay-only observation of the actual batch, after the
+            // unmodified queue send, before dropping its destination holds.
+            #[cfg(feature = "replay")]
+            if let Some(versions) = batch.versions {
+                versions.published(&up, paired_rows);
             }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,

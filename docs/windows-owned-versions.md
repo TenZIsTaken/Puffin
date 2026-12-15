@@ -1,6 +1,6 @@
 # Versioned uploads for the Object and Taken queues
 
-Design and independent CPU model, 2026-12-15. No renderer change, live test, native reference timing or parity result. The [testing policy](windows-native-goal.md) calls for the next measurements to be grouped with a substantial integration decision.
+Design, independent CPU model and replay-only observation, 2026-12-15. Every actual upload still runs in full. No live measurement, native reference timing or parity result. The [testing policy](windows-native-goal.md) calls for the next measurements to be grouped with a substantial integration decision.
 
 ## Why start here
 
@@ -71,8 +71,46 @@ One synthetic 256 KiB resource is initialized outside the reported drain. Two su
 
 The four certified Object rows also compare 256 KiB of payload against an older image. CPU traffic and a stall on the submitting thread can make dense or alternating changes a regression. No synthetic pattern is assigned a frequency in the game.
 
+## Replay-only observation
+
+Set `LARP_OBJECT_DELTAS=1` in a replay build for the next grouped **diagnostic**. Leave `LARP_OBJECT_DIRECT` off for coverage. Use `LARP_SUBMIT_TIMINGS=1` and existing copy metadata collection on the same run to inspect send boundaries. The Object probe does not require the timings option. It does extra CPU work while holding the send lock and after the real queue call. Exclude this run from scored comparisons.
+
+The [Rust adapter](../crates/larp-gpu/src/shadow/owned_versions.rs) takes one guarded read of title memory in the original critical section. An admitted event reads into a private cached snapshot and immediately writes those bytes into the actual upload piece. Padding stays zero, and an unreadable source still zeroes the entire payload. Every event still counts, including repeated snapshots. The real upload, overlap resolution, pairing, queue call, holds and retirement remain unconditional. The adapter never reads a mapped upload, schedules another source read, exports a hash or writes a payload to disk. Rejected admissions follow the regular path.
+
+The [comparison engine](../crates/larp-gpu/src/shadow/owned_versions/plan.rs) bounds admitted image capacities to 32 MiB and 256 simultaneous versions, including pending, detached and prior images. The largest admitted request is 16 MiB. Metadata, allocator slack outside reported vector capacity and the weak allocation headers are extra. A weak reference pins the identity of the exact Shadow allocation without retaining GPU resources. Producers may evict accepted images in publication order. A detached drain owns its snapshot until publication. A missed capture invalidates that destination's baseline. Admission can fail under pressure even if a similar object fit during the preceding drain.
+
+After the real queue call, the probe reconciles event counts, total bytes and the longest prefix against the held sends, then compares against the last accepted version. Before and after comparison, it checks the Object class and range, the live object registry and the registration's exact Shadow and Object identities. A busy buffer table, stale entry, ambiguous registration starting in the range, class exit, faulty read or incomplete coverage discards the group. Direct, mapped, Taken, readback, piece and fed resources cannot supply a comparison. A first upload always seeds a baseline. No comparison is proof of GPU equality. These observations do not serialize independent writers, establish physical allocation exclusivity, resolve all earlier-starting guest aliases or exclude unknown accesses by retained lists.
+
+The [by-address directory](../crates/larp-gpu/src/memory.rs) exposes raw UAVs. A possibly writing shader using the directory can reach an Object without the normal declared-write class exit. The report separates three channels in `matched`, `plans` and `sizes`, in order.
+
+1. No complete aligned 64 KiB title page in the range and no observed directory refresh.
+2. At least one complete aligned page, with no observed directory refresh yet. Such a page could be numbered.
+3. An observed `RtWhole` refresh via the directory at any prior point in this Shadow's lifetime, including this drain.
+
+Count channel 3 as exposed. No observed refresh can also mean the use was idle, cached or concurrent. Keep channels 2 and 3 separate from channel 1 until a writer proof covers the directory. Even channel 1 is a conditional projection.
+
+### Reading the log
+
+Each `Object snapshot delta projections after real sends` line is one reporting window. Sum counters and divide by summed frames over complete route windows. Cache state and peaks are gauges. Grouping happens at successful queue publication, so a reporting boundary can split this line from an earlier staging report. The fields contain integers in the following order.
+
+| Field | Values |
+| --- | --- |
+| `limits` | Capacity bytes, slot count, quantum bytes |
+| `cache` | Current charged capacity and slots, process peak capacity and slots, cumulative evictions |
+| `batches` | Object-bearing drains, real pairs, pairs exceeding the 4,096 product limit using channel 1 or using all channels, producer and post-send elapsed ns |
+| `input` | Snapshot count and bytes, admitted count and bytes, padding bytes, open-lock count and bytes, admitted read failures, prior versions invalidated by completely missed destinations |
+| `skipped`, `rejected` | Snapshot bytes excluded at admission or discarded after the send, by incompatible shape, class exit, registry mismatch, table contention, read fault, incomplete group, budget and allocation failure |
+| `coverage` | Accepted groups, final prefix bytes, earlier same-drain bytes superseded, baseline seed groups and seed bytes |
+| `matched` per channel | Compared groups and bytes, equal groups and bytes, bytes in groups with at least one open-lock capture, equal bytes among those groups |
+| `plans` per channel | Projected bytes and copy counts for one trimmed interval, the bounded eight-copy policy and every disjoint dirty run |
+| `sizes` per channel | Compared bytes and bounded-policy bytes for each of four ranges ending at 64 KiB, 256 KiB, 1 MiB and above |
+
+Reject a window if `consistent=false`. The test checks the byte partition at admission and publication, the partition of accepted groups between seeds and comparisons, and projected counts and bytes against independent bins. Discard runs with unreadable source pages or unexplained coverage gaps. A bound on avoided destination bytes for a selected channel under this policy is its matched bytes minus its bounded-policy bytes. Seeds, unobserved groups and other channels must retain their original destination bytes. Same-drain overwritten bytes measure potential staging work alone. They were already eliminated from the destination stream. Pair-product projections retain the original row counts for unobserved groups and assume one row per accepted destination before splitting. No projection changes commands. The producer timer includes the title read, CPU allocation, actual WC store, bookkeeping and preemption. The post-send timer includes reconciliation, registry checks, byte comparisons and cache processing. Neither measures a speedup.
+
+Eight CPU core tests passed with a standalone Rust harness. The core includes exact reconstruction after 256 deterministic randomized edits, exhaustive cost checks on eight quanta, an oversubscribed gap budget, tail handling, allocation identity, overlapping generations, directory exposure and incomplete or faulty captures. A temporary CPU stub also exercised the reporting consistency test and the adapter's capture, suffix, subsequent equality and class-exit paths. The combined harness passed all ten checks. It did not compile the integrated renderer. Include `shadow::owned_versions` in the next coordinated replay library test selection.
+
 ## Next engineering decision
 
 1. In a replay-only build, collect the [existing owned counters](windows-owned-uploads.md) and PFCP0001 copy metadata with the next planned integrated diagnostic. `input_bytes - emitted_bytes` per owned class bounds avoidable same-drain staging due to overwrites for the captured lists. Confirm every input destination starts at zero and any shorter update preserves the initialized suffix. A list-local rank in PFCP0001 cannot identify a resource in another drain or establish equality.
-2. Add an in-process shadow planner with the same bounded cache and no copy suppression. Feed it the existing single CPU snapshot, never a second title read. Record integer totals per class and size bin for certified coverage, invalidations, eviction, unchanged bytes, changed quanta, gap bytes, extra copies, staging writes, peak retained capacity, lost pairings, producer lock time and added submission time. Keep bytes, addresses, content digests and object identities private to the process. Reject coverage with any unexplained error or missing window. Evaluate multiple command budgets from the same observations.
+2. Compare the three command budgets from the same observed snapshots. Reconcile the accepted, rejected and unobserved bytes with the actual owned staging and emitted counts. Examine repeated full overwrites, source timing, acquired coverage, dirtiness, cache pressure and pairing risk before investing in suppression. Require an explicit writer exclusion design for every promoted class.
 3. If coverage and savings justify it, port the model behind independent same-drain and cross-drain switches. First compare side effects and held references against the chronological oracle under forced interleavings. Exercise real queue fences, allocation pressure, remapping and stale-generation fallback in the grouped validation batch. Compare candidate and control with identical workload, visual evidence and hardware counters. An independently optimized native upload reference must receive equivalent event timing and writer hazards. No component byte-count result establishes CPU, GPU, memory or gameplay parity.

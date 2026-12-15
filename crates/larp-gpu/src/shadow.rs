@@ -56,12 +56,16 @@ use crate::host::{HostList, host};
 mod objdirect;
 #[cfg(feature = "replay")]
 mod owned_audit;
+#[cfg(feature = "replay")]
+mod owned_versions;
 
 /// Direct writes and replay staging totals with the frame line, when enabled.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
     #[cfg(feature = "replay")]
     owned_audit::line(frames);
+    #[cfg(feature = "replay")]
+    owned_versions::line(frames);
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -158,6 +162,10 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Replay observation only. A refresh via the writable by-address
+    /// directory is evidence of exposure even without a declared store.
+    #[cfg(feature = "replay")]
+    object_directory_seen: AtomicBool,
     /// The first queued upload must initialize padding in a recycled tile.
     recycled_tail: bool,
     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
@@ -2330,6 +2338,10 @@ impl Shadow {
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
+            #[cfg(feature = "replay")]
+            if ask.who() == crate::askwhy::Who::RtWhole && owned_versions::enabled() {
+                self.object_directory_seen.store(true, Ordering::Relaxed);
+            }
             if object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
                 crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
@@ -2434,6 +2446,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            #[cfg(feature = "replay")]
+            object_directory_seen: AtomicBool::new(false),
             recycled_tail: false,
             object_direct: None,
             readback: None,
@@ -4599,6 +4613,8 @@ struct Sends {
     staging: crate::staging::Staging,
     #[cfg(feature = "replay")]
     audit: owned_audit::Batch,
+    #[cfg(feature = "replay")]
+    versions: Option<Box<owned_versions::Batch>>,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
@@ -4606,6 +4622,8 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
     #[cfg(feature = "replay")]
     audit: owned_audit::Batch::EMPTY,
+    #[cfg(feature = "replay")]
+    versions: None,
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -4722,6 +4740,15 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+#[inline]
+fn read_object(object: &crate::bufobj::Object, into: &mut [u8]) -> bool {
+    let ok = crate::host::read_title(object.start as *const u8, into);
+    if !ok {
+        into.fill(0);
+    }
+    ok
+}
+
 /// Both staging and direct mappings are write-combined. Read only from
 /// title memory, including when recording diagnostics.
 fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: &mut [u8]) {
@@ -4731,17 +4758,13 @@ fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: 
     #[cfg(feature = "diagnostics")]
     {
         let mut beside = vec![0u8; into.len()];
-        if !crate::host::read_title(object.start as *const u8, &mut beside) {
-            beside.fill(0);
-        }
+        read_object(object, &mut beside);
         into.copy_from_slice(&beside);
         crate::bufobj::sent(object, why, &beside);
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        if !crate::host::read_title(object.start as *const u8, into) {
-            into.fill(0);
-        }
+        read_object(object, into);
         crate::bufobj::sent(object, why, into);
     }
 }
@@ -4775,6 +4798,14 @@ fn owned_upload_held(
             // A post-cut fallback can race a reserved first write. Wait for
             // its stores to drain before taking a later snapshot.
             let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            #[cfg(feature = "replay")]
+            if owned_versions::enabled() {
+                sends.versions.get_or_insert_with(Default::default)
+                    .capture(shadow, object, why, into, len);
+            } else {
+                write_object(object, why, into);
+            }
+            #[cfg(not(feature = "replay"))]
             write_object(object, why, into);
         }
         None => {
@@ -4824,10 +4855,25 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
 /// finished.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+    take_owned_batch(number).sends
+}
+
+pub(crate) struct OwnedBatch {
+    pub(crate) sends: Vec<OwnedSend>,
+    #[cfg(feature = "replay")]
+    pub(crate) versions: Option<Box<owned_versions::Batch>>,
+}
+
+/// Detach the optional transcript at exactly the same cut as the sends.
+/// New producer events belong to the next drain, even in this submission.
+pub(crate) fn take_owned_batch(number: u64) -> OwnedBatch {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
+    #[cfg(feature = "replay")]
+    let versions = s.versions.take();
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);
@@ -4838,7 +4884,11 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         drop(s);
         owned_audit::publish(batch);
     }
-    sends
+    OwnedBatch {
+        sends,
+        #[cfg(feature = "replay")]
+        versions,
+    }
 }
 
 /// `heapfeed::cut`'s second epoch bump for object-direct writes: under
