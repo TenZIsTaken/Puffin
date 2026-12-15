@@ -1814,12 +1814,13 @@ fn select_lazy(
     predict_cuts: bool,
 ) {
     let mut cuts = 0;
+    let mut scan = super::created::KeyScan::default();
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
             return false;
         }
         if history.is_some() || !siblings.is_empty() {
-            let key = record.key();
+            let key = scan.key(record);
             if siblings.contains(&key) || history.is_some_and(|(drawn, quads)| drawn_history(&key, drawn, quads).0) {
                 return true;
             }
@@ -3979,6 +3980,31 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    #[test]
+    #[ignore = "run alone with LARP_TEST_PSO_CACHE pointing at a populated pipelines directory"]
+    fn selective_replay_matches_uncached_history_scan() {
+        use super::super::created;
+        let dir = std::env::var_os("LARP_TEST_PSO_CACHE").unwrap();
+        super::super::use_pipeline_cache(dir.into());
+        let mut list = created::list();
+        let drawn = created::drawn();
+        let quads = created::quads();
+        let start = Instant::now();
+        let expected: Vec<_> = list.iter()
+            .filter(|r| !r.shaders.is_empty() && !matches!(r.shaders.as_slice(), [only] if only.0 == "compute"))
+            .map(created::Listed::key)
+            .filter(|key| drawn_history(key, &drawn, &quads).0)
+            .collect();
+        let uncached = start.elapsed();
+        assert!(!expected.is_empty());
+        let start = Instant::now();
+        select_lazy(&mut list, Some((&drawn, &quads)), &HashSet::new(), false);
+        let scanned = start.elapsed();
+        assert!(list.iter().map(created::Listed::key).eq(expected.iter().cloned()));
+        let masks = expected.iter().filter(|key| drawn_history(key, &drawn, &quads).1).count();
+        eprintln!("bases={} masks={masks} uncached={uncached:?} scanned={scanned:?}", list.len());
     }
 
     #[test]

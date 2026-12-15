@@ -1744,7 +1744,13 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+// Subsets of HITCH_THIN_WAIT. The remainder includes queue scans, lock
+// acquisition and handoff. None of these are exclusive frame-time costs.
+pub(crate) const HITCH_THIN_INLINE: usize = 10;
+pub(crate) const HITCH_THIN_SLEEP: usize = 11;
+const HITCH_SLOTS: usize = HITCH_THIN_SLEEP + 1;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -15712,6 +15718,8 @@ impl Meter {
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    thin_inline_ms = format_args!("{:.1}", h_us[HITCH_THIN_INLINE] as f64 / 1e3),
+                    thin_sleep_ms = format_args!("{:.1}", h_us[HITCH_THIN_SLEEP] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),

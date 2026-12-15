@@ -105,6 +105,12 @@ fn shared_texture_has_one_copy_and_switches_every_handle_and_store_together() {
     }
     assert!(Arc::ptr_eq(&m.store.by_name[&NAME].hosted, &p.destination));
     assert!(!still_movable(&mut m, &p.source));
+    let lock = RwLock::new(Some(m));
+    assert!(candidates(&lock, &[7], Caller::Worker).unwrap().is_empty());
+    p.destination.set_sent(1);
+    let next = candidates(&lock, &[9], Caller::Worker).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].handles.len(), 3);
 }
 
 #[test]
@@ -243,7 +249,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
             rank: 0,
             hosted: Hosted::for_compaction_test(7),
             name: None,
-            handles: Vec::new(),
+            handles: SmallVec::new(),
         })
         .collect();
     let expired = Limits {
@@ -265,7 +271,7 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
                 rank: 0,
                 hosted: Hosted::for_compaction_test(7),
                 name: None,
-                handles: Vec::new(),
+                handles: SmallVec::new(),
             })
             .collect()
     };

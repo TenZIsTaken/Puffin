@@ -4,10 +4,24 @@
 //! switch and the drain together in Host::mips_send. No extra GPU queue.
 
 use super::*;
+mod index;
+pub(super) use index::Sources;
 
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);
 static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
+// One update per pass, outside the handles lock. These counters describe
+// work examined and queued, never bytes of VRAM returned to the OS.
+static WORK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(super) fn report() {
+    let [passes, slots, refreshed, examined, candidates, prioritized] =
+        WORK.each_ref().map(|v| v.swap(0, Relaxed));
+    // Individual counters can straddle a reporting boundary.
+    if passes | slots | refreshed | examined | candidates | prioritized != 0 {
+        tracing::info!(passes, slots, refreshed, examined, candidates, prioritized, "mip compaction work");
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Caller {
@@ -135,7 +149,7 @@ fn prepare(caller: Caller) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let Some(order) = candidates(&MIPS, &sparse.ids, caller) else {
+    let Some(mut order) = candidates(&MIPS, &sparse.ids, caller) else {
         return;
     };
     #[cfg(feature = "replay")]
@@ -145,6 +159,10 @@ fn prepare(caller: Caller) {
     static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
     let limits = Limits::for_pass(caller, sparse.pressure);
+    let prioritized = prioritize(&mut order, &sparse.occupied, limits, |g| {
+        single_plane_subresources(g.hosted.desc()).and_then(|_| g.hosted.bytes())
+    });
+    WORK[5].fetch_add(prioritized as u64, Relaxed);
     let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
         let Some(old) = source.made() else {
             return Ok(Attempt::Skip);
@@ -184,7 +202,7 @@ struct Group {
     rank: usize,
     hosted: Arc<Hosted>,
     name: Option<Name>,
-    handles: Vec<Member>,
+    handles: SmallVec<[Member; 1]>,
 }
 
 struct Member {
@@ -200,6 +218,37 @@ struct Placement {
     destination: Arc<Hosted>,
     count: u32,
     bytes: u64,
+}
+
+// Move complete sources first. Copying the last movable texture off a
+// pinned heap still costs bandwidth, but cannot free that heap yet. Keep
+// partial sources in the queue and honor the refusal cursor afterwards.
+// Occupancy can race allocations, so this must only affect ordering.
+fn prioritize(
+    order: &mut [Group],
+    occupied: &[u64; COMPACT_HEAPS],
+    limits: Limits,
+    bytes: impl Fn(&Group) -> Option<u64>,
+) -> usize {
+    let mut movable = [(0u64, 0usize); COMPACT_HEAPS];
+    for g in order.iter() {
+        if let Some(n) = bytes(g) {
+            let entry = &mut movable[g.rank];
+            entry.0 = entry.0.saturating_add(n);
+            entry.1 += 1;
+        }
+    }
+    let complete = |rank: usize| {
+        let (size, count) = movable[rank];
+        size > 0 && size == occupied[rank] && size <= limits.max_bytes && count <= limits.max_textures
+    };
+    // Preserve the original sparse rank and deterministic handle order
+    // within both classes. Do no extra sorting for an already ordered pass.
+    if order.windows(2).any(|w| !complete(w[0].rank) && complete(w[1].rank)) {
+        order.sort_unstable_by_key(|g| (!complete(g.rank), g.rank, g.handles.first().map(|m| m.handle)));
+        return order.iter().take_while(|g| complete(g.rank)).count();
+    }
+    0
 }
 
 fn movable(r: &Record, hosted: &Arc<Hosted>) -> bool {
@@ -247,16 +296,17 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
     let m = guard.as_ref()?;
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else {
+    let index = m.store.sources.get(&m.slots)?;
+    let (slots, refreshed) = (m.slots.len(), index.refreshed);
+    let mut examined = 0;
+    for (at, slot_id) in index.members(sparse) {
+        examined += 1;
+        let slot = &m.slots[slot_id as usize];
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        if hosted.heap() != sparse[at] {
             continue;
-        };
-        let Some((_, _, hosted)) = r.shown.as_ref() else {
-            continue;
-        };
-        let Some(at) = rank(hosted.heap()) else {
-            continue;
-        };
+        }
         let key = Arc::as_ptr(hosted);
         if !movable(r, hosted) {
             blocked.insert(key);
@@ -266,25 +316,34 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
             rank: at,
             hosted: hosted.clone(),
             name: r.shown_name,
-            handles: Vec::new(),
+            handles: SmallVec::new(),
         });
         if group.name != r.shown_name {
             blocked.insert(key);
         }
         group.handles.push(Member {
-            handle: handle_of(index as u32, slot.generation),
+            handle: handle_of(slot_id, slot.generation),
             next_change: r.next_change,
             row_epoch: r.loaded.as_ref().map(|l| l.row_epoch),
         });
     }
+    drop(index);
     let mut order: Vec<_> = groups
         .into_iter()
         .filter(|(key, group)| !blocked.contains(key) && users_all_shown(&m.store, group))
         .map(|(_, group)| group)
         .collect();
     drop(guard);
+    for (counter, value) in WORK.iter().zip([1, slots, refreshed, examined, order.len()]) {
+        counter.fetch_add(value as u64, Relaxed);
+    }
     // Keep the continuation after a full refusal budget stable even
     // though the map groups aliases in arbitrary iteration order.
+    // Swap removal in the index can change enumeration order. Restore the
+    // original slot order for aliases and a stable order between groups.
+    for group in &mut order {
+        group.handles.sort_unstable_by_key(|m| parts(m.handle).map(|p| p.0));
+    }
     order.sort_unstable_by_key(|group| (group.rank, group.handles[0].handle));
     Some(order)
 }
@@ -584,6 +643,7 @@ fn publish(
             std::mem::take(&mut ops),
         );
         r.shown = Some((first, shape, new.clone()));
+        m.store.sources.replaced(member.handle);
     }
     if let Some(name) = g.name {
         m.store
@@ -603,6 +663,7 @@ mod refusal_tests {
             ids: ids.to_vec(),
             page: 0,
             revisions: [1; COMPACT_HEAPS],
+            occupied: [0; COMPACT_HEAPS],
             pressure: Pressure::default(),
         }
     }
@@ -612,8 +673,32 @@ mod refusal_tests {
             rank,
             hosted: hosted.clone(),
             name: None,
-            handles: Vec::new(),
+            handles: SmallVec::new(),
         }).collect()
+    }
+
+    #[test]
+    fn choose_a_releasable_heap_before_copying_a_pinned_one() {
+        let sources = [10, 20, 30, 40, 50, 60].map(Hosted::for_compaction_test);
+        let mut order = groups(&sources);
+        order[2].rank = 1;
+        order[5].rank = 4;
+        let mut occupied = [0; COMPACT_HEAPS];
+        // Rank 0 is pinned, rank 1 has two movable textures, rank 3
+        // lacks destination space, rank 4 has one unsupported texture.
+        occupied[..5].copy_from_slice(&[3, 4, 0, 0, 4]);
+        let limits = Limits { max_textures: 2, max_bytes: 4, deadline: None };
+        let bytes = |g: &Group| (g.hosted.heap() != 60).then_some(2);
+        assert_eq!(prioritize(&mut order, &occupied, limits, bytes), 2);
+        assert_eq!(order.iter().map(|g| g.rank).collect::<Vec<_>>(), [1, 1, 0, 3, 4, 4]);
+        let placed = place_limited(order, limits, |_| Attempt::Placed(Hosted::for_compaction_test(9), 1, 2));
+        assert_eq!(placed.iter().map(|p| p.bytes).sum::<u64>(), 4);
+        assert!(placed.iter().all(|p| p.source.rank == 1));
+        let mut order = groups(&sources);
+        order[2].rank = 1;
+        order[5].rank = 4;
+        assert_eq!(prioritize(&mut order, &occupied, Limits { max_textures: 1, ..limits }, bytes), 0);
+        assert_eq!(order[0].rank, 0);
     }
 
     #[test]

@@ -161,10 +161,29 @@ impl<B> Staging<B> {
     /// Submission `number` takes one piece of `arena`. Only the highest
     /// submission's completion, with no waiting pieces, permits a rewind.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// All cuts in a coalesced copy belong to the same arena and fence.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
+            debug_assert!(pieces > 0 && pieces <= usage.waiting);
+            usage.waiting = usage.waiting.saturating_sub(pieces);
             usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
+    /// Shards can stop receiving large writes after loading. Don't pin a
+    /// 16 MiB current arena per dormant shard forever. Start the usual idle
+    /// timer only after every cut is submitted and its fence is complete.
+    /// An intervening append clears the timer. The next trim takes ownership
+    /// of the expired slot so the caller releases it outside the shard lock.
+    pub(crate) fn expire_shard_current(&mut self, finished: u64, now: u64) {
+        if let Some(i) = self.current
+            && self.arenas[i].as_mut().unwrap().usage.expired(finished, now)
+        {
+            self.current = None;
         }
     }
 
@@ -348,6 +367,32 @@ mod tests {
             used: ARENA - left,
             usage: Usage { waiting, sent_in, idle_since: None },
         })
+    }
+
+    #[test]
+    fn dormant_shard_waits_for_every_cut_and_restarts_idle_clock_after_writes() {
+        let mut s = Staging {
+            arenas: vec![arena(0, 128, 6, 0)],
+            current: Some(0),
+            name: "shard test",
+            made: |_, _| {},
+        };
+        s.taken_many(Some(0), 15, 5);
+        s.expire_shard_current(15, 0);
+        s.expire_shard_current(15, IDLE_MS);
+        assert_eq!(s.current, Some(0));
+        s.taken(Some(0), 18);
+        s.expire_shard_current(17, 2 * IDLE_MS);
+        s.expire_shard_current(18, 3 * IDLE_MS);
+        assert_eq!(s.current, Some(0));
+        s.arenas[0].as_mut().unwrap().append(16);
+        s.taken(Some(0), 19);
+        s.expire_shard_current(19, 4 * IDLE_MS);
+        assert!(s.trim(19, 4 * IDLE_MS).is_empty());
+        s.expire_shard_current(19, 5 * IDLE_MS);
+        assert_eq!(s.trim(19, 5 * IDLE_MS), [0]);
+        assert!(s.current.is_none() && s.arenas.is_empty());
+        assert!(!s.has_room(16));
     }
 
     #[test]

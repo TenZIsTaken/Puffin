@@ -17,6 +17,7 @@ fn open_volume() -> u64 {
         issued: false,
         done: BTreeSet::new(),
         name: None,
+        checked_at: 0,
         found: false,
         found_hashes: None,
         hashes: Hashes::new(),

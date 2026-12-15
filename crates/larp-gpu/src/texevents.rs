@@ -152,6 +152,9 @@ pub(crate) struct Shape {
     /// The host texture's description (the title's from `base` on).
     desc: [u32; 14],
     footprints: OnceLock<Option<Footprints>>,
+    /// Independently packed upload pieces for mip handles. The contiguous
+    /// footprints above do not carry individual sizes or unpadded row bytes.
+    pub(crate) mip_footprints: crate::mips::MipFootprints,
 }
 
 /// The uploaded subresources as the host lays them out for a copy (offsets
@@ -399,6 +402,7 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
+        mip_footprints: Default::default(),
         layout,
     })
 }

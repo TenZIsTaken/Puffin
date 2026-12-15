@@ -826,7 +826,10 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     let mut released = try_trim_owner(&FEED, |f| trim(&mut f.staging));
     for shard in shards() {
-        released += try_trim_owner(shard, |s| trim(&mut s.staging));
+        released += try_trim_owner(shard, |s| {
+            s.staging.expire_shard_current(finished, now);
+            trim(&mut s.staging)
+        });
     }
     released += try_trim_owner(&SUBMIT_COALESCE, |sc| trim(&mut sc.staging));
     if released != 0 {
@@ -1840,8 +1843,8 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 ..
             } = &mut **guard;
             if !queued.is_empty() {
-                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
-                feed_queued.extend(queued.drain(..));
+                take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena, n| staging.taken_many(arena, number, n));
+                feed_queued.append(queued);
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
                 }
@@ -1850,7 +1853,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                sc.writes.append(pending_small);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -3489,18 +3492,15 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
+/// Account for all the original cuts once per merged copy under the shard lock.
 fn take_queued_pieces<T>(
     queued: &[T],
     mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
+    mut on_taken: impl FnMut(Option<usize>, u32),
 ) {
     for q in queued {
         let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
-        }
+        on_taken(arena, pieces);
     }
 }
 
@@ -3537,7 +3537,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, n| guard.staging.taken_many(arena, number, n));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
@@ -4453,7 +4453,7 @@ mod tests {
     #[test]
     fn staging_taken_decremented_once_per_coalesced_cut() {
         // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
-        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
+        // (-1 waiting per cut) across 2 arenas plus standalone (`arena: None`) cuts,
         // exercising the exact `take_queued_pieces` drain helper used by `send`.
         struct Entry {
             arena: Option<usize>,
@@ -4521,13 +4521,13 @@ mod tests {
         take_queued_pieces(
             &queued,
             |e| (e.arena, e.pieces),
-            |arena| match arena {
+            |arena, n| match arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    assert!(waiting[i] >= n, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= n;
+                    taken_per_arena[i] += n;
                 }
-                None => taken_none += 1,
+                None => taken_none += n,
             },
         );
         assert_eq!(waiting, [0, 0]);

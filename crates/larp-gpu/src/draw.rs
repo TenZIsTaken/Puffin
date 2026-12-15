@@ -692,7 +692,7 @@ pub(crate) struct State {
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
-    upload_blocks: Vec<UploadBlock>,
+    upload_blocks: UploadBlocks,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -1638,6 +1638,101 @@ struct UploadBlock {
     /// The upload buffer, offset and GPU address, made at the first bind
     /// and again after a cut. The buffer is also used by draw capture.
     copy: Option<(ID3D12Resource, u64, u64)>,
+}
+
+impl UploadBlock {
+    /// Make one deferred copy for every view of this block. After a cut
+    /// the next host list fills a new copy, using the same address index.
+    fn uploaded(&mut self, list: &HostList) -> Option<&(ID3D12Resource, u64, u64)> {
+        if self.copy.is_none() {
+            let (buffer, offset, gpu, to) = list.scratch_view(self.len)?;
+            list.defer_fill(to, self.start as *const u8, self.len as usize, crate::host::StepFrom::FillUpload);
+            self.copy = Some((buffer.to_owned(), offset, gpu));
+        }
+        self.copy.as_ref()
+    }
+
+    /// Offset, GPU address and remaining bytes at an address in this block.
+    fn view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
+        let into = address - self.start;
+        let left = self.len - into;
+        let (_, offset, gpu) = self.uploaded(list)?;
+        #[cfg(feature = "diagnostics")]
+        {
+            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
+            UPLOAD_VIEWS[1].fetch_add(left, Ordering::Relaxed);
+        }
+        Some((offset + into, gpu + into, left))
+    }
+}
+
+/// The ordinary and deferred list allocators each retain one allocation
+/// per nonempty upload until reset. Ranges therefore cannot overlap.
+/// Small lists need no index. A list with many uploads (e.g. geometry
+/// records for BVH builds) uses one predecessor lookup per root view.
+#[derive(Default)]
+struct UploadBlocks {
+    blocks: Vec<UploadBlock>,
+    // Built only on the first nontrivial probe, then extended as the
+    // list grows. Indices survive both vector growth and host-list cuts.
+    index: std::sync::OnceLock<std::collections::BTreeMap<u64, usize>>,
+    low: u64,
+    high: u64,
+}
+
+impl UploadBlocks {
+    const LINEAR: usize = 32;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn reuse(&mut self) {
+        use crate::host::Reuse;
+        self.blocks.reuse();
+        self.index.take();
+        self.high = 0;
+    }
+
+    fn push(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let i = self.blocks.len();
+        self.low = if i == 0 { start } else { self.low.min(start) };
+        self.high = self.high.max(start + len);
+        if let Some(index) = self.index.get_mut() {
+            index.insert(start, i);
+        }
+        self.blocks.push(UploadBlock { start, len, copy: None });
+    }
+
+    #[inline]
+    fn locate(&self, address: u64) -> Option<usize> {
+        if address >= self.high || address < self.low {
+            return None;
+        }
+        let contains = |block: &UploadBlock| address.wrapping_sub(block.start) < block.len;
+        if self.blocks.len() <= Self::LINEAR {
+            return self.blocks.iter().rposition(contains);
+        }
+        // Geometry data is often bound immediately after allocation.
+        if self.blocks.last().is_some_and(contains) {
+            return Some(self.blocks.len() - 1);
+        }
+        let index = self.index.get_or_init(|| {
+            self.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect()
+        });
+        let (_, &i) = index.range(..=address).next_back()?;
+        contains(&self.blocks[i]).then_some(i)
+    }
+
+    #[inline]
+    fn at_mut(&mut self, address: u64) -> Option<&mut UploadBlock> {
+        let i = self.locate(address)?;
+        self.blocks.get_mut(i)
+    }
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -3369,14 +3464,14 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
 /// shortcut: found again here, not taken from the list's slot.
 fn view_bias(
     roots: &[Root],
-    blocks: &[UploadBlock],
+    blocks: &UploadBlocks,
     slot: u8,
     bias_of: impl FnOnce(u64) -> Lookup<u32>,
 ) -> Result<u32, UploadUnavailable> {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return Ok(0);
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.locate(address).is_some() {
         return Ok((address & 15) as u32);
     }
     Ok(bias_of(address)?.unwrap_or(0))
@@ -3428,52 +3523,93 @@ enum Arg {
     Constants,
 }
 
-const HAD_INLINE_WORDS: usize = 32;
-
-/// One root parameter's argument as the host list has it.
+/// Most parameters are views and tables. Keep their cache lines compact:
+/// one signature's constants together fit in 64 DWORDs (checked by
+/// pipeline::host), so they share one allocation at each bind point.
+#[derive(Default)]
 struct Had {
-    /// 0 while not known, else the [`Arg`].
-    kind: u8,
-    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
-    inline_len: u8,
-    /// A view's address or a table's handle.
     value: u64,
-    /// Inline block of constants (covers all normal `<= 32` dword root constant
-    /// parameters without a heap pointer chase).
-    inline: [u32; HAD_INLINE_WORDS],
-    /// Overflow storage for unusually large root constant blocks (`> 32` dwords).
-    overflow: Vec<u32>,
+    generation: u32,
+    /// Zero while unknown, otherwise the discriminant of Arg.
+    kind: u8,
+    first: u8,
+    len: u8,
 }
 
-impl Default for Had {
-    fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
-    }
+#[derive(Default)]
+struct RootArgs {
+    generation: u32,
+    params: Vec<Had>,
+    words: Vec<u32>,
 }
 
-impl Had {
-    #[inline]
-    fn words(&self) -> &[u32] {
-        let n = usize::from(self.inline_len);
-        if n <= HAD_INLINE_WORDS { &self.inline[..n] } else { &self.overflow }
-    }
-
-    #[inline]
-    fn words_mut(&mut self) -> &mut [u32] {
-        let n = usize::from(self.inline_len);
-        if n <= HAD_INLINE_WORDS { &mut self.inline[..n] } else { &mut self.overflow }
-    }
-
-    #[inline]
-    fn set_words(&mut self, values: &[u32]) {
-        if values.len() <= HAD_INLINE_WORDS {
-            self.inline[..values.len()].copy_from_slice(values);
-            self.inline_len = values.len() as u8;
-        } else {
-            self.inline_len = u8::MAX;
-            self.overflow.clear();
-            self.overflow.extend_from_slice(values);
+impl RootArgs {
+    fn begin(&mut self) {
+        self.words.clear();
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            // Never match a slot from an earlier trip through the counter.
+            self.params.clear();
         }
+    }
+
+    #[inline]
+    fn at(&mut self, param: u32) -> (&mut Had, &mut Vec<u32>) {
+        let i = param as usize;
+        if i >= self.params.len() {
+            self.params.resize_with(i + 1, Had::default);
+        }
+        let slot = &mut self.params[i];
+        if slot.generation != self.generation {
+            slot.generation = self.generation;
+            slot.kind = 0;
+            slot.first = 0;
+            slot.len = 0;
+        }
+        (slot, &mut self.words)
+    }
+
+    #[inline]
+    fn change(&mut self, param: u32, kind: Arg, value: u64) -> bool {
+        let (had, _) = self.at(param);
+        if (had.kind, had.value) == (kind as u8, value) {
+            return false;
+        }
+        (had.kind, had.value) = (kind as u8, value);
+        true
+    }
+
+    /// Allocate once per constant parameter in this signature. A partial
+    /// write (forget) invalidates the contents, but keeps the range so
+    /// repeated split dispatches cannot grow the backing vector.
+    #[inline]
+    fn changed_words(&mut self, param: u32, values: &[u32]) -> Option<std::ops::Range<usize>> {
+        let (had, words) = self.at(param);
+        let mut range = 0..values.len();
+        if usize::from(had.len) != values.len() {
+            // Conservatively resend if the caller ever exceeds the budget.
+            if words.len() + values.len() > larp_shader::emit::ROOT_SIGNATURE_DWORDS as usize {
+                had.kind = 0;
+                return Some(range);
+            }
+            had.first = words.len() as u8;
+            had.len = values.len() as u8;
+            words.extend_from_slice(values);
+        } else {
+            let start = usize::from(had.first);
+            let prev = &mut words[start..start + values.len()];
+            if had.kind == Arg::Constants as u8 {
+                let lo = prev.iter().zip(values).position(|(a, b)| a != b)?;
+                let mut hi = values.len();
+                while hi > lo + 1 && prev[hi - 1] == values[hi - 1] {
+                    hi -= 1;
+                }
+                range = lo..hi;
+            }
+            prev[range.clone()].copy_from_slice(&values[range.clone()]);
+        }
+        had.kind = Arg::Constants as u8;
+        Some(range)
     }
 }
 
@@ -3494,29 +3630,20 @@ impl Had {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
-    had: [Vec<Had>; 2],
+    args: [RootArgs; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        self.args[usize::from(compute)].begin();
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
+        if let Some(h) = self.args[usize::from(compute)].params.get_mut(param as usize) {
             h.kind = 0;
         }
-    }
-
-    #[inline]
-    fn at(&mut self, compute: bool, param: u32) -> &mut Had {
-        let had = &mut self.had[usize::from(compute)];
-        if had.len() <= param as usize {
-            had.resize_with(param as usize + 1, Had::default);
-        }
-        &mut had[param as usize]
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -3530,12 +3657,10 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        if !self.args[usize::from(compute)].change(param, kind, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -3563,48 +3688,101 @@ impl Sent {
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 {
-            let prev = had.words();
-            if prev.len() == values.len() {
-                let mut lo = 0usize;
-                while lo < values.len() && prev[lo] == values[lo] {
-                    lo += 1;
-                }
-                if lo == values.len() {
-                    add(N::RootConstantsSame, 1);
-                    return;
-                }
-                let mut hi = values.len() - 1;
-                while hi > lo && prev[hi] == values[hi] {
-                    hi -= 1;
-                }
-                let span = (hi - lo + 1) as u32;
-                had.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
-                add(N::RootConstants, 1);
-                let l = &list.list;
-                // SAFETY: the caller's; `lo..=hi` lies within `values`.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    }
-                }
-                return;
-            }
-        }
-        had.kind = Arg::Constants as u8;
-        had.set_words(values);
+        let Some(range) = self.args[usize::from(compute)].changed_words(param, values) else {
+            add(N::RootConstantsSame, 1);
+            return;
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let offset = range.start as u32;
+        let changed = &values[range];
+        let (l, count) = (&list.list, changed.len() as u32);
+        // SAFETY: the caller's; changed is a subslice of the parameter.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_argument_tests {
+    use super::{Arg, Had, Sent};
+
+    #[test]
+    fn signature_changes_only_invalidate_their_bind_point() {
+        assert!(std::mem::size_of::<Had>() <= 16);
+        let mut sent = Sent::default();
+        for args in &mut sent.args {
+            assert!(args.change(15, Arg::Srv, 0));
+            assert!(!args.change(15, Arg::Srv, 0));
+            assert!(args.change(15, Arg::Table, 0));
+            assert!(args.change(15, Arg::Table, 1));
+            assert!(args.words.is_empty());
+            assert_eq!(args.changed_words(3, &[10, 20]), Some(0..2));
+        }
+        sent.begin(false);
+        assert!(!sent.args[1].change(15, Arg::Table, 1));
+        assert_eq!(sent.args[1].changed_words(3, &[10, 20]), None);
+        assert!(sent.args[0].change(15, Arg::Table, 1));
+        assert_eq!(sent.args[0].changed_words(3, &[10, 20]), Some(0..2));
+        sent.args[0].generation = u32::MAX;
+        sent.begin(false);
+        assert!(sent.args[0].params.is_empty());
+        assert!(sent.args[0].change(15, Arg::Table, 1));
+    }
+
+    #[test]
+    fn shared_constants_track_ranges_and_reuse_forgotten_blocks() {
+        let mut sent = Sent::default();
+        sent.begin(true);
+        let first = [7; 40];
+        let mut second = [8; 24];
+        assert_eq!(sent.args[1].changed_words(1, &first), Some(0..40));
+        assert_eq!(sent.args[1].changed_words(0, &second), Some(0..24));
+        second[2] = 4;
+        second[17] = 0;
+        assert_eq!(sent.args[1].changed_words(0, &second), Some(2..18));
+        assert_eq!(sent.args[1].changed_words(0, &second), None);
+        for _ in 0..10 {
+            sent.forget(true, 1);
+            assert_eq!(sent.args[1].changed_words(1, &first), Some(0..40));
+            assert_eq!(sent.args[1].changed_words(1, &first), None);
+            assert_eq!(sent.args[1].changed_words(0, &second), None);
+            assert_eq!(sent.args[1].words.len(), 64);
+        }
+        sent.begin(true);
+        assert_eq!(sent.args[1].changed_words(0, &first), Some(0..40));
+        assert_eq!(sent.args[1].changed_words(1, &second), Some(0..24));
+        assert_eq!(sent.args[1].changed_words(0, &first), None);
+    }
+
+    #[test]
+    fn constant_ranges_match_the_result_of_full_writes() {
+        let mut sent = Sent::default();
+        let mut expected = [[0u32; 16]; 4];
+        let mut bound = expected;
+        for step in 0..512 {
+            let param = step * 7 % 4;
+            let data = &mut expected[param];
+            data[(step / 4) % 16] = step as u32;
+            if step % 5 == 0 {
+                data[15] = step as u32;
+            }
+            if step % 29 == 0 {
+                sent.begin(false);
+                bound.fill([u32::MAX; 16]);
+            }
+            if step % 13 == 0 {
+                sent.forget(false, param as u32);
+                bound[param][0] = u32::MAX;
+            }
+            let range = sent.args[0].changed_words(param as u32, data).unwrap();
+            bound[param][range.clone()].copy_from_slice(&data[range]);
+            assert_eq!(&bound[param], data);
+            assert_eq!(sent.args[0].changed_words(param as u32, data), None);
         }
     }
 }
@@ -3957,68 +4135,19 @@ impl State {
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
-        if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
-        }
+        self.upload_blocks.push(at, len);
     }
 
-    /// Whether `address` lies in a block the list handed out.
-    fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
+        self.upload_blocks.at_mut(address)?.view(list, address)
     }
 
-    /// For a root view at `address` inside a block the list handed out:
-    /// the address's offset and GPU address in the host list's upload
-    /// memory. The list fills the bytes at submission, once per block.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (_, offset, gpu) = block.copy.as_ref()?;
-        let into = address - block.start;
-        #[cfg(feature = "diagnostics")]
-        {
-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
-            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
-        }
-        Some((offset + into, gpu + into))
-    }
-
-    /// Same as [`Self::upload_view`], also returning how many bytes remain in
-    /// the upload block starting at `address`.
-    fn upload_view_left(&mut self, list: &HostList, address: u64) -> Option<(u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (_, offset, gpu) = block.copy.as_ref()?;
-        let into = address - block.start;
-        let left = block.len - into;
-        #[cfg(feature = "diagnostics")]
-        {
-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
-            UPLOAD_VIEWS[1].fetch_add(left, Ordering::Relaxed);
-        }
-        Some((offset + into, gpu + into, left))
-    }
-
-    /// Same as [`Self::upload_view_left`], returning `(buffer, offset, left)` so
-    /// a raw SRV descriptor can be created directly over the upload block.
+    /// The buffer, offset and remaining bytes for a raw SRV descriptor.
     fn upload_view_resource(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
-            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
-        }
-        let (buffer, offset, _) = block.copy.as_ref()?;
+        let block = self.upload_blocks.at_mut(address)?;
         let into = address - block.start;
         let left = block.len - into;
+        let (buffer, offset, _) = block.uploaded(list)?;
         Some((buffer.clone(), offset + into, left))
     }
 
@@ -4501,7 +4630,7 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.place_slab.clear();
-        for block in &mut self.upload_blocks {
+        for block in &mut self.upload_blocks.blocks {
             block.copy = None;
         }
         self.mark_replay_needed(false);
@@ -5430,7 +5559,7 @@ impl State {
                     let block = (!self.upload_blocks.is_empty())
                         .then(|| self.upload_view(list, address))
                         .flatten()
-                        .map(|(_, gpu)| gpu)
+                        .map(|(_, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = match block {
                         Some(gpu) => gpu,
@@ -5609,8 +5738,8 @@ impl State {
         if crate::shadow::in_null_page(address) {
             return Ok(None);
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((offset, gpu)) = self.upload_view(list, address) else {
+        let (gpu, offset) = if let Some(block) = self.upload_blocks.at_mut(address) {
+            let Some((offset, gpu, _)) = block.view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return Ok(None);
@@ -6386,10 +6515,7 @@ impl State {
                     notes.push(format!("{name} {address:#x}: a null address (a buffer of zeros)"));
                     continue;
                 }
-                let block = self
-                    .upload_blocks
-                    .iter()
-                    .find(|b| b.start <= address && address - b.start < b.len);
+                let block = self.upload_blocks.locate(address).map(|i| &self.upload_blocks.blocks[i]);
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.
@@ -7381,7 +7507,7 @@ impl State {
         }
         // Upload block handed out by this list (if 256-byte aligned).
         if !self.upload_blocks.is_empty()
-            && let Some((_, gpu)) = self.upload_view(list, address)
+            && let Some((_, gpu, _)) = self.upload_view(list, address)
             && gpu % 256 == 0
         {
             self.cbv_gpu_cache.insert((address, size), gpu);
@@ -7571,8 +7697,7 @@ impl State {
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
             && address.is_multiple_of(4)
-            && self.in_upload_block(address)
-            && let Some((offset, gpu, block_left)) = self.upload_view_left(list, address)
+            && let Some((offset, gpu, block_left)) = self.upload_view(list, address)
         {
             let view_len = u64::from(len);
             let bias = (offset & 15) as u32;
@@ -8125,7 +8250,6 @@ impl State {
                 && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
                 && len > 0
                 && address.is_multiple_of(4)
-                && self.in_upload_block(address)
                 && let Some((buf, offset, block_left)) = self.upload_view_resource(list, address)
             {
                 let bias = (offset & 15) as u32;
@@ -11815,12 +11939,51 @@ mod tests {
     }
 
     #[test]
-    fn upload_refusal_does_not_supply_zero_bias() {
+    fn upload_index_matches_scan_across_growth_gaps_and_reset() {
+        let mut blocks = UploadBlocks::default();
+        for i in 0..97 {
+            // Out-of-order disjoint blocks with gaps and adjoining edges.
+            let slot = (i * 31) % 97;
+            blocks.push(0x10000 + slot * 256, if slot % 2 == 0 { 256 } else { 128 });
+            if i == 50 {
+                // The newest allocation and addresses outside the range
+                // can be resolved without constructing the index.
+                assert!(blocks.locate(0).is_none());
+                assert!(blocks.locate(u64::MAX).is_none());
+                assert_eq!(blocks.locate(0x10000 + slot * 256 + 3), Some(50));
+                assert!(blocks.index.get().is_none());
+            }
+            if i >= 50 || i < 32 {
+                for j in 0..97 {
+                    for offset in [0, 1, 127, 128, 255] {
+                        let address = 0x10000 + j * 256 + offset;
+                        let expected = blocks.blocks.iter().position(|b| b.start <= address && address - b.start < b.len);
+                        assert_eq!(blocks.locate(address), expected);
+                    }
+                }
+            }
+        }
+        assert!(blocks.index.get().is_some());
+        blocks.reuse();
+        assert!(blocks.index.get().is_none());
+        blocks.push(0x10000, 0);
+        assert!(blocks.is_empty());
+        assert!(blocks.locate(0x10000).is_none());
+        blocks.push(0x20000, 16);
+        assert_eq!(blocks.at_mut(0x2000f).unwrap().start, 0x20000);
+        assert_eq!(blocks.locate(0x20010), None);
         let roots = [Root::View(0x20004, 0)];
-        assert!(view_bias(&roots, &[], 0, |_| Err(UploadUnavailable)).is_err());
-        assert_eq!(view_bias(&roots, &[], 0, |_| Ok(None)).unwrap(), 0);
-        assert_eq!(view_bias(&roots, &[], 0, |_| Ok(Some(4))).unwrap(), 4);
-        assert_eq!(view_bias(&roots, &[], 1, |_| panic!("unset view")).unwrap(), 0);
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| panic!("upload")).unwrap(), 4);
+    }
+
+    #[test]
+    fn upload_refusal_does_not_supply_zero_bias() {
+        let blocks = UploadBlocks::default();
+        let roots = [Root::View(0x20004, 0)];
+        assert!(view_bias(&roots, &blocks, 0, |_| Err(UploadUnavailable)).is_err());
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| Ok(None)).unwrap(), 0);
+        assert_eq!(view_bias(&roots, &blocks, 0, |_| Ok(Some(4))).unwrap(), 4);
+        assert_eq!(view_bias(&roots, &blocks, 1, |_| panic!("unset view")).unwrap(), 0);
     }
 
     #[test]

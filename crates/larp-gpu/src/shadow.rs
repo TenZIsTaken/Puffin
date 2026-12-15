@@ -4125,12 +4125,11 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
-    opened: u64,
+struct Kept<T = std::rc::Rc<Arc<Shadow>>> {
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: T,
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -4168,9 +4167,48 @@ impl Found {
 /// Answers a thread keeps at a time.
 const KEPT: usize = 16;
 
+// A table write invalidates every answer together. Test the generation
+// once per lookup rather than once per entry and again on each miss.
+struct Answers<T> {
+    opened: u64,
+    entries: Vec<Kept<T>>,
+    next: usize,
+}
+
+impl<T> Answers<T> {
+    const fn new() -> Self {
+        Self { opened: 0, entries: Vec::new(), next: 0 }
+    }
+
+    fn refresh(&mut self, opened: u64) {
+        if self.opened != opened {
+            self.entries.clear();
+            self.next = 0;
+            self.opened = opened;
+        }
+    }
+
+    #[inline]
+    fn find(&mut self, opened: u64, address: u64, end: u64) -> Option<&Kept<T>> {
+        self.refresh(opened);
+        self.entries.iter().find(|k| k.from <= address && address < k.until && end <= k.end)
+    }
+
+    fn insert(&mut self, opened: u64, answer: Kept<T>) {
+        // A writer could have run between the miss and taking BUFFERS.read().
+        self.refresh(opened);
+        if self.entries.len() < KEPT {
+            self.entries.push(answer);
+        } else {
+            self.entries[self.next] = answer;
+            self.next = (self.next + 1) % KEPT;
+        }
+    }
+}
+
 thread_local! {
-    /// The thread's kept answers and the place of the next one.
-    static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    static KEPT_ANSWERS: std::cell::RefCell<Answers<std::rc::Rc<Arc<Shadow>>>> =
+        const { std::cell::RefCell::new(Answers::new()) };
 }
 
 /// Asks for the fed heap answered by a kept answer, and by the table
@@ -4198,43 +4236,12 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does. Checks slot 0 first so the hottest answer hits in O(1).
+/// Read one generation for the entire thread-local cache, also releasing
+/// expired copies before taking the shared buffer table lock.
 #[inline]
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+fn kept<R>(address: u64, end: u64, f: impl FnOnce(&Kept) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
-    })
-}
-
-/// Same as [`kept`], returning the full valid span `(from, until, end)` alongside the copy.
-#[inline]
-fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
-    })
-}
-
-/// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
-fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
-        } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
-        }
-    });
+    KEPT_ANSWERS.with_borrow_mut(|answers| answers.find(opened, address, end).map(f))
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -4882,46 +4889,16 @@ pub(crate) fn try_find_with_span(
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    if let Some(hit) = kept_with_span(address, end) {
+    if let Some(hit) = kept(address, end, |k| (Arc::clone(&k.copy), k.from, k.until, k.end)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(hit));
     }
-    // Fast read-lock lookup returning the full valid span when already materialized.
-    {
-        let map = buffers();
-        if let Some((_, entry, from)) = holding_entry(&map, address, end) {
-            if let Some(shadow) = &entry.shadow {
-                if entry.object.is_none() {
-                    let until = next_start_above(&map, address);
-                    if shadow.fed {
-                        #[cfg(feature = "diagnostics")]
-                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                        keep(Kept {
-                            opened: OPENED.load(Ordering::Acquire),
-                            from,
-                            until,
-                            end: entry.end,
-                            copy: std::rc::Rc::new(shadow.clone()),
-                        });
-                    }
-                    note_small(shadow);
-                    return Ok(Some((shadow.clone(), from, until, entry.end)));
-                }
-                if let Some(object) = &entry.object && object.in_class() {
-                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
-                }
-            }
-        }
-    }
-    // Cold path: materialize shadow or resolve loose window (exact-only span).
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
-    Ok(lookup(address, len, end)?.map(|s| (s, address, address.saturating_add(1), end)))
+    // A materialized non-object buffer can widen this exact-only answer
+    // in the same table walk that resolves it. Loose windows, newly made
+    // copies and reclassifiable objects must stay exact.
+    let mut span = (address, address + 1, end);
+    Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (s, span.0, span.1, span.2)))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -4947,20 +4924,12 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
     }
     // The fed heap, asked about by the thread before, the table as it was
     // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    if let Some(copy) = kept(address, end, |k| k.copy.clone()) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Found::Kept(copy)));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
-    Ok(lookup(address, len, end)?.map(Found::Shared))
+    Ok(lookup(address, len, end, None)?.map(Found::Shared))
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5381,7 +5350,12 @@ pub(crate) mod first_upload_tests;
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
+fn lookup(
+    address: u64,
+    len: u64,
+    end: u64,
+    span: Option<&mut (u64, u64, u64)>,
+) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5399,17 +5373,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
                 // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                if entry.object.is_none() && (shadow.fed || span.is_some()) {
                     let until = next_start_above(&map, address);
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        let answer = Kept { from, until, end: entry.end, copy: std::rc::Rc::new(shadow.clone()) };
+                        let opened = OPENED.load(Ordering::Acquire);
+                        KEPT_ANSWERS.with_borrow_mut(|answers| answers.insert(opened, answer));
+                    }
+                    if let Some(span) = span {
+                        *span = (from, until, entry.end);
+                    }
+                    note_small(shadow);
+                    return Ok(Some(shadow.clone()));
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
@@ -6883,6 +6860,37 @@ mod taken_memory_tests {
         assert_eq!(made_count.load(Ordering::Relaxed), 1);
         assert_eq!(published.load(Ordering::Relaxed), 1);
         assert_eq!(windows.read().unwrap()[&key].load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn kept_answers_expire_together_on_lookup_or_insertion() {
+        let mut answers = Answers::new();
+        let entry = |copy| Kept { from: 5, until: 10, end: 20, copy };
+        answers.insert(1, entry(1));
+        assert!(answers.find(1, 4, 5).is_none());
+        assert!(answers.find(1, 10, 11).is_none());
+        assert!(answers.find(1, 9, 21).is_none());
+        assert_eq!(answers.find(1, 5, 20).unwrap().copy, 1);
+        assert!(answers.find(2, 5, 20).is_none());
+        assert!(answers.entries.is_empty());
+        answers.insert(2, entry(2));
+        answers.insert(3, entry(3));
+        assert_eq!(answers.find(3, 9, 20).unwrap().copy, 3);
+        assert_eq!(answers.entries.len(), 1);
+    }
+
+    #[test]
+    fn kept_answers_evict_oldest_and_restart_after_change() {
+        let mut answers = Answers::new();
+        for i in 0..KEPT as u64 + 3 {
+            answers.insert(7, Kept { from: i, until: i + 1, end: i + 1, copy: i });
+        }
+        for i in 0..KEPT as u64 + 3 {
+            assert_eq!(answers.find(7, i, i + 1).map(|k| k.copy), (i >= 3).then_some(i));
+        }
+        answers.refresh(8);
+        assert_eq!(answers.next, 0);
+        assert_eq!(answers.entries.len(), 0);
     }
 
     #[test]

@@ -539,6 +539,35 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // The free-space total also includes streamed textures. Only a fully
+    // empty buffer heap is a candidate for release without moving resources.
+    // Sampling the allocator is optional if another thread is using it.
+    if let Some([buffers, fixed]) = crate::heaps::card_space() {
+        tracing::info!(
+            buffer_heaps = buffers.heaps,
+            buffer_grows = buffers.grows,
+            buffer_free_kib = buffers.free >> 10,
+            buffer_empty_kib = buffers.empty >> 10,
+            buffer_largest_kib = buffers.largest >> 10,
+            tile_heaps = fixed.heaps,
+            tile_grows = fixed.grows,
+            tile_free_kib = fixed.free >> 10,
+            tile_empty_kib = fixed.empty >> 10,
+            tile_largest_kib = fixed.largest >> 10,
+            "card buffer heap space"
+        );
+    }
+    let [owned, uploaded, shared] = crate::ownedslab::class_usage();
+    tracing::info!(
+        owned_live_kib = owned[0] >> 10,
+        slab_grows = crate::ownedslab::device_grows(),
+        owned_capacity_kib = owned[1] >> 10,
+        uploaded_live_kib = uploaded[0] >> 10,
+        uploaded_capacity_kib = uploaded[1] >> 10,
+        shared_live_kib = shared[0] >> 10,
+        shared_capacity_kib = shared[1] >> 10,
+        "buffer slab usage"
+    );
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -596,8 +625,14 @@ pub fn texture_drop_status() -> String {
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    growth_fits(f, bytes, || crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look)))
+}
+
+/// Growth since the sample can only reduce headroom. Avoid D3D12MA's
+/// GetBudget (which can refresh DXGI statistics) on every streamed
+/// placement when even the sampled headroom cannot fit a new block.
+fn growth_fits(f: Figures, bytes: u64, grown: impl FnOnce() -> u64) -> bool {
+    f.target().checked_sub(f.used).and_then(|room| room.checked_sub(bytes)).is_some_and(|left| grown() <= left)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -790,6 +825,22 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn heap_growth_skips_allocator_queries_only_when_the_sample_already_rules_it_out() {
+        let block = 32 << 20;
+        let mut f = Figures { budget: 5 * GIB, system: 6 * GIB, used: 0 };
+        for used in [f.target() - block + 1, f.target(), f.budget, u64::MAX] {
+            f.used = used;
+            assert!(!growth_fits(f, block, || panic!("unnecessary allocator query")));
+        }
+        f.used = f.target() - block;
+        assert!(growth_fits(f, block, || 0));
+        assert!(!growth_fits(f, block, || 1));
+        f.used -= block;
+        assert!(growth_fits(f, block, || block));
+        assert!(!growth_fits(f, block, || block + 1));
+    }
 
     #[test]
     fn budget_window_pairs_each_use_with_its_effective_budget_and_resets_after_reporting() {

@@ -475,6 +475,7 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
 struct SparseStats {
     UINT64 pooled, taken, page;
     UINT64 revisions[64]; // one per returned heap, up to mips::COMPACT_HEAPS
+    UINT64 evacuable[64]; // occupied bytes, or zero if fuller heaps lack aggregate space
 };
 static thread_local SparseStats last_sparse;
 extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64* page, UINT64* revisions, UINT64 count) noexcept {
@@ -484,6 +485,12 @@ extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64*
     *page = last_sparse.page;
     std::copy_n(last_sparse.revisions, count, revisions);
     return TRUE;
+}
+
+// A priority hint only. The destination still needs an actual contiguous
+// allocation and a fresh density check in relocate().
+extern "C" void larp_d3d12ma_sparse_occupancy(UINT64* occupied, UINT64 count) noexcept {
+    if (count <= 64) std::copy_n(last_sparse.evacuable, count, occupied);
 }
 
 struct PoolSpace {
@@ -553,7 +560,10 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
         }
         for (UINT64 i = last_sparse.page * cap; i < found.size() && *count < cap; ++i) {
             const auto& c = found[i];
-            if (*count < 64) last_sparse.revisions[*count] = pools[c.pool].revision;
+            if (*count < 64) {
+                last_sparse.revisions[*count] = pools[c.pool].revision;
+                if (c.taken <= pools[c.pool].elsewhere) last_sparse.evacuable[*count] = c.taken;
+            }
             sparse[(*count)++] = c.heap;
         }
         return S_OK;

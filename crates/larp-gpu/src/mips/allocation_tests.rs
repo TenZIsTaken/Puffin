@@ -77,6 +77,7 @@ fn fresh(r: &mut Record, new: (u32, u32)) -> Arc<Hosted> {
         issued: true,
         done: (first..new.1).map(|level| (level, 0)).collect(),
         name: Some(Name { first, ..BASE }),
+        checked_at: 0,
         found: false,
         found_hashes: None,
         hashes: Hashes::new(),
@@ -94,6 +95,78 @@ fn fail_allocation(store: &mut Store, r: &mut Record) {
         panic!("published a texture whose allocation failed")
     });
     assert!(r.changes.is_empty());
+}
+
+#[test]
+fn racing_completions_share_one_texture_without_a_second_retained_copy() {
+    let mut store = Store::default();
+    let mut first = texture_2d();
+    let mut second = texture_2d();
+    let levels = levels_of(&first);
+    let canonical = fresh(&mut first, (BASE.first, levels));
+    let private = fresh(&mut second, (BASE.first, levels));
+    advance_with(&mut store, HANDLE, &mut first, |_, _, _, _, _, _| {});
+    // The second handle was opened before the first one published. An
+    // upload that already captured its private destination keeps it.
+    let mut shows = 0;
+    advance_with(&mut store, HANDLE + 1, &mut second, |_, _, _, _, h, ops| {
+        assert!(ops.is_empty());
+        assert!(Arc::ptr_eq(&canonical, &h));
+        assert!(!Arc::ptr_eq(&private, &h));
+        shows += 1;
+    });
+    assert_eq!(shows, 1);
+    assert_eq!(store.by_name[&BASE].users, 2);
+    assert_eq!(Arc::strong_count(&private), 1);
+    assert!(second.shown_whole);
+    assert_eq!(second.shown_name, Some(BASE));
+    let_go(&mut store, &first);
+    assert_eq!(store.by_name[&BASE].users, 1);
+    let_go(&mut store, &second);
+    assert!(store.by_name.is_empty());
+}
+
+#[test]
+fn late_store_hold_blocks_compaction_and_cancellation_releases_it_once() {
+    let mut store = Store::default();
+    let mut r = texture_2d();
+    fresh(&mut r, (2, 7));
+    let c = &mut r.changes[0];
+    c.issued = false;
+    c.done.clear();
+    let other = Hosted::for_compaction_test(0);
+    assert!(!c.late_hit(&store, &r.key));
+    assert!(store.enter(BASE, r.key, &other, None));
+    assert!(c.late_hit(&store, &r.key));
+    assert!(c.adopt(&mut store, &r.key, r.range.texinfo));
+    assert!(c.found && Arc::ptr_eq(c.hosted.as_ref().unwrap(), &other));
+    assert!(!c.adopt(&mut store, &r.key, r.range.texinfo));
+    assert_eq!(store.by_name[&BASE].users, 2);
+    let_go(&mut store, &r);
+    assert_eq!(store.by_name[&BASE].users, 1);
+}
+
+#[test]
+fn late_probe_revalidates_content_description_lifetime_and_allocation() {
+    for race in 0..5 {
+        let mut store = Store::default();
+        let mut r = texture_2d();
+        let private = fresh(&mut r, (2, 7));
+        let other = Hosted::for_compaction_test(0);
+        assert!(store.enter(BASE, r.key, &other, None));
+        let c = &mut r.changes[0];
+        assert!(c.late_hit(&store, &r.key));
+        match race {
+            0 => store.release(BASE, &other),
+            1 => other.failed_for_test(),
+            2 => store.by_name.get_mut(&BASE).unwrap().key[4] += 1,
+            3 => c.name = None,
+            _ => c.name = Some(Name { index: 7, ..BASE }),
+        }
+        assert!(!c.adopt(&mut store, &r.key, r.range.texinfo));
+        assert!(!c.found && Arc::ptr_eq(c.hosted.as_ref().unwrap(), &private));
+        assert!(store.by_name.values().all(|s| s.users == 1));
+    }
 }
 
 #[test]

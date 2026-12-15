@@ -30,8 +30,9 @@
 //! byte before it is read too. Those two never move and lie in small card
 //! heaps of their own ([`Kind::CardTilesFixed`], [`FIXED_TILE_HEAP`]).
 //!
-//! **Heaps go back.** A piece is taken from the fullest heap that has room
-//! for it, so that pieces gather in few heaps and the others empty. A heap
+//! **Heaps go back.** Card allocations favor fragmented heaps when
+//! they fit. Ties and PC allocations favor fuller heaps
+//! so that the others can empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
@@ -210,22 +211,116 @@ impl Kind {
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<T = ID3D12Heap> {
+    heap: T,
     /// Its size ([`heap_size_of`] its kind).
     size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Exact largest span. Reject unsuitable heaps without walking their
+    /// free maps while the lock shared by all buffer kinds is held.
+    largest: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
-impl Heap {
+impl<T> Heap<T> {
+    fn new(heap: T, size: u64, len: u64, empty_since: Option<u64>) -> Self {
+        let free_bytes = size - len;
+        let mut free = BTreeMap::new();
+        if free_bytes > 0 {
+            free.insert(len, free_bytes);
+        }
+        Self { heap, size, free, free_bytes, largest: free_bytes, empty_since }
+    }
+
     fn empty(&self) -> bool {
         self.free_bytes == self.size
     }
+
+    fn put(&mut self, mut at: u64, mut len: u64) {
+        self.free_bytes += len;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            len += n;
+        }
+        if let Some(n) = self.free.remove(&(at + len)) {
+            len += n;
+        }
+        self.free.insert(at, len);
+        self.largest = self.largest.max(len);
+    }
+}
+
+/// Prefer fragmented card heaps while their holes still fit. Beyond a
+/// quarter of a heap, pack by fullness to avoid churning through nearly
+/// empty heaps. Group tiny buffers (often persistent) on lightly used
+/// active heaps, so they pin fewer of the busier heaps as those drain.
+/// Keep the empty spare last. PC heaps retain their old first fit.
+fn reserve<T>(heaps: &mut [Option<Heap<T>>], len: u64, card: bool) -> Option<(usize, u64)> {
+    let (i, h) = heaps
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, h)| Some((i, h.as_mut()?)))
+        .filter(|(_, h)| h.largest >= len)
+        .min_by_key(|(_, h)| {
+            let tiny = len <= h.size / 128 && !h.empty() && h.size - h.free_bytes < h.size / 8;
+            (if !card || tiny { 0 } else { h.largest.min(h.size / 4) }, h.free_bytes)
+        })?;
+    let mut fits = h.free.iter().filter(|&(_, &n)| n >= len);
+    let (&at, &n) = if card && h.largest > len && h.free.len() > 1 {
+        fits.min_by_key(|&(_, &n)| n)
+    } else {
+        fits.next()
+    }?;
+    h.free.remove(&at);
+    if n > len {
+        h.free.insert(at + len, n - len);
+    }
+    h.free_bytes -= len;
+    if n == h.largest {
+        h.largest = if h.free.len() <= 1 { h.free_bytes } else { h.free.values().copied().max().unwrap_or(0) };
+    }
+    h.empty_since = None;
+    Some((i, at))
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct CardSpace {
+    pub heaps: usize,
+    pub grows: u64,
+    /// Bytes available, including entirely empty heaps.
+    pub free: u64,
+    pub empty: u64,
+    pub largest: u64,
+}
+
+fn space<T>(heaps: &[Option<Heap<T>>]) -> CardSpace {
+    let mut s = CardSpace::default();
+    for h in heaps.iter().flatten() {
+        s.heaps += 1;
+        s.free += h.free_bytes;
+        if h.empty() {
+            s.empty += h.size;
+        }
+        s.largest = s.largest.max(h.largest);
+    }
+    s
+}
+
+/// For periodic budget summaries only. Never wait on an allocator or
+/// walk its free ranges. Excludes driver releases pending on the reaper.
+pub(crate) fn card_space() -> Option<[CardSpace; 2]> {
+    let pools = POOLS.try_lock().ok()?;
+    Some(CARD_KINDS.map(|kind| {
+        let pool = &pools[kind as usize];
+        CardSpace { grows: pool.grows, ..space(&pool.heaps) }
+    }))
 }
 
 #[derive(Default)]
@@ -233,6 +328,8 @@ struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
     growth: Growth,
+    /// Successful heap creations, including replacements in reused slots.
+    grows: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -264,7 +361,8 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; KINDS]);
+static POOLS: Mutex<[Pool; KINDS]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready, grows: 0 } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -508,9 +606,7 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
-/// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
-/// has room.
+/// offset. A heap is made only when [`reserve`] finds no room.
 ///
 /// `POOLS` protects the table only: the heap is made outside the pool lock, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
@@ -526,25 +622,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            h.empty_since = None;
+        if let Some((i, at)) = reserve(&mut pool.heaps, len, kind.on_card()) {
+            let h = pool.heaps[i].as_ref().expect("reserved in a live heap");
             let result = (h.heap.clone(), i, at);
             // Trigger background upload refill for any allocation size so small
             // command-list scratch chunks cannot drain the pool to zero and hit
@@ -596,7 +675,9 @@ fn heap_name(kind: Kind, size: u64) -> String {
 // heap must never blacklist normal allocations.
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let size = heap_size_of(kind);
-    let free_bytes = size.checked_sub(len)?;
+    if len > size {
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -637,11 +718,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || heap_name(kind, size));
-    let mut free = BTreeMap::new();
-    if free_bytes > 0 {
-        free.insert(len, free_bytes);
-    }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap::new(heap.clone(), size, len, (len == 0).then(crate::host::now_ms));
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     // A sweep may have run while a speculative CreateHeap was in the driver.
@@ -653,6 +730,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
     }
+    pool.grows += 1;
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -685,25 +763,13 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.put(at, len);
         if !h.empty() {
             return;
         }
@@ -775,6 +841,9 @@ pub(crate) fn trim_idle_card_spare() {
         release(kind, spare);
     }
 }
+
+#[cfg(test)]
+mod placement_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1073,11 +1142,11 @@ mod tests {
 
     #[test]
     fn small_upload_allocations_still_trigger_proactive_refill_when_room_is_low() {
-        let empty = Pool { heaps: Vec::new(), growth: Growth::Ready };
+        let empty = Pool::default();
         assert!(should_prefill_upload(true, Kind::Upload, &empty));
         assert!(!should_prefill_upload(false, Kind::Upload, &empty));
         assert!(!should_prefill_upload(true, Kind::Card, &empty));
-        let cooling = Pool { heaps: Vec::new(), growth: Growth::RetryAfter(100) };
+        let cooling = Pool { growth: Growth::RetryAfter(100), ..Pool::default() };
         assert!(!should_prefill_upload(true, Kind::Upload, &cooling));
     }
 

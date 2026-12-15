@@ -208,7 +208,25 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
+### Low-memory Windows test
+
+On a portable NVIDIA installation with an existing draw history, try the following from the checkout. The script expects the runtime's own `data`, `cache`, `shader-replace`, `dlss` and `streamline` folders. It runs Series S directly and leaves launcher preferences alone.
+
+```powershell
+.\scripts\run-low-memory.ps1 'D:\Puffin\puffin.exe' -GameDir 'D:\Games\Title\game'
+```
+
+This opts into lazy compilation with early replay of previously drawn graphics pipelines, including exact quad variants. New scenes may still hitch. The profile uses DLSS Quality at 1080p, texture detail two levels down, a 30 FPS cap, frame generation off and a 1,280 MiB streaming category target. Lower targets can reduce distant detail. Add `-PipelinesOnly` to leave the picture settings and streaming target alone, or `-WhatIf` to check paths without starting the game.
+
+Compare the same route with the normal launcher. Each script run writes a timestamped `low-memory-*.log` beside the runtime. Check `pso_wait_ms` for direct pipeline waits and `at_budget_samples` in the card memory summaries for VRAM pressure. A nonzero `making` count alone does not establish that compilation delayed a frame.
+
 ## Diagnosing long frames
+
+See [Windows translation performance](docs/windows-translation.md) and the
+[Windows cost study](docs/windows-cost-study.md) for reproducible cache tests,
+per-session timing, and separate measurements of resident and committed memory.
+The [GPU memory and deferred command-list study](docs/windows-memory-and-lists.md)
+explains the heap, compaction and submission counters and includes hardware replay instructions.
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
@@ -229,6 +247,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
+| `LARP_LAZY_DRAWN_REPLAY=1` | In lazy mode, replay recorded draws during loading, before the title creates the corresponding pipelines. Requires a populated cache. |
+| `LARP_SHARE_STATES=0` | Disable sharing of identical graphics states created by the title on native Windows. Use for memory comparisons. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |

@@ -1088,7 +1088,7 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback, lean)?;
         }
-        let mut dxils: Vec<Option<Arc<[u8]>>> =
+        let mut dxils: smallvec::SmallVec<[Option<super::Dxil>; 2]> =
             stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
@@ -1107,7 +1107,7 @@ impl HostPipeline {
                         if linked != original.host {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
-                        dxils[0] = Some(Arc::from(bytes));
+                        dxils[0] = Some(bytes.into());
                         let (ps, _, masked) = stages[1];
                         let pixel = translation(ps, masked, fallback, lean)?;
                         if !pixel.replaced && !ps.container.is_empty() {
@@ -1117,7 +1117,7 @@ impl HostPipeline {
                             if compact != pixel.host {
                                 return refuse("linked pixel binding ABI changed", shaders);
                             }
-                            dxils[1] = Some(Arc::from(bytes));
+                            dxils[1] = Some(bytes.into());
                         }
                     }
                     Err(error) => {

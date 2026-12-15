@@ -39,7 +39,7 @@
 //! short), and the next append writes over it.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -139,7 +139,7 @@ pub(super) fn report_live_states() {
     }
     let key_bytes = index.key_bytes;
     drop(index);
-    tracing::info!(unique, shared, key_bytes, avoided_payload_bytes = saved, "Mac pipeline states: live stream sharing");
+    tracing::info!(unique, shared, key_bytes, avoided_payload_bytes = saved, "pipeline states: live stream sharing");
 }
 
 impl Record {
@@ -149,7 +149,13 @@ impl Record {
 
     pub(super) fn live_graphics(&self, graphics: GraphicsState) -> Arc<GraphicsState> {
         static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-            larp_core::host::on_macos() && std::env::var_os("LARP_MACOS_SHARE_STATES").is_none_or(|v| v != "0")
+            // Selective replay leaves most title-created states out of the
+            // replay index. Share those live states on native Windows too.
+            if larp_core::host::on_macos() {
+                std::env::var_os("LARP_MACOS_SHARE_STATES").is_none_or(|v| v != "0")
+            } else {
+                !larp_core::host::on_wine() && std::env::var_os("LARP_SHARE_STATES").is_none_or(|v| v != "0")
+            }
         });
         if *ENABLED {
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).intern(self, graphics)
@@ -928,6 +934,32 @@ pub(crate) struct Listed {
     state: Option<Rc<Stream>>,
 }
 
+/// Nearby shader permutations often use the same stream. During a history
+/// scan nothing else keeps its decoded layout and formatted description alive.
+/// Let the stream's existing weak reference find them for the next permutation.
+#[derive(Default)]
+pub(super) struct KeyScan(VecDeque<Arc<GraphicsState>>);
+
+impl KeyScan {
+    pub(super) fn key(&mut self, record: &Listed) -> String {
+        const RECENT: usize = 128;
+        if record.state.as_ref().is_none_or(|s| s.bytes.len() > 4096) {
+            return record.key();
+        }
+        let graphics = record.graphics();
+        let key = record_key(&record.shaders, graphics.as_deref());
+        if let Some(state) = graphics
+            && Arc::strong_count(&state) == 1
+        {
+            if self.0.len() == RECENT {
+                self.0.pop_front();
+            }
+            self.0.push_back(state);
+        }
+        key
+    }
+}
+
 #[cfg(test)]
 pub(super) fn replay_record(record: &Record) -> Listed {
     listed(&record.body(), &mut HashMap::new()).unwrap()
@@ -941,14 +973,15 @@ pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usiz
     if limit == 0 || drawn.is_empty() {
         return HashSet::new();
     }
+    let mut scan = KeyScan::default();
     let families: HashSet<_> = list.iter()
-        .filter(|r| r.shaders.iter().any(|(stage, _)| *stage == "pixel") && drawn.contains(&r.key()))
+        .filter(|r| r.shaders.iter().any(|(stage, _)| *stage == "pixel") && drawn.contains(&scan.key(r)))
         .map(|r| r.shaders.as_slice())
         .collect();
     let mut keys = HashSet::new();
     for record in list {
         if families.contains(record.shaders.as_slice()) {
-            let key = record.key();
+            let key = scan.key(record);
             if !drawn.contains(&key) && keys.insert(key) && keys.len() == limit {
                 break;
             }
@@ -1204,6 +1237,34 @@ mod stream_tests {
     }
 
     #[test]
+    #[ignore = "run alone with LARP_TEST_PSO_CACHE pointing at a populated pipelines directory"]
+    fn live_stream_sharing_preserves_cached_keys() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_PSO_CACHE").unwrap());
+        let file = std::fs::File::open(dir.join(FILE)).unwrap();
+        let mut index = LiveStates::default();
+        let mut live = Vec::new();
+        let mut avoided = 0usize;
+        let mut shared = 0usize;
+        let whole = read_records(BufReader::new(&file), TAG, |body| {
+            let (shaders, bytes) = header(body).unwrap();
+            let Some(bytes) = bytes else { return true };
+            let mut record = Record::new(true);
+            record.state = Some(bytes.to_vec());
+            let state = index.intern(&record, Stream::decode(bytes).unwrap());
+            assert_eq!(record_key(&shaders, Some(&state)), indexed_key(body).unwrap());
+            if Arc::strong_count(&state) > 1 {
+                shared += 1;
+                avoided += size_of::<GraphicsState>() + state.describe().len();
+            }
+            live.push(state);
+            true
+        }).unwrap();
+        assert_eq!(whole, file.metadata().unwrap().len());
+        assert!(!live.is_empty());
+        eprintln!("streams={} shared={shared} avoided_payload_bytes={avoided} key_bytes={}", live.len(), index.key_bytes);
+    }
+
+    #[test]
     fn live_stream_sharing_compares_float_bits_and_padding() {
         let mut index = LiveStates::default();
         let mut live = |bits: u32, padding: u32| {
@@ -1338,6 +1399,25 @@ mod stream_tests {
         let rebuilt = records[0].graphics().unwrap();
         let shaders = records[0].shaders.iter().map(|(stage, hash)| (*stage, hash.as_str()));
         assert_eq!(super::super::make::key_of(shaders, Some(&rebuilt)), key);
+    }
+
+    #[test]
+    fn history_scan_reuses_descriptions_only_during_the_scan() {
+        let mut file = TAG.to_vec();
+        for shader in 0..3 {
+            push(&mut file, shader, Some(&subobject(9, &42u32.to_le_bytes())));
+        }
+        push(&mut file, 3, None);
+        let (records, _) = parse(&file);
+        let mut scan = KeyScan::default();
+        assert_eq!(scan.key(&records[0]), records[0].key());
+        let weak = records[0].state.as_ref().unwrap().decoded.borrow().clone();
+        for record in &records[1..] {
+            assert_eq!(scan.key(record), record.key());
+        }
+        assert_eq!(weak.strong_count(), 1);
+        drop(scan);
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]

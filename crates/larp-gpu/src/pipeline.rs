@@ -119,14 +119,14 @@ fn shed_dxil_enabled() -> bool {
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
-fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+fn reload_dxil(container: &[u8], quad: bool) -> Option<Dxil> {
     let reloaded = if quad {
         crate::shader_cache::host_shader_quad_masked(container)
     } else {
         crate::shader_cache::host_shader(container)
     };
     match reloaded {
-        Ok(host) => Some(Arc::from(host.dxil)),
+        Ok(host) => Some(Dxil::from(host.dxil)),
         Err(e) => {
             tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
             None
@@ -141,6 +141,7 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
+    let began = std::time::Instant::now();
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -160,7 +161,7 @@ pub(crate) fn shed_dxil() {
         }
     }
     if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+        tracing::info!(count, elapsed_ms = began.elapsed().as_millis() as u64, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
 }
 /// The shared container for `bytes`.
@@ -200,6 +201,31 @@ fn owned_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -
     })
 }
 
+/// Share the existing byte allocation. Converting a Vec to an Arc slice
+/// would allocate the payload again to make room for the reference counts.
+/// Box the slice to give back excess capacity from a growing translator.
+#[derive(Clone)]
+pub(crate) struct Dxil(Arc<Code>);
+
+struct Code {
+    bytes: Box<[u8]>,
+    probing: AtomicBool,
+}
+
+impl From<Vec<u8>> for Dxil {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Code { bytes: bytes.into_boxed_slice(), probing: AtomicBool::new(false) }))
+    }
+}
+
+impl std::ops::Deref for Dxil {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
@@ -219,14 +245,14 @@ pub(crate) struct Translated {
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
-    dxil: Mutex<Option<Arc<[u8]>>>,
+    dxil: Mutex<Option<Dxil>>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
 impl Translated {
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {
-        let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut self.host.dxil));
+        let bytes = Dxil::from(std::mem::take(&mut self.host.dxil));
         let len = bytes.len() as u64;
         *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
         KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -257,22 +283,22 @@ impl Shader {
     }
 
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
-    pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
+    pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Dxil> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
-    pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
+    pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Dxil> {
         if lean {
             let t = self.unpromoted_translated(quad)?;
-            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
+            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         self.dxil_bytes(quad, fallback)
     }
-    fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+    fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Dxil>) -> Option<Dxil> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Some(Arc::clone(bytes));
+            return Some(bytes.clone());
         }
         if t.replaced || self.container.is_empty() {
             return None;
@@ -603,7 +629,26 @@ fn shed_slot(
     if t.replaced {
         return None;
     }
-    let held = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    // Queue drain, the progress thread and the render-phase fence may
+    // scan the same shaders concurrently. Claim a probe while the slot
+    // is still locked, then release it before any file access. Readers
+    // can still clone the code. A failed probe leaves it available for
+    // a subsequent sweep, including after a transient disk error.
+    struct Probe { bytes: Dxil }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.bytes.0.probing.store(false, Ordering::Release);
+        }
+    }
+    let claim = {
+        let guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = guard.as_ref()?;
+        if bytes.0.probing.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        Probe { bytes: bytes.clone() }
+    };
+    let held = &claim.bytes;
     if probe(container, quad).as_deref() != Some(&held[..]) {
         return None;
     }
@@ -676,7 +721,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
-    let dxil = Arc::from(std::mem::take(&mut host.dxil));
+    let dxil = Dxil::from(std::mem::take(&mut host.dxil));
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
@@ -1508,8 +1553,9 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     // Take the union of shaders from *uncovered* draws. A shared shader is
     // still useful if even one of its previously used pipelines is missing.
     let mut needed = std::collections::HashSet::new();
+    let mut scan = created::KeyScan::default();
     for item in created::list() {
-        let key = item.key();
+        let key = scan.key(&item);
         if !drawn.contains(&key) {
             continue;
         }
@@ -1711,7 +1757,9 @@ mod shed_tests {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
+        let original = t.host.dxil.as_ptr();
         t.store_dxil();
+        assert_eq!(original, t.dxil.lock().unwrap().as_ref().unwrap().as_ptr());
         assert!(t.host.dxil.is_empty());
         assert_eq!(t.dxil.lock().unwrap().as_deref(), Some(&[1u8, 2, 3, 4][..]));
         let after = kept();
@@ -1725,7 +1773,7 @@ mod shed_tests {
         let s = shader("pixel", b"fake-container-normal", Some(translated(vec![1, 2, 3, 4], false)), None);
         let reload = |_: &[u8], quad: bool| {
             assert!(!quad);
-            Some(Arc::from(&[1u8, 2, 3, 4][..]))
+            Some(Dxil::from(vec![1, 2, 3, 4]))
         };
         let probe = |_: &[u8], quad: bool| {
             assert!(!quad);
@@ -1739,7 +1787,7 @@ mod shed_tests {
         let q = shader("pixel", b"fake-container-quad", None, Some(translated(vec![5, 6, 7], false)));
         let reload_q = |_: &[u8], quad: bool| {
             assert!(quad);
-            Some(Arc::from(&[5u8, 6, 7][..]))
+            Some(Dxil::from(vec![5, 6, 7]))
         };
         let probe_q = |_: &[u8], quad: bool| {
             assert!(quad);
@@ -1769,6 +1817,112 @@ mod shed_tests {
     }
 
     #[test]
+    fn overlapping_sweeps_probe_once_and_do_not_block_readers() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"overlap", Some(translated(vec![1, 2], false)), None);
+        let start = std::sync::Barrier::new(2);
+        let resume = std::sync::Barrier::new(2);
+        let before = kept();
+        let reader = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| s.shed_dxil_if_safe_with(false, true, &|_, _| {
+                start.wait();
+                resume.wait();
+                Some(vec![1, 2])
+            }));
+            start.wait();
+            let duplicate = std::cell::Cell::new(false);
+            let second = s.shed_dxil_if_safe_with(false, true, &|_, _| {
+                duplicate.set(true);
+                None
+            });
+            let reader = s.dxil_bytes_with(false, false, &|_, _| None);
+            resume.wait();
+            assert_eq!(worker.join().unwrap(), Some(2));
+            assert_eq!(second, None);
+            assert!(!duplicate.get());
+            reader
+        });
+        assert_eq!(reader.as_deref(), Some(&[1, 2][..]));
+        let after = kept();
+        assert_eq!(before[2] - after[2], 1);
+        assert_eq!(before[3] - after[3], 2);
+    }
+
+    // Use the normal decoder, key construction and persistence check. Only
+    // read matching base variants, never translate or publish into this cache.
+    #[test]
+    #[ignore = "run alone with D3D12, LARP_TEST_PSO_CACHE and LARP_TEST_SHADER_CACHE"]
+    fn replay_overlapping_cache_probes() {
+        use crate::shader_cache::{cached_dxil, prepare_host_for_cache, use_shader_cache};
+        use std::{fs::File, io::BufReader, path::PathBuf, sync::atomic::AtomicUsize};
+
+        let _fixture = DXIL_FIXTURES.lock().unwrap();
+        let shaders = PathBuf::from(std::env::var_os("LARP_TEST_SHADER_CACHE").unwrap());
+        let pipelines = PathBuf::from(std::env::var_os("LARP_TEST_PSO_CACHE").unwrap());
+        assert!(shaders.is_dir());
+        prepare_host_for_cache().unwrap();
+        use_shader_cache(shaders);
+        let mut input = Vec::new();
+        let file = File::open(pipelines.join(created::SHADERS_FILE)).unwrap();
+        created::read_records_at(BufReader::new(file), created::SHADERS_TAG, |_, c| {
+            if let Some(dxil) = cached_dxil(c, false) {
+                input.push((c.clone(), dxil));
+            }
+            input.len() < 1024
+        }).unwrap();
+        assert!(!input.is_empty(), "no matching translations on this device");
+        let total = input.iter().map(|(_, d)| d.len() as u64).sum::<u64>();
+        let before = kept();
+        for trial in 0..5 {
+            for claim in [trial % 2 == 1, trial % 2 == 0] {
+                let slots: Vec<_> = input.iter().map(|(c, d)| {
+                    shader("pixel", c, Some(translated(d.clone(), false)), None)
+                }).collect();
+                let probes = AtomicUsize::new(0);
+                let bytes = AtomicUsize::new(0);
+                let probe = |c: &[u8], quad| {
+                    probes.fetch_add(1, Ordering::Relaxed);
+                    let dxil = cached_dxil(c, quad)?;
+                    bytes.fetch_add(dxil.len(), Ordering::Relaxed);
+                    Some(dxil)
+                };
+                let gate = std::sync::Barrier::new(3);
+                let sweep = || {
+                    gate.wait();
+                    slots.iter().filter_map(|s| {
+                        if claim {
+                            return s.shed_dxil_if_safe_with(false, true, &probe);
+                        }
+                        // Reference implementation before per-blob claims.
+                        let t = s.translated.get()?.as_ref()?;
+                        let held = t.dxil.lock().unwrap().clone()?;
+                        if probe(&s.container, false).as_deref() != Some(&held[..]) {
+                            return None;
+                        }
+                        take_dxil(t)
+                    }).sum::<u64>()
+                };
+                let start = std::time::Instant::now();
+                let freed = std::thread::scope(|scope| {
+                    let a = scope.spawn(sweep);
+                    let b = scope.spawn(sweep);
+                    sweep() + a.join().unwrap() + b.join().unwrap()
+                });
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let reads = probes.into_inner();
+                let decoded = bytes.into_inner();
+                println!("trial={trial} claim={claim} reads={reads} decoded={decoded} freed={freed} elapsed_ms={elapsed_ms:.2}");
+                assert_eq!(freed, total);
+                assert_eq!(&kept()[2..4], &before[2..4]);
+                if claim {
+                    assert_eq!(reads, slots.len());
+                    assert_eq!(decoded as u64, total);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn missing_disk_entries_keep_normal_quad_and_unreplaced_dxil() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let s = shader(
@@ -1778,7 +1932,7 @@ mod shed_tests {
             Some(translated(vec![2], false)),
         );
         let missing = |_: &[u8], _: bool| None;
-        let unexpected = |_: &[u8], _: bool| -> Option<Arc<[u8]>> {
+        let unexpected = |_: &[u8], _: bool| -> Option<Dxil> {
             panic!("resident bytes should avoid gameplay reload")
         };
         for (quad, expected) in [(false, 1u8), (true, 2)] {

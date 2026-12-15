@@ -8,8 +8,8 @@
 //! 2,320 (640 ms). Placing a buffer in a heap made already takes
 //! microseconds.
 //!
-//! A copy is placed at the next free offset of the heap made last, and a
-//! range is never placed twice: a heap is zeroed when it is made, so a copy
+//! Each class places copies at the next free offset of its last heap. A
+//! range is never placed twice. A heap is zeroed when it is made, so a copy
 //! starts with zeroed bytes, as a committed buffer did. When a copy does not
 //! fit, a new heap is made and the last one is let go here: each placed copy
 //! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
@@ -24,7 +24,9 @@
 //! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
-//! and the heap being filled; a committed buffer each kept the bytes alive.
+//! and the heaps being filled. Owned memory and uploaded buffer objects
+//! retire independently. Keeping them in separate heaps lets a burst of
+//! uploads retire without an unrelated owned buffer pinning each heap.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -66,6 +68,16 @@ static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
+static UPLOAD_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+impl Counts {
+    fn usage(&self) -> [u64; 2] {
+        [self.live.load(Relaxed), self.kept.load(Relaxed)]
+    }
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -116,15 +128,28 @@ fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
 struct Now<H> {
     heap: H,
     next: u64,
+    /// Live in this class just before this heap opened.
+    live_before: u64,
     book: Arc<Book>,
 }
 
-/// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
-/// tests).
-struct Slabs<H> {
+struct Frontier<H> {
     counts: &'static Counts,
-    capacity: u64,
     now: Option<Now<H>>,
+}
+
+/// One lock and growth budget for both kinds of device-local buffer.
+/// The separate CPU-visible heap family needs just one frontier.
+struct Slabs<H> {
+    capacity: u64,
+    primary: Frontier<H>,
+    uploads: Option<Frontier<H>>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Primary,
+    Upload,
 }
 
 /// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
@@ -132,31 +157,45 @@ struct Slabs<H> {
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
     gone: Option<H>,
+    idle: Option<H>,
 }
 
 impl<H: Clone> Slabs<H> {
     fn new(counts: &'static Counts, capacity: u64) -> Self {
-        Self { counts, capacity, now: None }
+        Self { capacity, primary: Frontier { counts, now: None }, uploads: None }
+    }
+
+    fn device(owned: &'static Counts, uploaded: &'static Counts, capacity: u64) -> Self {
+        Self {
+            uploads: Some(Frontier { counts: uploaded, now: None }),
+            ..Self::new(owned, capacity)
+        }
     }
 
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce(u64) -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
+        self.place_with_gone(Kind::Primary, size, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
-        let mut out = Placing { placed: None, gone: None };
+    fn place_with_gone(&mut self, kind: Kind, size: u64, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None, idle: None };
         if size == 0 || size > LARGEST {
             return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
-        let counts = self.counts;
-        let capacity = self.capacity;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes, capacity)
+        let (front, other) = match kind {
+            Kind::Primary => (&mut self.primary, self.uploads.as_mut()),
+            Kind::Upload => {
+                let Some(uploads) = self.uploads.as_mut() else { return out };
+                (uploads, Some(&mut self.primary))
+            }
+        };
+        let counts = front.counts;
+        if let Some(n) = front.now.as_mut()
+            && let Some((at, end)) = fit(n.next, bytes, n.book.capacity)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -169,8 +208,43 @@ impl<H: Clone> Slabs<H> {
         }
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
-        out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, capacity) {
+        let previous = front.now.as_ref().map(|n| (n.live_before, n.book.capacity));
+        out.gone = front.now.take().map(|n| n.heap);
+        let [live, kept] = counts.usage();
+        let [other_live, other_kept] = other.as_ref().map_or([0; 2], |o| o.counts.usage());
+        // Start small so two lightly used classes don't pin two full heaps.
+        // Complete the first 16 MiB in two steps (4 + 12), keeping the
+        // usual bulk path for dense loads. Once holes in a class
+        // exceed both the slack and a quarter of live bytes, smaller heaps
+        // bound what each isolated survivor can pin in future allocations.
+        let holes = kept.saturating_sub(live);
+        // A dense burst should quickly return to bulk growth even when
+        // older slabs are sparse. Older retirements only lower this estimate.
+        let dense = previous.is_some_and(|(before, cap)| live.saturating_sub(before) >= cap * 3 / 4);
+        let mut capacity = if other.is_none() || self.capacity != HEAP {
+            self.capacity
+        } else if (out.gone.is_none() && kept == 0) || (!dense && holes > SLACK.max(live / 4)) {
+            SMALL_HEAP
+        } else if kept == SMALL_HEAP {
+            HEAP - SMALL_HEAP
+        } else {
+            HEAP
+        };
+        let allowed = |cap, other_bytes| may_grow(live + other_live, kept + other_bytes, bytes, cap);
+        let mut other_bytes = other_kept;
+        if !allowed(capacity, other_bytes) && let Some(other) = other {
+            // A dormant class must not force one committed allocation per
+            // copy. Retire only a frontier with no placements, releasing the
+            // actual driver object outside the lock. Never reopen its ranges.
+            if other.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1) {
+                out.idle = other.now.take().map(|n| n.heap);
+                other_bytes = other.counts.kept.load(Relaxed);
+            }
+            if !allowed(capacity, other_bytes) {
+                capacity = capacity.min(SMALL_HEAP);
+            }
+        }
+        if !allowed(capacity, other_bytes) {
             return out;
         }
         let Some((at, end)) = fit(0, bytes, capacity) else { return out };
@@ -182,9 +256,10 @@ impl<H: Clone> Slabs<H> {
             book: book.clone(),
             bytes,
         };
-        self.now = Some(Now {
+        front.now = Some(Now {
             heap: heap.clone(),
             next: end,
+            live_before: live,
             book,
         });
         out.placed = Some((heap, at, placed));
@@ -199,13 +274,19 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: LazyLock<Mutex<Slabs<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Slabs::new(&COUNTS, *CAPACITY)));
+static SLABS: LazyLock<Mutex<Slabs<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Slabs::device(&COUNTS, &UPLOAD_COUNTS, *CAPACITY)));
 static SHARED: LazyLock<Mutex<Slabs<ID3D12Heap>>> = LazyLock::new(|| Mutex::new(Slabs::new(&SHARED_COUNTS, *CAPACITY)));
 
 /// Logical bytes of live placed copies and the slab capacity they retain.
 /// Other references (e.g. descriptors) may outlive this accounting.
 pub(crate) fn usage() -> [[u64; 2]; 2] {
-    [&COUNTS, &SHARED_COUNTS].map(|c| [c.live.load(Relaxed), c.kept.load(Relaxed)])
+    let [[live, kept], [upload_live, upload_kept], shared] = class_usage();
+    [[live + upload_live, kept + upload_kept], shared]
+}
+
+/// Live placed bytes and retained capacity for owned, uploaded and shared copies.
+pub(crate) fn class_usage() -> [[u64; 2]; 3] {
+    [&COUNTS, &UPLOAD_COUNTS, &SHARED_COUNTS].map(Counts::usage)
 }
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
@@ -216,11 +297,12 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), |capacity| make(false, capacity))
+    place_kind(&SLABS, Kind::Primary, size, enabled(), |capacity| make(false, capacity))
 }
 
-fn place_owned<H: Clone>(
+fn place_kind<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
+    kind: Kind,
     size: u64,
     enabled: bool,
     make: impl FnOnce(u64) -> Option<H>,
@@ -228,8 +310,8 @@ fn place_owned<H: Clone>(
     if !enabled {
         return None;
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
-    drop(out.gone);
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(kind, size, make);
+    drop((out.gone, out.idle));
     out.placed
 }
 
@@ -242,9 +324,9 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, |capacity| make(true, capacity))?
+        place_kind(&SHARED, Kind::Primary, size, true, |capacity| make(true, capacity))?
     } else {
-        place(size)?
+        place_kind(&SLABS, Kind::Upload, size, enabled(), |capacity| make(false, capacity))?
     };
     let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold(&buffer, &heap) {
@@ -270,9 +352,14 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
+static DEVICE_GROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn device_grows() -> u64 {
+    DEVICE_GROWS.load(Relaxed)
+}
+
 fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
-    let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: capacity,
         Properties: properties(shared),
@@ -289,12 +376,16 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         });
         return None;
     };
+    if !shared {
+        DEVICE_GROWS.fetch_add(1, Relaxed);
+    }
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
+    let [live, kept] = usage()[usize::from(shared)];
     tracing::debug!(
         shared,
-        live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + capacity) >> 20,
+        live_mb = live >> 20,
+        kept_mb = (kept + capacity) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -306,6 +397,160 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    fn place_owned<H: Clone>(
+        slabs: &Mutex<Slabs<H>>,
+        size: u64,
+        enabled: bool,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        place_kind(slabs, Kind::Primary, size, enabled, make)
+    }
+
+    #[test]
+    fn sparse_device_classes_start_small_and_do_not_reuse_spent_ranges() {
+        let (owned, uploads) = (counts(), counts());
+        let mut slabs = Slabs::device(owned, uploads, HEAP);
+        let a = slabs.place(1, |capacity| Some((1, capacity))).unwrap();
+        let b = slabs.place_with_gone(Kind::Upload, 1, |capacity| Some((2, capacity))).placed.unwrap();
+        assert_eq!((a.0, b.0), ((1, SMALL_HEAP), (2, SMALL_HEAP)));
+        assert_eq!((a.1, b.1), (0, 0));
+        drop(b);
+        assert_eq!(owned.usage(), [ALIGN, SMALL_HEAP]);
+        assert_eq!(uploads.usage(), [0, SMALL_HEAP]);
+        let c = slabs.place_with_gone(Kind::Upload, 1, |_| unreachable!()).placed.unwrap();
+        assert_eq!((c.0, c.1), ((2, SMALL_HEAP), ALIGN));
+        drop(slabs);
+        assert_eq!(uploads.usage(), [ALIGN, SMALL_HEAP]);
+        drop((a, c));
+        assert_eq!((owned.usage(), uploads.usage()), ([0, 0], [0, 0]));
+    }
+
+    #[test]
+    fn upload_and_owned_growth_share_one_slack_allowance() {
+        for kind in [Kind::Primary, Kind::Upload] {
+            let (owned, uploads) = (counts(), counts());
+            let mut slabs = Slabs::device(owned, uploads, HEAP);
+            let other = match kind {
+                Kind::Primary => uploads,
+                Kind::Upload => owned,
+            };
+            other.kept.store(SLACK, Relaxed);
+            assert!(slabs.place_with_gone(kind, ALIGN, |_| unreachable!()).placed.is_none());
+            other.kept.store(0, Relaxed);
+            assert!(slabs.place_with_gone(kind, ALIGN, Some).placed.is_some());
+        }
+    }
+
+    #[test]
+    fn dense_classes_complete_the_first_heap_size_then_use_bulk_heaps() {
+        let (owned, uploads) = (counts(), counts());
+        let mut slabs = Slabs::device(owned, uploads, HEAP);
+        let mut alive = Vec::new();
+        let mut made = Vec::new();
+        for n in 1..=32 {
+            for kind in [Kind::Primary, Kind::Upload] {
+                let p = slabs.place_with_gone(kind, LARGEST, |bytes| {
+                    made.push(bytes);
+                    Some(made.len())
+                });
+                alive.push(p.placed.unwrap());
+            }
+            let expected = match n {
+                1..=4 => SMALL_HEAP,
+                5..=16 => HEAP,
+                _ => 2 * HEAP,
+            };
+            for class in [owned, uploads] {
+                assert_eq!(class.usage(), [n * LARGEST, expected]);
+            }
+        }
+        assert_eq!(made, [SMALL_HEAP, SMALL_HEAP, HEAP - SMALL_HEAP, HEAP - SMALL_HEAP, HEAP, HEAP]);
+    }
+
+    #[test]
+    fn an_idle_or_pinned_second_frontier_does_not_force_per_copy_commits() {
+        for pinned in [false, true] {
+            let (owned, uploads) = (counts(), counts());
+            let mut slabs = Slabs::device(owned, uploads, HEAP);
+            let mut survivors = Vec::new();
+            for _ in 0..48 {
+                let copy = slabs.place(LARGEST, Some).unwrap();
+                if copy.1 == 0 {
+                    survivors.push(copy);
+                }
+            }
+            assert_eq!(owned.usage(), [4 * LARGEST, 3 * HEAP]);
+            let mut burst: Vec<_> = (0..17)
+                .map(|_| slabs.place_with_gone(Kind::Upload, LARGEST, Some).placed.unwrap()).collect();
+            let _pin = pinned.then(|| burst.pop().unwrap());
+            drop(burst);
+            assert_eq!(uploads.usage()[1], HEAP);
+            let next = slabs.place_with_gone(Kind::Primary, LARGEST, Some);
+            assert_eq!(next.idle, (!pinned).then_some(HEAP));
+            assert_eq!(next.placed.unwrap().0, if pinned { SMALL_HEAP } else { HEAP });
+            assert_eq!(uploads.usage()[1], if pinned { HEAP } else { 0 });
+        }
+    }
+
+    #[test]
+    fn sparse_survivors_reduce_only_the_fragmented_class_heap_size() {
+        let (owned, uploads) = (counts(), counts());
+        let mut slabs = Slabs::device(owned, uploads, HEAP);
+        // Other live copies can leave budget available even after a series
+        // of mostly dead upload heaps. A new upload must use a smaller heap.
+        let _live: Vec<_> = (0..80).map(|_| slabs.place(LARGEST, Some).unwrap()).collect();
+        let mut pinned = Vec::new();
+        for capacity in [SMALL_HEAP, HEAP - SMALL_HEAP, HEAP, HEAP, HEAP] {
+            let first = slabs.place_with_gone(Kind::Upload, LARGEST, Some).placed.unwrap();
+            assert_eq!((first.0, first.1), (capacity, 0));
+            pinned.push(first);
+            for _ in 1..capacity / LARGEST {
+                drop(slabs.place_with_gone(Kind::Upload, LARGEST, |_| unreachable!()).placed.unwrap());
+            }
+        }
+        // 64 MiB retained and 5 MiB live, still just below the cutoff.
+        let sixth = slabs.place_with_gone(Kind::Upload, LARGEST, Some).placed.unwrap();
+        assert_eq!(sixth.0, HEAP);
+        for _ in 1..HEAP / LARGEST {
+            drop(slabs.place_with_gone(Kind::Upload, LARGEST, |_| unreachable!()).placed.unwrap());
+        }
+        let compact = slabs.place_with_gone(Kind::Upload, LARGEST, Some).placed.unwrap();
+        assert_eq!((compact.0, compact.1), (SMALL_HEAP, 0));
+        assert_eq!(slabs.place(LARGEST, Some).unwrap().0, HEAP);
+        // The original survivors remain. Fill the rest of this new slab
+        // densely, then verify we do not stay on 4 MiB heaps indefinitely.
+        let _dense: Vec<_> = (1..SMALL_HEAP / LARGEST)
+            .map(|_| slabs.place_with_gone(Kind::Upload, LARGEST, |_| unreachable!()).placed.unwrap()).collect();
+        assert_eq!(slabs.place_with_gone(Kind::Upload, LARGEST, Some).placed.unwrap().0, HEAP);
+    }
+
+    #[test]
+    fn interleaved_owned_copies_do_not_pin_retired_upload_bursts() {
+        // Same size and lifetime trace against the original single cursor
+        // and the two classes. Count heap creations as well as retention.
+        let replay = |split| {
+            let (owned, uploads) = (counts(), counts());
+            let mut slabs = if split { Slabs::device(owned, uploads, HEAP) } else { Slabs::new(owned, HEAP) };
+            let mut made = 0;
+            let mut make = |_| {
+                made += 1;
+                Some(made)
+            };
+            let mut persistent: Vec<_> = (0..256).map(|_| slabs.place(LARGEST, &mut make).unwrap()).collect();
+            let kind = if split { Kind::Upload } else { Kind::Primary };
+            for _ in 0..20 {
+                persistent.push(slabs.place(LARGEST, &mut make).unwrap());
+                let burst: Vec<_> = (0..15).map(|_| slabs.place_with_gone(kind, LARGEST, &mut make).placed.unwrap()).collect();
+                drop(burst);
+            }
+            let [ol, ok] = owned.usage();
+            let [ul, uk] = uploads.usage();
+            ((ol + ul) >> 20, (ok + uk) >> 20, made)
+        };
+        assert_eq!(replay(false), (276, 576, 36));
+        assert_eq!(replay(true), (276, 304, 39));
     }
 
     #[test]
@@ -328,11 +573,11 @@ mod tests {
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
             drop(place_owned(&slabs, ALIGN, true, |_| Some(make())).unwrap());
-            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+            slabs.lock().unwrap().primary.now.as_mut().unwrap().next = HEAP;
             let next = place_owned(&slabs, ALIGN, true, |_| grow.then(make));
             assert_eq!(released.load(Relaxed), 1);
             assert_eq!(next.is_some(), grow);
-            assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
+            assert_eq!(slabs.lock().unwrap().primary.now.is_some(), grow);
             assert_eq!(c.kept.load(Relaxed), if grow { HEAP } else { 0 });
             assert_eq!(c.live.load(Relaxed), if grow { ALIGN } else { 0 });
         }
@@ -343,7 +588,7 @@ mod tests {
         let c = counts();
         let slabs = Mutex::new(Slabs::new(c, HEAP));
         let old = place_owned(&slabs, ALIGN, true, |_| Some(1)).unwrap();
-        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        slabs.lock().unwrap().primary.now.as_mut().unwrap().next = HEAP;
         assert!(place_owned(&slabs, ALIGN, true, |_| None).is_none());
         assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
         let new = place_owned(&slabs, ALIGN, true, |_| Some(2)).unwrap();
@@ -433,7 +678,7 @@ mod tests {
             assert_eq!(c.live.load(Relaxed), 0);
             // The heap placed in now is still kept.
             assert_eq!(c.kept.load(Relaxed), capacity);
-            slabs.now = None;
+            slabs.primary.now = None;
             assert_eq!(c.kept.load(Relaxed), 0);
         }
     }

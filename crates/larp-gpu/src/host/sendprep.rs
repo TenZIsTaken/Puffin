@@ -175,6 +175,22 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+impl Summary {
+    /// The refresh already overlaps a flight. Find aliases and collect their
+    /// writes in one scan. A write of this copy alone needs no title update.
+    fn refresh_writes(&mut self, by: &[(usize, usize, usize)], mine: usize, from: usize, to: usize) {
+        let before = self.writes.len();
+        for &(o, a, b) in by {
+            if o != mine && a < to && from < b {
+                self.writes.push((o, a.max(from), b.min(to)));
+            }
+        }
+        if self.writes.len() != before {
+            self.title_writes.push((from, to));
+        }
+    }
+}
+
 /// Resource keys only, collected across all title lists in the call.
 type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 
@@ -183,8 +199,8 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
 ) -> Summary {
@@ -217,14 +233,9 @@ fn summary(
                     s.reads.push((mine, from, to, K_REFRESH));
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
+                        && super::touches(w, from, to)
                     {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
+                        s.refresh_writes(by, mine, from, to);
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
@@ -254,14 +265,19 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, summaries: &[Summary]) {
+    fn take(&mut self, summaries: &[Summary], rest: &[Summary]) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
-        super::join_ranges(
-            &mut self.read,
-            summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
-        );
+        // Only later title writes query the prefix's reads. Candidate
+        // boundaries move forward, so once none remain, no subsequent
+        // check can need the omitted reads either.
+        if rest.iter().any(|s| !s.title_writes.is_empty()) {
+            super::join_ranges(
+                &mut self.read,
+                summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
+            );
+        }
     }
 }
 
@@ -359,15 +375,17 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let mut counts = Vec::with_capacity(lists.len());
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
+    let sums: Vec<Summary> = lists.iter().map(|&list| {
+        let mut count = 0;
+        let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
         let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
+        counts.push(count);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -419,7 +437,7 @@ fn cut_bounds_with(
         if weight < total >> remaining {
             continue;
         }
-        prefix.take(&sums[covered..j]);
+        prefix.take(&sums[covered..j], &sums[j..]);
         covered = j;
         match rest_reason(&prefix, &sums[j..]) {
             None => {
@@ -683,7 +701,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
+        p.take(&call.summaries[call.bounds[g]..end], rest);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
             .flat_map(|(s, r)| {
@@ -821,15 +839,66 @@ mod tests {
     }
 
     #[test]
+    fn null_lists_have_no_hosts_in_either_planning_pass() {
+        let lists = [std::ptr::null(); 2];
+        assert_eq!(quick_weight(&lists, 256), 0);
+        let plan = plan_with(&lists, 256);
+        assert_eq!(plan.cuts, Cuts::Fallback);
+        assert_eq!(plan.hosts, [0, 0]);
+    }
+
+    #[test]
+    fn refreshes_only_declare_the_intersections_of_other_owners() {
+        let mut s = Summary::default();
+        let by = [(0, 8, 12), (1, 10, 30), (2, 18, 24)];
+        s.refresh_writes(&by, 1, 10, 20);
+        assert_eq!(s.writes, [(0, 10, 12), (2, 18, 20)]);
+        assert_eq!(s.title_writes, [(10, 20)]);
+        s.refresh_writes(&by, 1, 12, 18);
+        assert_eq!(s.writes.len(), 2);
+        assert_eq!(s.title_writes.len(), 1);
+    }
+
+    #[test]
+    fn prefix_reads_are_only_indexed_while_a_later_title_write_can_need_them() {
+        let mut lists = std::array::from_fn::<_, 5, _>(|_| Summary::default());
+        lists[0].reads.push((1, 10, 30, K_REFRESH));
+        lists[1].reads.push((0, 50, 60, K_FILL));
+        lists[2].title_writes.push((29, 40));
+        lists[2].reads.push((0, 70, 80, K_HOST));
+        lists[3].writes.push((1, 90, 100));
+        lists[4].reads.push((2, 90, 100, K_REFRESH));
+        let mut prefix = Prefix::default();
+        for end in 1..lists.len() {
+            let rest = &lists[end..];
+            prefix.take(&lists[end - 1..end], rest);
+            let expected = match end {
+                1 | 2 => Some(CUT_TITLE_WRITE),
+                3 => None,
+                _ => Some(CUT_READ_REFRESH),
+            };
+            assert_eq!(rest_reason(&prefix, rest), expected);
+        }
+        assert_eq!(prefix.read, [(10, 30), (50, 60)]);
+        let mut read_free = Prefix::default();
+        read_free.take(&lists[..4], &lists[4..]);
+        assert_eq!(read_free.read.capacity(), 0);
+        assert_eq!(rest_reason(&read_free, &lists[4..]), Some(CUT_READ_REFRESH));
+    }
+
+    #[test]
     fn rejects_a_cut_with_a_dependency_in_either_direction() {
         let mut prefix = Prefix::default();
-        prefix.take(&[Summary {
-            reads: vec![(1, 10, 20, K_REFRESH)],
-            writes: vec![(1, 30, 40)],
-            ..Summary::default()
-        }]);
-        assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
+        prefix.take(
+            &[Summary {
+                reads: vec![(1, 10, 20, K_REFRESH)],
+                writes: vec![(1, 30, 40)],
+                ..Summary::default()
+            }],
+            std::slice::from_ref(&write),
+        );
+        assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));
         for (kind, reason) in [(K_REFRESH, CUT_READ_REFRESH), (K_FILL, CUT_READ_FILL), (K_HOST, CUT_READ_HOST), (K_COPY, CUT_READ_COPY)] {
             let read = Summary { reads: vec![(2, 35, 45, kind)], ..Summary::default() };
