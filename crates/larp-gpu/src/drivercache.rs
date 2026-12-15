@@ -18,6 +18,15 @@ pub(crate) fn pressure_check_pending() -> bool {
     PRESSURE_CHECK.load(Ordering::Relaxed)
 }
 
+// The startup queue has one non-renewable grace interval for drawn graphics.
+// Share only its deadline. Never wake the idle worker, acquire the queue lock
+// from it, or let a queue notification stand in for a fresh memory sample.
+static DRAWN_DEADLINE: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn drawn_preloads_blocked(deadline: Instant) {
+    DRAWN_DEADLINE.get_or_init(|| deadline);
+}
+
 // Only native NVIDIA automatic/pressure schedules publish a worker. A warm
 // startup can leave DXCache unmapped until the first in-world compilation.
 static WORKER: OnceLock<std::thread::Thread> = OnceLock::new();
@@ -136,16 +145,26 @@ fn wait_for_pressure(
     mut remaining: Duration,
     step: Duration,
     mut sleep: impl FnMut(Duration),
-    mut sample: impl FnMut() -> bool,
+    mut sample: impl FnMut(bool) -> bool,
+    mut drawn_blocked: impl FnMut() -> bool,
 ) -> bool {
     let mut low = false;
-    while remaining > step {
-        sleep(step);
-        remaining -= step;
-        let now = sample();
+    let mut delay = step;
+    while remaining > delay {
+        sleep(delay);
+        remaining -= delay;
+        let blocked = drawn_blocked();
+        // Keep the stricter drawn floor on the confirmation even if this
+        // thread was descheduled across the end of the grace interval.
+        let now = sample(blocked || delay < step);
         if low && now {
             return true;
         }
+        // Under heavy CPU load the idle thread can lose most of the grace
+        // before its first sample. Confirm at the queue's next poll cadence
+        // only while that grace is live. Charge the actual interval so an
+        // isolated dip cannot pull the regular scheduled look forward.
+        delay = if now && blocked { step.min(Duration::from_millis(100)) } else { step };
         low = now;
     }
     sleep(remaining);
@@ -313,19 +332,25 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             }
         };
         let early = if adaptive {
-            wait_for_pressure(every, step, &mut sleep, || {
-                if !crate::pipeline::recovering_preloads() {
-                    return false;
-                }
-                if trial {
-                    physical_pressure(
-                        crate::pipeline::avail_memory_headroom(),
-                        crate::pipeline::drawn_preload_floor(),
-                    )
-                } else {
-                    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
-                }
-            })
+            wait_for_pressure(
+                every,
+                step,
+                &mut sleep,
+                |checking_drawn| {
+                    if !crate::pipeline::recovering_preloads() {
+                        return false;
+                    }
+                    if trial || checking_drawn {
+                        physical_pressure(
+                            crate::pipeline::avail_memory_headroom(),
+                            crate::pipeline::drawn_preload_floor(),
+                        )
+                    } else {
+                        crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+                    }
+                },
+                || DRAWN_DEADLINE.get().is_some_and(|&end| Instant::now() < end),
+            )
         } else {
             sleep(every);
             false
@@ -705,7 +730,8 @@ mod tests {
             schedule.interval(),
             Duration::from_millis(500),
             |dt| elapsed += dt,
-            || physical_pressure(samples.next(), floor),
+            |_| physical_pressure(samples.next(), floor),
+            || false,
         ));
         assert_eq!(elapsed, Duration::from_millis(1500));
         assert!(!schedule.keep_waiting(3, true));
@@ -719,6 +745,52 @@ mod tests {
     }
 
     #[test]
+    fn drawn_grace_only_accelerates_confirmation_of_physical_pressure() {
+        // First sample follows delayed dispatch of the idle worker. These
+        // times count its sleeps, not time lost to higher-priority work.
+        let run = |samples: &[(u64, u64)], blocked| {
+            let mut elapsed = Duration::ZERO;
+            let mut samples = samples.iter().copied();
+            let early = wait_for_pressure(
+                Schedule::Automatic.interval(),
+                Duration::from_secs(1),
+                |dt| elapsed += dt,
+                |_| physical_pressure(samples.next(), Some(2048)),
+                || blocked,
+            );
+            (early, elapsed)
+        };
+        let low = (7242, 1828);
+        let recovered = (7095, 2758);
+        let commit_limited = (1749, 560);
+        assert_eq!(run(&[low, low], true), (true, Duration::from_millis(1100)));
+        assert_eq!(run(&[low, low], false), (true, Duration::from_secs(2)));
+        assert_eq!(run(&[low, recovered, low], true), (false, Duration::from_secs(60)));
+        assert_eq!(run(&[low, commit_limited, low], true), (false, Duration::from_secs(60)));
+        assert_eq!(run(&[commit_limited, commit_limited], true), (false, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn late_confirmation_retains_the_drawn_floor_without_extending_the_grace() {
+        let mut grace = [true, false, false].into_iter();
+        let mut samples = [true, false, true].into_iter();
+        let mut checks = Vec::new();
+        let mut sleeps = Vec::new();
+        assert!(!wait_for_pressure(
+            Duration::from_secs(4),
+            Duration::from_secs(1),
+            |dt| sleeps.push(dt.as_millis()),
+            |checking_drawn| {
+                checks.push(checking_drawn);
+                samples.next().unwrap_or(false)
+            },
+            || grace.next().unwrap_or(false),
+        ));
+        assert_eq!(checks, [true, true, false, false]);
+        assert_eq!(sleeps, [1000, 100, 1000, 1000, 900]);
+    }
+
+    #[test]
     fn first_check_advances_only_on_consecutive_physical_pressure() {
         use crate::pipeline::MemoryLimit::{Commit, Ram};
         let run = |samples: &[Option<crate::pipeline::MemoryLimit>]| {
@@ -728,7 +800,8 @@ mod tests {
                 Schedule::Automatic.interval(),
                 Duration::from_secs(1),
                 |dt| elapsed += dt,
-                || samples.next().flatten() == Some(Ram),
+                |_| samples.next().flatten() == Some(Ram),
+                || false,
             );
             (early, elapsed.as_secs())
         };

@@ -20,7 +20,8 @@ use crate::shadow::UploadUnavailable;
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
-    /// Required for every view heap. Sampler heaps have no view copies.
+    /// CPU copy sources for dynamic and staged views. Title descriptors
+    /// and samplers are written directly into the visible heap.
     shadow: Option<ViewShadow>,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -581,14 +582,23 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        // Bundle allocation assumes that a published view heap can copy every
-        // slot. Refuse it before registration if we cannot provide legal sources.
-        let shadow = ViewShadow::for_heap(sampler, step, || {
-            // SAFETY: same type and size as the visible heap, CPU-only.
+        // A view heap: [0, count) the title's, `title_null` null, the single
+        // slots, the staged views, null to the end.
+        let (dynamic, dynamic_base) = if sampler {
+            (0, count)
+        } else {
+            let end = if null == 0 { count } else { title_end(size) };
+            (SINGLES, end + 1)
+        };
+        // Promoted tables take their sources only from single and staged
+        // slots (draw::State::promoted_table_view_slot). Keep legal CPU-only
+        // sources for both regions without duplicating the title's slots.
+        let shadow = ViewShadow::for_heap(sampler, dynamic_base, step, || {
+            // SAFETY: same descriptor type as the visible heap, CPU-only.
             unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: size,
+                    NumDescriptors: ViewShadow::LEN,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                     NodeMask: 0,
                 })
@@ -628,15 +638,7 @@ impl HostHeap {
         };
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
-        // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
-        } else {
-            let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
-        };
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32, size))));
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
@@ -741,10 +743,15 @@ impl HostHeap {
             while done < total {
                 let n = BLOCK.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                if let Some(shadow) = &self.shadow {
-                    host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
-                }
                 done += n;
+            }
+            if let Some(shadow) = &self.shadow {
+                let mut done = 0;
+                while done < ViewShadow::LEN {
+                    let n = BLOCK.min(ViewShadow::LEN - done);
+                    host.device.CopyDescriptorsSimple(n, shadow.at(shadow.first + done), start, kind);
+                    done += n;
+                }
             }
         }
         Ok(())
@@ -2169,33 +2176,22 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
-    pub(crate) fn copy_slot(&self, to: u32, from: u32) {
-        let Some(host) = host() else { return };
-        let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1, shadow.at(to), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            );
-        }
-        self.publish_slot(to);
-        self.set_shift(to, u32::from(self.slot_shift(from)));
-        self.set_slot_shape(to, self.slot_shape(from));
-    }
-
-    /// Copies `from_slots` into consecutive dynamic slots starting at `first`
-    /// in the CPU shadow, publishing each completed batch to the visible heap.
-    pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
-        match from_slots {
-            [] => return,
-            &[from] => return self.copy_slot(first, from),
-            _ => {}
-        }
+    /// Bind-only output of draw::State::promoted_bundle_slot. A bundle can
+    /// be bound again (including a subrange), but is never a copy source:
+    /// each promotion resolves the original single or staged views. Gather
+    /// straight into the visible heap, avoiding a second copy for each batch.
+    pub(crate) fn publish_bundle(&self, first: u32, from_slots: &[u32]) {
         let Some(shadow) = &self.shadow else { return };
         let Some(host) = host() else { return };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        if let &[from] = from_slots {
+            // SAFETY: one freshly allocated dynamic destination and one
+            // CPU-only single or staged source held by this list.
+            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(first), shadow.at(from), kind) };
+            self.set_shift(first, u32::from(self.slot_shift(from)));
+            self.set_slot_shape(first, self.slot_shape(from));
+            return;
+        }
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
         let mut src_sizes = [1u32; 64];
         for (chunk_idx, chunk) in from_slots.chunks(64).enumerate() {
@@ -2203,10 +2199,11 @@ impl HostHeap {
             let n = chunk.len();
             let mut ranges = 0usize;
             for (k, &from) in chunk.iter().enumerate() {
+                let src = shadow.at(from);
                 if k > 0 && chunk[k - 1].checked_add(1) == Some(from) {
                     src_sizes[ranges - 1] += 1;
                 } else {
-                    src_handles[ranges] = shadow.at(from);
+                    src_handles[ranges] = src;
                     src_sizes[ranges] = 1;
                     ranges += 1;
                 }
@@ -2214,23 +2211,24 @@ impl HostHeap {
                 self.set_shift(to, u32::from(self.slot_shift(from)));
                 self.set_slot_shape(to, self.slot_shape(from));
             }
-            let dst_start = shadow.at(dst_base);
+            let dst_start = self.cpu(dst_base);
             let dst_count = n as u32;
-            // SAFETY: the new dynamic run is disjoint from the source slots.
-            // Both copies read only CPU descriptors, including chained copies.
+            // SAFETY: the list owns the new dynamic run. Each source is
+            // in the CPU-only shadow, including all coalesced slots.
             unsafe {
-                host.device.CopyDescriptors(
-                    1,
-                    &dst_start,
-                    Some(&dst_count),
-                    ranges as u32,
-                    src_handles.as_ptr(),
-                    Some(src_sizes.as_ptr()),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-                host.device.CopyDescriptorsSimple(
-                    dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
+                if ranges == 1 {
+                    host.device.CopyDescriptorsSimple(dst_count, dst_start, src_handles[0], kind);
+                } else {
+                    host.device.CopyDescriptors(
+                        1,
+                        &dst_start,
+                        Some(&dst_count),
+                        ranges as u32,
+                        src_handles.as_ptr(),
+                        Some(src_sizes.as_ptr()),
+                        kind,
+                    );
+                }
             }
         }
     }
@@ -2317,13 +2315,13 @@ impl HostHeap {
 
     #[inline]
     fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
+        self.shadow.as_ref().and_then(|s| s.get(index)).unwrap_or_else(|| self.cpu(index))
     }
 
     #[inline]
     fn publish_slot(&self, index: u32) {
-        if let Some(shadow) = &self.shadow {
-            publish_view_descriptor(self.cpu(index), shadow.at(index));
+        if let Some(src) = self.shadow.as_ref().and_then(|s| s.get(index)) {
+            publish_view_descriptor(self.cpu(index), src);
         }
     }
 
@@ -3167,10 +3165,12 @@ impl<B> Shifts<B> {
     }
 
     /// Over the table mapped at `card`, kept alive by `buffer`:
-    /// `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(buffer: B, card: *mut u32) -> Self {
-        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        let shape = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+    /// `SLOT_STRIDES_COUNT` dwords of zero. Only the CPU bookkeeping can
+    /// be shortened to the actual heap size. Shaders use the full mapping.
+    fn new(buffer: B, card: *mut u32, size: u32) -> Self {
+        let slots = size.min(larp_shader::emit::SLOT_STRIDES_COUNT);
+        let held = (0..slots).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let shape = (0..slots).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { buffer, card, held, shape }
     }
 }
@@ -3182,11 +3182,15 @@ pub(super) struct ViewShadow {
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: usize,
+    first: u32,
 }
 
 impl ViewShadow {
+    const LEN: u32 = SINGLES + STAGED;
+
     fn for_heap(
         sampler: bool,
+        first: u32,
         step: u32,
         create: impl FnOnce() -> windows::core::Result<ID3D12DescriptorHeap>,
     ) -> windows::core::Result<Option<Self>> {
@@ -3196,11 +3200,23 @@ impl ViewShadow {
         let heap = create()?;
         // SAFETY: the returned shadow owns this CPU-only heap.
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-        Ok(Some(Self { _heap: heap, cpu, step: step as usize }))
+        Ok(Some(Self { _heap: heap, cpu, step: step as usize, first }))
     }
 
+    #[inline]
+    fn offset(first: u32, index: u32) -> Option<u32> {
+        index.checked_sub(first).filter(|&offset| offset < Self::LEN)
+    }
+
+    #[inline]
+    fn get(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let offset = Self::offset(self.first, index)?;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + offset as usize * self.step })
+    }
+
+    #[inline]
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.step }
+        self.get(index).expect("descriptor copy source outside single/staged slots")
     }
 }
 
@@ -5112,10 +5128,199 @@ mod tests {
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
-        let result = ViewShadow::for_heap(false, 32, || Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()));
+        let result = ViewShadow::for_heap(false, 9, 32, || Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()));
         assert!(matches!(result, Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY));
-        let sampler = ViewShadow::for_heap(true, 16, || panic!("sampler requested a view shadow"));
+        let sampler = ViewShadow::for_heap(true, 0, 16, || panic!("sampler requested a view shadow"));
         assert!(matches!(sampler, Ok(None)));
+    }
+
+    #[test]
+    fn view_shadow_covers_only_single_and_staged_slots() {
+        for first in [1, 257, title_end(PORTABLE_VIEWS) + 1, title_end(UNCAPPED_VIEWS) + 1] {
+            let offset = |index| ViewShadow::offset(first, index);
+            assert_eq!(offset(0), None);
+            assert_eq!(offset(first - 1), None);
+            assert_eq!(offset(first), Some(0));
+            assert_eq!(offset(first + SINGLES - 1), Some(SINGLES - 1));
+            assert_eq!(offset(first + SINGLES), Some(SINGLES));
+            assert_eq!(offset(first + SINGLES + STAGED - 1), Some(ViewShadow::LEN - 1));
+            assert_eq!(offset(first + SINGLES + STAGED), None);
+            assert_eq!(offset(u32::MAX), None);
+        }
+    }
+
+    #[test]
+    fn view_metadata_tracks_only_available_heap_slots() {
+        let mut card = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize];
+        let shifts = Shifts::new((), card.as_mut_ptr(), PORTABLE_VIEWS);
+        assert_eq!(shifts.held.len(), PORTABLE_VIEWS as usize);
+        assert_eq!(shifts.shape.len(), PORTABLE_VIEWS as usize);
+        write_shift(Some(&shifts), PORTABLE_VIEWS - 1, 12);
+        write_shift(Some(&shifts), PORTABLE_VIEWS, 8);
+        write_slot_shape(Some(&shifts), PORTABLE_VIEWS - 1, 11);
+        write_slot_shape(Some(&shifts), PORTABLE_VIEWS, 2);
+        assert_eq!(card[PORTABLE_VIEWS as usize - 1], 12);
+        assert_eq!(card[PORTABLE_VIEWS as usize], 0);
+        assert_eq!(shifts.held_for_test(PORTABLE_VIEWS - 1), 12);
+        assert_eq!(shifts.shape.last().unwrap().load(std::sync::atomic::Ordering::Relaxed), 11);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn view_shadow_publishes_mixed_bundles_from_compact_heap() {
+        crate::host::host().expect("D3D12 device");
+        let heap = HostHeap::new(false, 64).expect("view heap");
+        let shadow = heap.shadow.as_ref().unwrap();
+        // SAFETY: the CPU heap is owned by the live shadow.
+        let desc = unsafe { shadow._heap.GetDesc() };
+        assert_eq!(desc.NumDescriptors, SINGLES + STAGED);
+        assert_eq!(desc.Flags, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+        assert_eq!(heap.write_cpu(0).ptr, heap.cpu(0).ptr);
+        assert_eq!(heap.write_cpu(heap.dynamic_base).ptr, shadow.cpu);
+        let src = heap.dynamic_base + 2;
+        let staged = heap.dynamic_base + SINGLES + STAGED - 1;
+        heap.null_srv_of_shape(src, 2);
+        heap.null_raw_at(src + 1);
+        heap.null_raw_at(staged);
+        heap.set_shift(staged, 8);
+        let dst = src + 4;
+        heap.publish_bundle(dst, &[src]);
+        heap.publish_bundle(dst + 1, &[src, src + 1]);
+        let mut mixed = vec![src, src + 1, staged, src];
+        mixed.resize(65, staged);
+        heap.publish_bundle(dst + 3, &mixed);
+        assert_eq!(heap.slot_shape(dst), 2);
+        assert_eq!(heap.slot_shape(dst + 1), 2);
+        assert_eq!(heap.slot_shape(dst + 2), 11);
+        for (i, &from) in mixed.iter().enumerate() {
+            assert_eq!(heap.slot_shape(dst + 3 + i as u32), heap.slot_shape(from));
+            assert_eq!(heap.slot_shift(dst + 3 + i as u32), heap.slot_shift(from));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn compact_bundle_readback_matches_live_and_null_views() -> windows::core::Result<()> {
+        use crate::host::{compile, root_param_descriptor, root_signature_from_params, transition};
+        use crate::hostmem::Pool;
+        use std::time::{Duration, Instant};
+        use windows::core::s;
+
+        let host = host().expect("D3D12 device");
+        let device = &host.device;
+        let heap = HostHeap::new(false, 64).expect("view heap");
+        const N: usize = 136;
+        const BYTES: u64 = 4 * N as u64;
+        let first = heap.dynamic(65).expect("single sources and one null");
+        let dst = heap.dynamic(N as u32).expect("destination run");
+        let staged = heap.dynamic_base + SINGLES;
+        let source = |id: u32| match id {
+            64 => staged,
+            65 => staged + STAGED - 1,
+            _ => first + id,
+        };
+        // Every raw view points at its own aligned word. Reserve the last
+        // value to poison the entire destination, including the null holes.
+        let data: [[u32; 4]; 67] = std::array::from_fn(|i| [0xa100_0100 + i as u32, 11, 22, 33]);
+        let (upload, ptr) = host.upload_buffer(Pool::Upload, std::mem::size_of_val(&data) as u64).unwrap();
+        assert!(!ptr.is_null());
+        // SAFETY: the mapped allocation is exactly large enough for data.
+        unsafe { ptr.cast::<[[u32; 4]; 67]>().write_unaligned(data) };
+        for id in 0..66 {
+            heap.raw_at(source(id), &upload, 16 * u64::from(id), 4);
+        }
+        let null = first + 64;
+        heap.null_raw_at(null);
+        for i in 0..N as u32 {
+            heap.raw_at(dst + i, &upload, 16 * 66, 4);
+        }
+        // Gather a sparse batch, a contiguous batch and a short mixed batch.
+        // Exercise the singleton publication path for the final descriptor.
+        let ids: [Option<u32>; N] = std::array::from_fn(|i| match i {
+            0 | 128 => Some(64),
+            1 | 2 | 130 | 131 => Some(12),
+            63 | 133 => Some(65),
+            64..=127 => Some(i as u32 - 64),
+            135 => Some(17),
+            _ => None,
+        });
+        let slots = ids.map(|id| id.map_or(null, source));
+        heap.publish_bundle(dst, &slots[..N - 1]);
+        heap.publish_bundle(dst + N as u32 - 1, &slots[N - 1..]);
+
+        // Each 68-SRV table crosses one 64-slot copy boundary. Tag every
+        // write so a zero-filled, unwritten output cannot pass a null check.
+        let shader = compile(
+            "ByteAddressBuffer src[68] : register(t0);
+             RWByteAddressBuffer dst : register(u0);
+             [numthreads(1,1,1)] void main() {
+                 [loop] for (uint i = 0; i < 68; ++i)
+                     dst.Store(4 * i, src[i].Load(0) ^ 0x5a5a5a5au);
+             }",
+            s!("main"), s!("cs_5_1"),
+        )?;
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 68,
+            ..Default::default()
+        };
+        let table = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let root = root_signature_from_params(device, &[table, root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)])?;
+        let out = host.uav_buffer(Pool::Bind, BYTES).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, BYTES).unwrap();
+        // SAFETY: the PSO borrows the live root and shader during creation.
+        // Both dispatches use disjoint, aligned ranges. All resources and the
+        // heap remain alive until the copy completes on the graphics queue.
+        let result = unsafe {
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })?;
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, Some(&pso))?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COMMON, uav)]);
+            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            for offset in [0u32, 68] {
+                list.SetComputeRootDescriptorTable(0, heap.gpu_handle(dst + offset));
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress() + 4 * u64::from(offset));
+                list.Dispatch(1, 1, 1);
+            }
+            list.ResourceBarrier(&[transition(&out, uav, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, BYTES);
+            list.Close()?;
+            host.run_own(&list, &fence, 1)?;
+            let start = Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(start.elapsed() < Duration::from_secs(10), "bundle readback timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason()?;
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped))?;
+            assert!(!mapped.is_null());
+            let result = mapped.cast::<[u32; N]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            result
+        };
+        for (i, id) in ids.into_iter().enumerate() {
+            let expected = id.map_or(0, |id| data[id as usize][0]);
+            assert_eq!(result[i] ^ 0x5a5a_5a5a, expected, "bundle slot {i}, source {id:?}");
+        }
+        Ok(())
     }
 
     #[cfg(windows)]

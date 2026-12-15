@@ -1355,6 +1355,7 @@ fn make_feature(
     ctx: &Context,
     list: *mut c_void,
     request: FeatureRequest,
+    standby: bool,
 ) -> Option<Feature> {
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
     let _zone = larp_tracy::zone!("upscaler: make the feature");
@@ -1438,8 +1439,10 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
+    let started = std::time::Instant::now();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let create_us = started.elapsed().as_micros() as u64;
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1460,6 +1463,8 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
+        standby,
+        create_us,
         "{}: feature made", name(DLSS)
     );
     Some(Feature {
@@ -1546,10 +1551,24 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    // A deferred list can publish a binding while this thread is inside
+    // NGX. Observe that possibility only on the cold RR -> SR path. A
+    // late binding says nothing about queue order, so never use it to
+    // undo the fallback or extend a guide's lifetime.
+    let bindings = || {
+        let present = crate::queue::presented() + 1;
+        let bound = crate::rr::gbuffer::latest_for(render).map_or(0, |b| b.frame);
+        (present, bound)
+    };
+    let before = (request.packed.is_none() && crate::rr::switching(false)).then(bindings);
     let feature = {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
+        make_feature(ngx, ctx, raw, request, false).map(Arc::new)
     };
+    if let Some((present_before, bound_before)) = before {
+        let (present_after, bound_after) = bindings();
+        tracing::info!(present_before, bound_before, present_after, bound_after, "DLSS: SR fallback bindings");
+    }
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
     // Dropping the last share calls NGX and takes its lock.
@@ -1584,6 +1603,47 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
 
 fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+}
+
+// A single fallback can spend about 200 ms in NGX and leave the SR
+// feature resident thereafter. On smaller cards preparing it early can
+// consume memory that a run without any fallback would never need. Only
+// try this experiment at up to 1080p, keeping both the usual streaming
+// reserve and an additional 256 MiB under the card's target.
+fn small_prewarm_room(
+    sr: FeatureRequest,
+    memory: Option<crate::cardmem::Figures>,
+    available: Option<(u64, u64)>,
+) -> bool {
+    let (Some(m), Some((commit, ram))) = (memory, available) else { return false };
+    let [w, h] = sr.output;
+    sr.packed.is_none()
+        && m.budget >= 4 << 30 && m.budget < 10 << 30
+        && w.max(h) <= 1920 && w.min(h) <= 1080
+        && (0..2).all(|i| sr.render[i] != 0 && sr.render[i] <= sr.output[i])
+        && commit.min(ram) >= 1 << 30
+        && m.target().saturating_sub(m.used) >= m.reserve() + (256 << 20)
+}
+
+fn standby_room(sr: FeatureRequest) -> bool {
+    let memory = crate::cardmem::fresh_figures();
+    if memory.is_some_and(|m| prewarm_room(m.budget, m.used)) {
+        return true;
+    }
+    if !cfg!(windows) || crate::host::on_wine() || std::env::var("LARP_RR_PREWARM_SR_SMALL").as_deref() != Ok("1") {
+        return false;
+    }
+    let available = crate::pipeline::avail_memory_headroom();
+    let allowed = small_prewarm_room(sr, memory, available);
+    tracing::info!(
+        allowed,
+        budget_mib = memory.map_or(0, |m| m.budget >> 20),
+        used_mib = memory.map_or(0, |m| m.used >> 20),
+        free_commit_mib = available.map_or(0, |(c, _)| c >> 20),
+        free_ram_mib = available.map_or(0, |(_, p)| p >> 20),
+        "DLSS: small-budget SR standby"
+    );
+    allowed
 }
 
 // Only the feature changes on success. A prior refusal belongs to the
@@ -2005,11 +2065,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+                            && standby_room(sr)
                         {
                             let standby = {
                                 let _held = lock();
-                                make_feature(ngx, ctx, raw, sr).map(Arc::new)
+                                make_feature(ngx, ctx, raw, sr, true).map(Arc::new)
                             };
                             // A speculative failure must not poison a real SR request.
                             slot.install_standby(&standby);
@@ -2468,6 +2528,52 @@ mod tests {
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(!super::prewarm_room(11 << 30, 12 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn small_sr_standby_preserves_streaming_reserve_and_checks_both_host_limits() {
+        use super::small_prewarm_room;
+        use crate::cardmem::Figures;
+
+        let render = [1120, 624];
+        let sr = feature_request(Console::SeriesX, None, render, render, [1920, 1080], false);
+        let mut m = Figures { system: 6 << 30, budget: 5 << 30, used: 0 };
+        m.used = m.target() - m.reserve() - (256 << 20);
+        let room = Some((1 << 30, 1 << 30));
+        assert!(small_prewarm_room(sr, Some(m), room));
+        assert!(!small_prewarm_room(sr, None, room));
+        assert!(!small_prewarm_room(sr, Some(m), None));
+        assert!(!small_prewarm_room(sr, Some(m), Some(((1 << 30) - 1, 2 << 30))));
+        assert!(!small_prewarm_room(sr, Some(m), Some((2 << 30, (1 << 30) - 1))));
+        for used in [m.used + 1, m.budget, u64::MAX] {
+            assert!(!small_prewarm_room(sr, Some(Figures { used, ..m }), room));
+        }
+        // A lower launch budget still applies. Never relax the normal
+        // 2 GiB headroom rule for a large budget.
+        for budget in [0, (4 << 30) - 1, 10 << 30] {
+            let limited = Figures { system: 12 << 30, budget, used: 0 };
+            assert!(!small_prewarm_room(sr, Some(limited), room));
+        }
+    }
+
+    #[test]
+    fn small_sr_standby_is_only_for_supported_fallback_extents() {
+        use super::{FeatureRequest, small_prewarm_room};
+        use crate::cardmem::Figures;
+
+        let m = Some(Figures { system: 5 << 30, budget: 4 << 30, used: 3 << 30 });
+        let render = [1120, 624];
+        let sr = feature_request(Console::SeriesX, None, render, render, [1920, 1080], true);
+        let allowed = |request| small_prewarm_room(request, m, Some((2 << 30, 2 << 30)));
+        assert!(allowed(sr));
+        assert!(allowed(FeatureRequest { output: [1080, 1920], render: [624, 1120], ..sr }));
+        for output in [[1920, 1081], [1921, 1080], [3840, 2160], [0, 0]] {
+            assert!(!allowed(FeatureRequest { output, ..sr }));
+        }
+        for render in [[0, 624], [1921, 624], [1120, 1081]] {
+            assert!(!allowed(FeatureRequest { render, ..sr }));
+        }
+        assert!(!allowed(FeatureRequest { packed: Some(false), ..sr }));
     }
 
     #[test]

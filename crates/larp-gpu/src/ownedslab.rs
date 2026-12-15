@@ -27,6 +27,8 @@
 //! and the heaps being filled. Owned memory and uploaded buffer objects
 //! retire independently. Keeping them in separate heaps lets a burst of
 //! uploads retire without an unrelated owned buffer pinning each heap.
+//! On native Windows, small objects with a guaranteed full first upload
+//! prefer recyclable card heaps (`crate::heaps::uploaded_object`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -315,12 +317,28 @@ fn place_kind<H: Clone>(
     out.placed
 }
 
+fn shadow_enabled(size: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    size != 0 && size <= LARGEST && crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers")
+}
+
+/// Only eligible for full first uploads, never shared, owned or readback
+/// copies. A true flag means the last tile may contain a previous object's
+/// bytes, so the first upload must clear any padding beyond the title data.
+pub(crate) fn upload_buffer(size: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+    if !shadow_enabled(size) || !enabled() || larp_core::host::on_wine() {
+        return None;
+    }
+    let (buffer, recycled) = crate::heaps::uploaded_object(&crate::host::host()?.device, size)?;
+    crate::host::note_buffer("unordered access", &buffer, size);
+    Some((buffer, recycled))
+}
+
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
 /// itself before publishing it, including when it is a staging buffer
 /// whose lifetime can extend past the shadow's.
 pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
+    if !shadow_enabled(size) {
         return None;
     }
     let (heap, offset, placed) = if shared {

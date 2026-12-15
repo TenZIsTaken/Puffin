@@ -27,6 +27,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_from_normal: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -36,6 +37,9 @@ impl Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            // gather() resolves each slot once, with its pass format.
+            // Matching formats alone do not imply matching inputs.
+            rough_from_normal: map.roughness_slot() == map.normals,
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
                 Specular::Albedo => 0,
@@ -47,9 +51,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_FROM_NORMAL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_from_normal),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -123,9 +128,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        uint2 hit_at;
+        // Uniform over the dispatch. The general case retains the exact
+        // integer remap for odd sizes and other resolution ratios.
+        [branch] if ((flags & 4u) != 0u) {
+            hit_at = id.xy >> ((flags >> 3u) & 1u);
+        } else {
+            uint2 hit_size;
+            hit_in.GetDimensions(hit_size.x, hit_size.y);
+            hit_at = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+        }
+        hit_out[id.xy] = hit_in[hit_at];
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -149,7 +162,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_FROM_NORMAL
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -478,7 +495,8 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
 
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
-/// nowhere); the slot's start for the root table.
+/// nowhere). Return the root table and the size of its mip-zero hit SRV
+/// from the same descriptor query that supplies the format.
 fn make_views(
     device: &ID3D12Device,
     heap: &ID3D12DescriptorHeap,
@@ -487,7 +505,7 @@ fn make_views(
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
-) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+) -> (D3D12_GPU_DESCRIPTOR_HANDLE, Option<[u32; 2]>) {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -503,7 +521,8 @@ fn make_views(
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        let hit_desc = hit.map(|h| h.GetDesc());
+        let hit_format = hit_desc.map_or(DXGI_FORMAT_R32_FLOAT, |d| d.Format);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
@@ -515,16 +534,30 @@ fn make_views(
             };
             device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
         }
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 };
+        (table, hit_desc.map(|d| [d.Width as u32, d.Height]))
     }
 }
 
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+/// Bit 0 enables the guide. Bit 2 allows a shift in place of multiplying
+/// and dividing both coordinates, with the shift count in bit 3.
+fn hit_flags(render: [u32; 2], hit: Option<[u32; 2]>) -> u32 {
+    let Some(size) = hit else { return 0 };
+    if size == render {
+        1 | 4
+    } else if size.map(|n| 2 * u64::from(n)) == render.map(u64::from) {
+        1 | 4 | 8
+    } else {
+        1
+    }
+}
+
+fn constants(render: [u32; 2], view: Option<super::View>, hit: Option<[u32; 2]>, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = hit_flags(render, hit) | (u32::from(reactive) << 1);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -557,14 +590,15 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let (table, hit_size) = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
+    let words = constants(render, view, hit_size, color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
+    crate::cardzones::own(list, "layer: Ray Reconstruction guide conversion");
     list.note_gpu_work();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
@@ -591,6 +625,60 @@ mod tests {
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn guide_variants_select_only_matching_roughness_slots_and_compile() {
+        // Same format in different slots is not a shared texture. Plain
+        // normals can share alpha, oct24 normals can share red or gloss.
+        for (normal, rough, shared, channel, gloss) in [
+            ("1", "1a", true, 3, false),
+            ("1", "3", false, 0, false),
+            ("1", "3gloss", false, 0, true),
+            ("1oct24", "1", true, 0, false),
+            ("1oct24", "1gloss", true, 0, true),
+            ("1oct24", "3", false, 0, false),
+            ("1oct24", "3gloss", false, 0, true),
+        ] {
+            for spec in ["2", "2f0", "2f0sq"] {
+                let spec = format!("pass:29/10/28/10,albedo:0,specular:{spec},normals:{normal},roughness:{rough}");
+                let kinds = Kinds::of(&Map::parse(&spec).unwrap());
+                assert_eq!((kinds.rough_from_normal, kinds.rough_channel, kinds.gloss), (shared, channel, gloss));
+                let source = format!("{}{SOURCE}", kinds.defines());
+                let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("failed compiling {spec}: {e}"));
+                assert!(!code.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn hit_sampling_matches_integer_remap_and_keeps_optional_flags_separate() {
+        for (render, size, flags) in [
+            ([1120, 624], [1120, 624], 5),
+            ([1120, 624], [560, 312], 13),
+            ([1120, 624], [560, 624], 1),
+            ([1120, 624], [1120, 312], 1),
+            ([1119, 623], [559, 311], 1),
+            ([1119, 623], [560, 312], 1),
+            ([1119, 623], [1119, 623], 5),
+            ([1, 1], [1, 1], 5),
+            ([32, 15], [51, 7], 1),
+            ([16384, 16384], [8192, 8192], 13),
+        ] {
+            for reactive in [false, true] {
+                let mask = u32::from(reactive) << 1;
+                assert_eq!(constants(render, None, None, reactive)[15], mask);
+                assert_eq!(constants(render, None, Some(size), reactive)[15], flags | mask);
+            }
+            if flags & 4 != 0 {
+                for (dst, src) in render.into_iter().zip(size) {
+                    for i in 0..dst {
+                        assert_eq!(i >> ((flags >> 3) & 1), (i * src / dst).min(src - 1));
+                    }
+                }
+            }
+        }
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -727,7 +815,7 @@ mod tests {
         let host = crate::host::host().unwrap();
         let size = [64, 32];
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
-        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
+        let inputs = [0, 1, 1, 2].map(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
         let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
@@ -748,6 +836,99 @@ mod tests {
         {
             let ring = RING.lock().unwrap();
             assert_eq!(held(ring.0.as_ref().unwrap()), 0, "a released list holds no slot");
+        }
+        release_targets();
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device for dispatch and readback"]
+    fn guide_pixels_match_full_half_and_custom_hit_sizes() {
+        use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, WHOLE, around};
+        use crate::hostmem::Pool;
+
+        // Non-multiples of the thread group size exercise both edge guards.
+        const SIZE: [u32; 2] = [18, 10];
+        const BYTES: u64 = 256 * SIZE[1] as u64;
+        type Rows = [[u16; 128]; SIZE[1] as usize];
+        let host = crate::host::host().unwrap();
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        let transfer = |list: &HostList, tex: &ID3D12Resource, buf: &ID3D12Resource, upload: bool| {
+            let access = if upload { ACCESS_COPY_DEST } else { ACCESS_COPY_SOURCE };
+            let [before, after] = around(tex, WHOLE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32, access);
+            record_textures(&list.list, &[before]);
+            // SAFETY: borrowed locations stay live through execute. The test
+            // textures have one mip and fit a single 256-byte pitch footprint.
+            unsafe {
+                let d = tex.GetDesc();
+                assert!(d.Width <= 18 && d.Height <= 10 && matches!(d.Format, HIT_FORMAT | FORMAT));
+                let image = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let bytes = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buf),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: d.Format, Width: d.Width as u32, Height: d.Height, Depth: 1, RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let (dst, src) = if upload { (&image, &bytes) } else { (&bytes, &image) };
+                list.list.CopyTextureRegion(dst, 0, 0, 0, src, None);
+            }
+            record_textures(&list.list, &[after]);
+        };
+        let read = |buffer: &ID3D12Resource| {
+            // SAFETY: execute waited for all copies. Rows covers the mapping exactly.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).unwrap();
+                let rows = ptr.cast::<Rows>().read_unaligned();
+                buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+                rows
+            }
+        };
+        for [w, h] in [SIZE, [9, 5], [7, 3]] {
+            let list = host.new_list().unwrap();
+            let normal = create_texture(&host.device, SIZE, FORMAT).unwrap();
+            let hit = create_texture(&host.device, [w, h], HIT_FORMAT).unwrap();
+            let (rgba, normal_at) = host.upload_buffer(Pool::RayReconstruction, BYTES).unwrap();
+            let (distance, hit_at) = host.upload_buffer(Pool::RayReconstruction, BYTES).unwrap();
+            let sample = |x: u32, y: u32| 0x3000u16 + (y * w + x) as u16;
+            // SAFETY: both mapped uploads have BYTES bytes. Use finite, normal
+            // half-floats so the hit guide can be compared bit for bit.
+            unsafe {
+                normal_at.cast::<Rows>().write_unaligned([[0x3400; 128]; 10]); // 0.25 gloss
+                for y in 0..h {
+                    for x in 0..w {
+                        hit_at.cast::<u16>().add((128 * y + x) as usize).write_unaligned(sample(x, y));
+                    }
+                }
+            }
+            transfer(&list, &normal, &rgba, true);
+            transfer(&list, &hit, &distance, true);
+            let inputs = std::array::from_fn(|_| Input { texture: &normal, view_format: 0 });
+            let out = record(&list, SIZE, kinds, &inputs, Some(&hit), None, None).unwrap();
+            let distances = host.read_back_buffer(Pool::ReadBack, BYTES).unwrap();
+            let normals = host.read_back_buffer(Pool::ReadBack, BYTES).unwrap();
+            transfer(&list, out.hit.as_ref().unwrap(), &distances, false);
+            transfer(&list, &out.normals, &normals, false);
+            list.close();
+            host.execute(&[&list]);
+            let (actual, packed) = (read(&distances), read(&normals));
+            list.release();
+            for y in 0..SIZE[1] {
+                for x in 0..SIZE[0] {
+                    let expected = sample(x * w / SIZE[0], y * h / SIZE[1]);
+                    assert_eq!(actual[y as usize][x as usize], expected, "hit {w}x{h} at ({x}, {y})");
+                    assert_eq!(packed[y as usize][4 * x as usize + 3], 0x3a00); // 1 - 0.25
+                }
+            }
         }
         release_targets();
     }

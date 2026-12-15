@@ -10,8 +10,10 @@
 //!
 //! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
 //! splitting, or `report` to time proposed cuts in a single submission.
-//! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
-//! target a quarter, a quarter and a half of the batch's preparation weight.
+//! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. Two groups target
+//! halves, three target a quarter, a quarter and a half of the batch's weight.
+//! On Windows, `LARP_SEND_AS_PREPARED_BACKLOG=1` can keep a moderate two-part
+//! call together when the graphics queue already has several signals pending.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -58,6 +60,7 @@ fn mode() -> u8 {
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
+                backlog = backlog_enabled(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -97,6 +100,28 @@ fn parts() -> usize {
     })
 }
 
+/// Let explicit scheduling choices keep their semantics.
+fn backlog_requested(value: Option<&str>, set: impl Fn(&str) -> bool) -> bool {
+    value == Some("1") && ![
+        "LARP_SEND_AS_PREPARED",
+        "LARP_SEND_AS_PREPARED_PARTS",
+        "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+        "LARP_SUBMIT_AHEAD",
+        "LARP_PARALLEL_CLOSE",
+        "LARP_COALESCE_SENDS",
+    ].into_iter().any(set)
+}
+
+fn backlog_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(windows) && backlog_requested(
+            std::env::var("LARP_SEND_AS_PREPARED_BACKLOG").ok().as_deref(),
+            |key| std::env::var_os(key).is_some(),
+        )
+    })
+}
+
 // The counters, since the start.
 const CALLS: usize = 0;
 const SMALL: usize = 1;
@@ -123,7 +148,13 @@ const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
 /// Otherwise splittable calls kept whole for a texture readback.
 const CUT_READBACK: usize = 21;
-const N: usize = 22;
+// Only counted when submission timings are enabled.
+const QUARTER_PROBES: usize = 22;
+const QUARTER_DRAINED: usize = 23;
+const QUARTER_SENT: usize = 24;
+const BACKLOG_PROBES: usize = 25;
+const BACKLOG_SKIPS: usize = 26;
+const N: usize = 27;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -322,7 +353,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 enum Cuts {
     /// No usable cut. Leave the original submission path alone.
     Fallback,
-    /// A readback vetoed a usable cut. Submit once under the planning lock.
+    /// Submit once under the planning lock (readback or graphics backlog).
     Whole,
     /// Title-list boundaries [0, .., n].
     Split(Vec<usize>),
@@ -330,6 +361,7 @@ enum Cuts {
 
 struct Plan {
     cuts: Cuts,
+    quarter: bool,
     hosts: Vec<usize>,
     summaries: Vec<Summary>,
 }
@@ -366,14 +398,14 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
+    plan_with(lists, min_weight(), || false)
 }
 
-fn plan_with(lists: &[This], threshold: u64) -> Plan {
+fn plan_with(lists: &[This], threshold: u64, drained: impl FnOnce() -> bool) -> Plan {
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { cuts: Cuts::Fallback, hosts: Vec::new(), summaries: Vec::new() };
+        return Plan { cuts: Cuts::Fallback, quarter: false, hosts: Vec::new(), summaries: Vec::new() };
     }
     let mut counts = Vec::with_capacity(lists.len());
     let (written, by_copy) = {
@@ -393,10 +425,10 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
+    let (cuts, quarter) = cut_for_queue(&sums, parts(), threshold, drained, || {
         crate::copyback::buffers::will_copy(&textures)
     });
-    Plan { cuts, hosts: counts, summaries: sums }
+    Plan { cuts, quarter, hosts: counts, summaries: sums }
 }
 
 #[cfg(test)]
@@ -408,17 +440,55 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     }
 }
 
+#[cfg(test)]
 fn cut_bounds_with(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
     will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
+    cut_for_queue(sums, groups, threshold, || false, will_copy).0
+}
+
+/// Keep the usual half cut unless an earlier whole-list boundary can hide
+/// more preparation behind the GPU. Require at least the weight of the
+/// smallest normal first half, and a heavy second group. A quarter check
+/// has its own prefix: the later half passing does not prove this cut safe.
+fn quarter_cut(
+    sums: &[Summary],
+    half: usize,
+    total: u64,
+    threshold: u64,
+    drained: impl FnOnce() -> bool,
+) -> Option<usize> {
+    if half < 2 || threshold == 0 || total < 4 || total / 2 < threshold {
+        return None;
+    }
+    let mut first = 0;
+    let j = sums[..half - 1].iter().position(|s| {
+        first += s.weight;
+        first >= total / 4
+    })? + 1;
+    if first >= total / 2 || total - first < threshold || !drained() {
+        return None;
+    }
+    let mut prefix = Prefix::default();
+    prefix.take(&sums[..j], &sums[j..]);
+    rest_reason(&prefix, &sums[j..]).is_none().then_some(j)
+}
+
+fn cut_for_queue(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    drained: impl FnOnce() -> bool,
+    will_copy: impl FnOnce() -> bool,
+) -> (Cuts, bool) {
     let n = sums.len();
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < threshold {
         add(SMALL, 1);
-        return Cuts::Fallback;
+        return (Cuts::Fallback, false);
     }
     // The remaining cut count is also the shift for the next target:
     // one quarter then one half for three groups, just half for two.
@@ -458,17 +528,26 @@ fn cut_bounds_with(
         }
     }
     add(MISSED, remaining as u64);
+    if bounds.len() == 1 {
+        return (Cuts::Fallback, false);
+    }
+    // Only advance an existing two-group cut. Keep the same upper bound
+    // on checks, including the successful half cut, and never add a send.
+    let mut quarter = false;
+    if groups == 2 && tries + 1 < MAX_TRIES
+        && let Some(at) = quarter_cut(sums, bounds[1], total, threshold, drained)
+    {
+        bounds[1] = at;
+        quarter = true;
+    }
     // CUWF #1048: the title reads exposure targets without waiting. Keep
     // their copies behind the whole call, as with send-as-prepared off.
-    if bounds.len() == 1 {
-        return Cuts::Fallback;
-    }
     if will_copy() {
         add(CUT_READBACK, 1);
-        return Cuts::Whole;
+        return (Cuts::Whole, false);
     }
     bounds.push(n);
-    Cuts::Split(bounds)
+    (Cuts::Split(bounds), quarter)
 }
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
@@ -501,6 +580,41 @@ impl Drop for Clear {
     }
 }
 
+/// Sample the graphics fence only for a viable early boundary. Require
+/// an actual preceding signal and reject the device-removed sentinel.
+fn caught_up(queue: usize, latest: u64, completed: impl FnOnce() -> u64) -> bool {
+    queue == crate::queues::GRAPHICS && latest != 0 && latest != u64::MAX && completed() == latest
+}
+
+/// Try to save one round of preparation, upload drains and submission when
+/// there are at least three outstanding signals. These can include empty
+/// submissions. Their count is a scheduling hint, never a proof of ordering
+/// or completion. Keep the early send for large jobs and near-empty queues.
+/// None means that no sample was needed.
+fn keep_together(
+    plan: &mut Plan,
+    threshold: u64,
+    queue: usize,
+    latest: u64,
+    completed: impl FnOnce() -> u64,
+) -> Option<bool> {
+    const PENDING: u64 = 3;
+    if queue != crate::queues::GRAPHICS || latest < PENDING || latest == u64::MAX
+        || threshold == 0 || plan.quarter
+        || !matches!(&plan.cuts, Cuts::Split(bounds) if bounds.len() == 3)
+        || plan.summaries.iter().map(|s| s.weight).sum::<u64>() > threshold.saturating_mul(4)
+    {
+        return None;
+    }
+    // Saturation rejects both impossible future completions and the
+    // device-removed sentinel. A stale sample can only cancel an extra cut.
+    let skip = latest.saturating_sub(completed()) >= PENDING;
+    if skip {
+        plan.cuts = Cuts::Whole;
+    }
+    Some(skip)
+}
+
 /// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
@@ -521,8 +635,43 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
-    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
-    let plan = plan_with(lists, threshold);
+    let submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let may_sample = || {
+        m == LIVE && cfg!(windows) && !super::on_wine() && !host.sends_made.load(Relaxed)
+            && crate::dlssfg::running().is_none() && !crate::xefg::presents() && !crate::framewarp::active()
+    };
+    let mut sample = None;
+    let mut completed = || *sample.get_or_insert_with(|| {
+        // SAFETY: one non-blocking query of the host graphics fence, reused
+        // if both scheduling decisions need the same observation.
+        unsafe { host.fences[crate::queues::GRAPHICS].GetCompletedValue() }
+    });
+    let latest = submitted[crate::queues::GRAPHICS];
+    let mut plan = plan_with(lists, threshold, || {
+        // Last signalled graphics work, under the lock also held across both
+        // sends. Private presentation fences and unsignalled layer sends
+        // are outside this measurement. Never use this hint for ordering.
+        if !may_sample() {
+            return false;
+        }
+        caught_up(queue, latest, || {
+            let done = completed();
+            if super::close_timings() {
+                add(QUARTER_PROBES, 1);
+                add(QUARTER_DRAINED, u64::from(done == latest));
+            }
+            done
+        })
+    });
+    if backlog_enabled() && parts() == 2 && may_sample() && !super::dred_hw_on() {
+        let skipped = keep_together(&mut plan, threshold, queue, latest, completed);
+        if let Some(skipped) = skipped && super::close_timings() {
+            add(BACKLOG_PROBES, 1);
+            add(BACKLOG_SKIPS, u64::from(skipped));
+        }
+    }
+    let quarter = plan.quarter;
+    let mut submitted = Some(submitted);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
         Cuts::Fallback => return false,
@@ -591,6 +740,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
     add(GROUPS, sends.len() as u64);
     if sends.len() > 1 {
+        if quarter && super::close_timings() {
+            add(QUARTER_SENT, 1);
+        }
         add(SPLIT, 1);
         add(EARLY, (sends.len() - 1) as u64);
         let last = sends[sends.len() - 1];
@@ -782,11 +934,117 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
+    if super::close_timings() {
+        tracing::info!(
+            frames, probes = d[QUARTER_PROBES], drained = d[QUARTER_DRAINED],
+            quarter_cuts = d[QUARTER_SENT], backlog_probes = d[BACKLOG_PROBES],
+            backlog_skips = d[BACKLOG_SKIPS], "graphics queue early split totals"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backlog_requires_opt_in_and_no_explicit_scheduling_overrides() {
+        for value in [None, Some("0"), Some("on"), Some("unknown")] {
+            assert!(!backlog_requested(value, |_| unreachable!()));
+        }
+        assert!(backlog_requested(Some("1"), |_| false));
+        for name in ["LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+                     "LARP_SUBMIT_AHEAD", "LARP_PARALLEL_CLOSE", "LARP_COALESCE_SENDS"] {
+            assert!(!backlog_requested(Some("1"), |key| key == name));
+        }
+    }
+
+    fn backlog_plan(groups: usize, drained: bool, readback: bool) -> Plan {
+        let summaries: Vec<_> = (0..4).map(|_| Summary { weight: 256, ..Summary::default() }).collect();
+        let (cuts, quarter) = cut_for_queue(&summaries, groups, 256, || drained, || readback);
+        Plan { cuts, quarter, hosts: vec![1; 4], summaries }
+    }
+
+    #[test]
+    fn backlog_cancels_a_half_cut_only_with_three_outstanding_graphics_signals() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        let mut plan = backlog_plan(2, false, false);
+        assert_eq!(keep_together(&mut plan, 256, COMPUTE, 10, || unreachable!()), None);
+        for latest in [0, 1, 2, u64::MAX] {
+            assert_eq!(keep_together(&mut plan, 256, GRAPHICS, latest, || unreachable!()), None);
+        }
+        for done in [8, 9, 10, 11, u64::MAX] {
+            assert_eq!(keep_together(&mut plan, 256, GRAPHICS, 10, || done), Some(false));
+            assert_eq!(plan.cuts, Cuts::Split(vec![0, 2, 4]));
+        }
+        assert_eq!(keep_together(&mut plan, 256, GRAPHICS, 10, || 7), Some(true));
+        assert_eq!(plan.cuts, Cuts::Whole);
+        assert!(!plan.quarter);
+    }
+
+    #[test]
+    fn backlog_preserves_existing_vetoes_early_sends_and_large_jobs_without_sampling() {
+        use crate::queues::GRAPHICS;
+        let check = |mut plan: Plan, expected| {
+            assert_eq!(keep_together(&mut plan, 256, GRAPHICS, 10, || unreachable!()), None);
+            assert_eq!(plan.cuts, expected);
+        };
+        check(backlog_plan(2, false, true), Cuts::Whole);
+        check(backlog_plan(2, true, false), Cuts::Split(vec![0, 1, 4]));
+        check(backlog_plan(3, false, false), Cuts::Split(vec![0, 1, 2, 4]));
+        let mut large = backlog_plan(2, false, false);
+        large.summaries[0].weight += 1;
+        check(large, Cuts::Split(vec![0, 2, 4]));
+        let mut fallback = backlog_plan(2, false, false);
+        fallback.cuts = Cuts::Fallback;
+        check(fallback, Cuts::Fallback);
+    }
+
+    #[test]
+    fn quarter_fence_requires_previous_graphics_signal_and_exact_completion() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        assert!(!caught_up(COMPUTE, 9, || unreachable!()));
+        assert!(!caught_up(GRAPHICS, 0, || unreachable!()));
+        assert!(!caught_up(GRAPHICS, u64::MAX, || unreachable!()));
+        for done in [8, 10, u64::MAX] {
+            assert!(!caught_up(GRAPHICS, 9, || done));
+        }
+        assert!(caught_up(GRAPHICS, 9, || 9));
+    }
+
+    #[test]
+    fn quarter_advances_only_a_heavy_existing_two_group_cut() {
+        let lists = [128, 128, 128, 128].map(|weight| Summary { weight, ..Summary::default() });
+        let normal = (Cuts::Split(vec![0, 2, 4]), false);
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || false), (Cuts::Split(vec![0, 1, 4]), true));
+        assert_eq!(cut_for_queue(&lists, 2, 256, || false, || false), normal);
+        assert_eq!(cut_for_queue(&lists, 2, 257, || unreachable!(), || false), normal);
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || true), (Cuts::Whole, false));
+        assert_eq!(cut_for_queue(&lists, 3, 256, || unreachable!(), || false), (Cuts::Split(vec![0, 1, 2, 4]), false));
+        let same = [256, 256].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_for_queue(&same, 2, 256, || unreachable!(), || false), (Cuts::Split(vec![0, 1, 2]), false));
+        let no_half = [128, 384].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_for_queue(&no_half, 2, 256, || unreachable!(), || unreachable!()), (Cuts::Fallback, false));
+    }
+
+    #[test]
+    fn quarter_rechecks_dependencies_inside_the_old_first_half() {
+        let mut lists = [128, 128, 128, 128].map(|weight| Summary { weight, ..Summary::default() });
+        let normal = (Cuts::Split(vec![0, 2, 4]), false);
+        lists[1].run = true;
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || false), normal);
+        lists[1].run = false;
+        lists[0].reads.push((0, 4, 8, K_HOST));
+        lists[1].title_writes.push((6, 9));
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || false), normal);
+        lists[1].title_writes.clear();
+        lists[0].writes.push((1, 30, 36));
+        lists[1].reads.push((2, 32, 40, K_REFRESH));
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || false), normal);
+        lists[1].reads.clear();
+        lists[1].reads.push((0, 32, 40, K_FILL));
+        assert_eq!(cut_for_queue(&lists, 2, 256, || true, || false), normal);
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
@@ -842,7 +1100,7 @@ mod tests {
     fn null_lists_have_no_hosts_in_either_planning_pass() {
         let lists = [std::ptr::null(); 2];
         assert_eq!(quick_weight(&lists, 256), 0);
-        let plan = plan_with(&lists, 256);
+        let plan = plan_with(&lists, 256, || unreachable!());
         assert_eq!(plan.cuts, Cuts::Fallback);
         assert_eq!(plan.hosts, [0, 0]);
     }

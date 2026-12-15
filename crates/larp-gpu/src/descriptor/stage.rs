@@ -927,7 +927,18 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Hash for [u32] reaches this method as a byte slice. In a bundle
+        // lookup the old byte loop did four dependent mixes per slot.
+        // These maps are process-local and equality still uses every byte.
+        let (words, tail) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.write_u64(u64::from_ne_bytes(word));
+        }
+        let (words, tail) = tail.as_chunks::<4>();
+        for &word in words {
+            self.write_u32(u32::from_ne_bytes(word));
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -943,6 +954,25 @@ impl Hasher for KeyHasher {
     }
     fn write_u8(&mut self, x: u8) {
         self.write_u64(u64::from(x));
+    }
+}
+
+#[test]
+fn bundle_keys_are_borrowable_and_include_heap_kind_and_trailing_entries() {
+    use std::hash::BuildHasher;
+    let mut bundles = crate::host::FastMap::<Box<[u32]>, usize>::default();
+    let mut words = Vec::new();
+    let hasher = crate::host::FastHash::default();
+    for count in 0..=255 {
+        let mut key = words.clone();
+        key.extend([0x1234u32, 0x0789]);
+        let hash = hasher.hash_one(&key);
+        bundles.insert(key.clone().into_boxed_slice(), count);
+        assert_eq!(bundles.get(key.as_slice()), Some(&count));
+        *key.last_mut().unwrap() ^= 0x8000_0000;
+        assert_ne!(hash, hasher.hash_one(&key));
+        assert!(!bundles.contains_key(key.as_slice()));
+        words.push((count as u32).wrapping_mul(47));
     }
 }
 

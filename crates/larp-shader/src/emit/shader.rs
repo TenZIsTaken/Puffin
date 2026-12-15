@@ -1048,6 +1048,7 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.bounded_stride_loads = self.mesh.is_some() && super::bounded_stride_loads();
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()

@@ -80,6 +80,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/opt/metal_interpolation.rs"),
+        include_str!("emit/bitcode/opt/predicate.rs"),
+        include_str!("emit/bitcode/opt/stride.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -136,6 +138,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_ADA_FEEDBACK",
     "LARP_BINDLESS_WIDE",
     "LARP_BOUNDED_ROOT_BYTES",
+    "LARP_BOUNDED_STRIDE_LOADS",
     "LARP_BUNDLE_TABLE_SRVS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
@@ -154,6 +157,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
     "LARP_LIGHTING_GATES",
+    "LARP_LITERAL_MASKS",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
     "LARP_LOOP_LIGHTING_GATES",

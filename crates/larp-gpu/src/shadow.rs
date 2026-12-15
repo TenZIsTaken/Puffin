@@ -154,6 +154,8 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// The first queued upload must initialize padding in a recycled tile.
+    recycled_tail: bool,
     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
     /// maps, written in place at first use and closes ([`objdirect`]); `None` otherwise.
     /// Never read back over PCIe: every snapshot, compare and merge path
@@ -2428,6 +2430,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            recycled_tail: false,
             object_direct: None,
             readback: None,
             held: Default::default(),
@@ -2676,8 +2679,8 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, optionally CPU-mapped; counted
-    /// apart from the copies of memory the GPU owns.
+    /// object's size on 64 KiB. The first upload initializes the object
+    /// and any nonzero padding. A directly mapped object uses fresh memory.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -2696,12 +2699,14 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+        let (buffer, object_direct, slab, recycled_tail) = if let Some((buffer, map)) = direct {
+            (buffer, Some(Box::new(objdirect::Direct::new(map))), None, false)
+        } else if let Some((buffer, recycled)) = crate::ownedslab::upload_buffer(size) {
+            (buffer, None, None, recycled)
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            (buffer, None, Some(placed), false)
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, false)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2710,6 +2715,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.recycled_tail = recycled_tail;
         shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4539,6 +4545,17 @@ pub(crate) enum Upload {
     Readback,
 }
 
+/// Reserve and submit exactly the same range. Only recycled objects need
+/// padding initialized, and only on the first upload. Later CPU writes
+/// still transfer just the title bytes, however often the object is locked.
+fn upload_len(len: u64, recycled_tail: bool, why: Upload) -> u64 {
+    if recycled_tail && matches!(why, Upload::First) {
+        len.next_multiple_of(1 << 16)
+    } else {
+        len
+    }
+}
+
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
 /// from `offset` in `upload` to the start of `copy` ahead of the
@@ -4649,7 +4666,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.staging.cut_from(upload_len(shadow.len, shadow.recycled_tail, why), &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -4711,17 +4728,21 @@ fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: 
 
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `upload_len` bytes at least).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    let len = shadow.len;
+    let len = upload_len(shadow.len, shadow.recycled_tail, why);
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let (into, padding) = unsafe { std::slice::from_raw_parts_mut(data, len as usize) }
+        .split_at_mut(shadow.len as usize);
+    // Never read beyond title memory. Clear only the stale suffix of this
+    // upload slice, in the same ordered transfer as the initial payload.
+    padding.fill(0);
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -5489,7 +5510,7 @@ fn lookup(
                     no_upload(copy);
                     return Err(UploadUnavailable);
                 }
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(upload_len(copy.len, copy.recycled_tail, Upload::First), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.

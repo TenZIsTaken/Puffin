@@ -5,7 +5,9 @@ import csv
 import ctypes as c
 from ctypes import wintypes as w
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import shutil
 import sys
 import time
 
@@ -98,7 +100,21 @@ class Windows:
         }
 
 
-def record(exe, directory, timeout):
+def storage_sample(root):
+    """System drive only. Preserve an empty field when a value is unavailable."""
+    row = {"system_free_bytes": None, "system_pagefile_bytes": None}
+    try:
+        row["system_free_bytes"] = shutil.disk_usage(root).free
+    except OSError:
+        pass
+    try:
+        row["system_pagefile_bytes"] = (root / "pagefile.sys").stat().st_size
+    except OSError:
+        pass
+    return row
+
+
+def record(exe, directory, timeout, system_root=None):
     win = Windows()
     end = time.monotonic() + timeout
     while not (found := win.find(exe)):
@@ -120,6 +136,8 @@ def record(exe, directory, timeout):
                     if win.wait(proc, 0) == 0:
                         break
                     raise
+                if system_root:
+                    row.update(storage_sample(system_root))
                 if writer is None:
                     writer = csv.DictWriter(output, fieldnames=row)
                     writer.writeheader()
@@ -139,6 +157,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path, help="exact path of the runtime to watch")
     parser.add_argument("--logs", type=Path)
+    parser.add_argument("--storage", action="store_true",
+                        help="include free space and pagefile.sys length on the Windows volume")
     parser.add_argument("--timeout", type=int, default=600, help="seconds to wait for the process")
     parser.add_argument("--min-seconds", type=int, default=0,
                         help="keep watching after shorter helper processes exit")
@@ -146,10 +166,14 @@ def main():
     if sys.platform != "win32":
         parser.error("Windows is required")
     exe = args.exe.resolve(strict=True)
+    root = Path(os.environ["SystemRoot"]).anchor if args.storage else None
+    if args.storage and not root:
+        parser.error("Cannot identify the Windows volume")
     print(f"Waiting for {exe}", flush=True)
     end = time.monotonic() + args.timeout
     while True:
-        path = record(exe, args.logs or exe.parent / "logs", max(0, end - time.monotonic()))
+        path = record(exe, args.logs or exe.parent / "logs", max(0, end - time.monotonic()),
+                      Path(root) if root else None)
         with path.open(encoding="utf-8", newline="") as stream:
             samples = sum(1 for _ in csv.DictReader(stream))
         if samples >= args.min_seconds or time.monotonic() >= end:

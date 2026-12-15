@@ -253,9 +253,11 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// The most recent distinct COM pins. Four slots cover an indirect
+    /// signature, its argument and count buffers, and a pipeline. The pins
+    /// themselves stay in refs or the recording through CLOSE. Eviction
+    /// only lets a future bind take another reference.
+    recent_refs: [usize; 4],
     hint: DrawHint,
     closed: bool,
     submitted: bool,
@@ -280,13 +282,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.recent_refs.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs.copy_within(..3, 1);
+        self.recent_refs[0] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -307,7 +310,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; 4];
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -567,11 +570,12 @@ fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
 struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
+    oldest_next: bool,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, oldest_next: false }
     }
 }
 
@@ -579,7 +583,7 @@ impl ReadyQueue {
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
+// When a blocking submission is waiting, a worker
 // draining a non-required background list yields at the very next chunk boundary
 // (1 chunk) so required work never waits behind multi-chunk future-frame lists.
 const WORKER_QUANTUM: usize = 1;
@@ -636,11 +640,31 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
     ready.remove(index)
 }
 
-fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
-    if submitting && let Some(required) = take_required(ready, by_size) {
+fn take_ready(ready: &mut ReadyQueue, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
+    if submitting && let Some(required) = take_required(&mut ready.queue, by_size) {
         return Some(required);
     }
-    ready.pop_front()
+    // Long lists can already be several chunks behind when submitted. Give
+    // them an early start while the title is still recording, but reserve
+    // every other background turn for the oldest list. Bound both the scan
+    // under READY and the distance a job can jump. Leave comparable jobs FIFO.
+    let oldest = std::mem::take(&mut ready.oldest_next);
+    if by_size && !oldest && ready.queue.len() > 1 {
+        let mut index = 0;
+        let mut best = ready.queue[0].remaining_work().saturating_add(CHUNK as u64);
+        for (i, rec) in ready.queue.iter().take(16).enumerate().skip(1) {
+            let work = rec.remaining_work();
+            if work > best {
+                index = i;
+                best = work;
+            }
+        }
+        if index != 0 {
+            ready.oldest_next = true;
+            return ready.queue.remove(index);
+        }
+    }
+    ready.queue.pop_front()
 }
 
 // Called with the current recording's inner lock, before taking its next
@@ -919,11 +943,28 @@ fn boost_owner(rec: &Recording) {
     }
 }
 
-fn wake_workers(wake_count: usize) {
-    if wake_count > 1 {
-        WORK.notify_all();
-    } else if wake_count == 1 {
-        WORK.notify_one();
+/// Waking every sleeper for two jobs makes the other workers contend
+/// with the submitter for READY before they can go back to sleep.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wake {
+    Only(usize),
+    All,
+}
+
+impl Wake {
+    fn for_jobs(jobs: usize, idle: usize) -> Self {
+        if idle > 1 && jobs >= idle { Self::All } else { Self::Only(jobs.min(idle)) }
+    }
+
+    fn notify(self) {
+        match self {
+            Self::All => WORK.notify_all(),
+            Self::Only(n) => {
+                for _ in 0..n {
+                    WORK.notify_one();
+                }
+            }
+        }
     }
 }
 
@@ -974,7 +1015,8 @@ pub(crate) struct Recording {
     handed_words: AtomicU64,
     translated_words: AtomicU64,
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
-    /// this recording (0 when none), for instant priority inheritance.
+    /// this recording (0 when none). Epoch zero reserves unstarted work.
+    /// Only active, odd epochs can inherit a blocked caller's priority.
     owner: AtomicU64,
 }
 
@@ -1113,10 +1155,31 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Takes it out of [`READY`] if no thread has taken it yet: the caller
-    /// translates it ([`Self::run`]).
+    /// While holding READY, a worker reserves the job it removed. If it gets
+    /// descheduled before starting, a blocked caller can still translate it.
+    /// A worker has only one reservation at a time. Its slot cannot be reused
+    /// while it is asleep, even if the caller drains and requeues the list.
+    fn reserve(&self, slot: usize) {
+        self.owner.store(pack_owner(slot, 0), Release);
+    }
+
+    fn start_reserved(&self, slot: usize, epoch: u64) -> bool {
+        debug_assert_eq!(epoch & 1, 1);
+        self.owner.compare_exchange(pack_owner(slot, 0), pack_owner(slot, epoch), AcqRel, Acquire).is_ok()
+    }
+
+    fn steal_reserved(&self) -> bool {
+        let owner = self.owner.load(Acquire);
+        matches!(unpack_owner(owner), Some((_, 0)))
+            && self.owner.compare_exchange(owner, 0, AcqRel, Acquire).is_ok()
+    }
+
+    /// Takes a queued or reserved job before its worker starts.
     fn claim(self: &Arc<Self>, queue: &Mutex<ReadyQueue>) -> bool {
         let mut ready = held(queue);
+        if self.steal_reserved() {
+            return true;
+        }
         match ready.queue.iter().position(|r| Arc::ptr_eq(r, self)) {
             Some(i) => {
                 ready.queue.remove(i);
@@ -1193,15 +1256,22 @@ impl Recording {
     fn run_inner(self: &Arc<Self>, worker: bool, slot: Option<usize>) -> Option<Arc<Self>> {
         let demand_prio = slot.is_some() && priority_mode() == PriorityMode::Demand;
         let active_epoch = slot.map(|s| (s, WORKER_SLOTS[s].begin_recording()));
-        let _owner_guard = active_epoch.map(|(s, ep)| {
+        let _owner_guard = if let Some((s, ep)) = active_epoch {
             let token = pack_owner(s, ep);
-            self.owner.store(token, Release);
-            OwnerGuard {
+            if !self.start_reserved(s, ep) {
+                // An inline caller took our reservation. Don't touch even
+                // the first chunk or clear a possible successor's token.
+                WORKER_SLOTS[s].end_recording();
+                return None;
+            }
+            Some(OwnerGuard {
                 owner: &self.owner,
                 worker: &WORKER_SLOTS[s],
                 token,
-            }
-        });
+            })
+        } else {
+            None
+        };
         if demand_prio
             && let Some((s, ep)) = active_epoch
             && self.required.load(Acquire)
@@ -1269,6 +1339,9 @@ impl Recording {
                             if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
+                            }
+                            if let Some(s) = slot {
+                                next.reserve(s);
                             }
                             return Some(next);
                         }
@@ -1350,7 +1423,9 @@ impl Drop for Recording {
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                let mut back = unsafe { Box::from_raw(inner.back as *mut List) };
+                // BACKS is unlocked before taking the idle host pool lock.
+                super::recycle_overflow(&mut back);
             }
         }
         // A partial recording can still refer to its words while close flushes it.
@@ -1458,18 +1533,27 @@ fn start() {
             loop {
                 let mut recording = {
                     let mut ready = held(&READY);
-                    // Try once per idle transition, off READY. Recheck the queue
-                    // after relocking, then sleep even if the restore failed.
-                    if ready.queue.is_empty()
-                        && prio_mode == PriorityMode::Demand
-                        && WORKER_SLOTS[slot].is_boosted()
-                    {
-                        drop(ready);
-                        WORKER_SLOTS[slot].ensure_normal();
-                        ready = held(&READY);
-                    }
+                    let mut restore = prio_mode == PriorityMode::Demand && WORKER_SLOTS[slot].is_boosted();
                     loop {
-                        if let Some(r) = take_ready(&mut ready.queue, SUBMITTING.load(Acquire) != 0, by_size) {
+                        if restore {
+                            // Keep the boost for consecutive required jobs.
+                            // Lowering priority can deschedule this worker for
+                            // several frames. Leave all background jobs in
+                            // READY until the worker actually gets to run.
+                            if SUBMITTING.load(Acquire) != 0
+                                && let Some(r) = take_required(&mut ready.queue, by_size)
+                            {
+                                r.reserve(slot);
+                                break r;
+                            }
+                            drop(ready);
+                            WORKER_SLOTS[slot].ensure_normal();
+                            restore = false; // Try once, even on OS failure.
+                            ready = held(&READY);
+                            continue;
+                        }
+                        if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0, by_size) {
+                            r.reserve(slot);
                             break r;
                         }
                         ready.idle += 1;
@@ -1478,12 +1562,6 @@ fn start() {
                     }
                 };
                 loop {
-                    if prio_mode == PriorityMode::Demand
-                        && WORKER_SLOTS[slot].is_boosted()
-                        && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
-                    {
-                        WORKER_SLOTS[slot].ensure_normal();
-                    }
                     match recording.run_slice(Some(slot)) {
                         Some(next) => recording = next,
                         None => break,
@@ -1567,14 +1645,14 @@ fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
-) -> (Option<Arc<Recording>>, usize, usize) {
+) -> (Option<Arc<Recording>>, Wake, usize) {
     if by_size && pending.len() > 1 {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(r.remaining_work()));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 16]>::with_capacity(pending.len());
     let mut ready = held(queue);
     if ready.queue.is_empty() {
-        return (None, 0, 0);
+        return (None, Wake::Only(0), 0);
     }
     for rec in pending {
         if !rec.done()
@@ -1593,7 +1671,7 @@ fn promote_pending(
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
-    let wake = remaining.min(ready.idle);
+    let wake = Wake::for_jobs(remaining, ready.idle);
     (first, wake, remaining)
 }
 
@@ -1634,6 +1712,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline = std::time::Duration::ZERO;
     let mut sleeping = std::time::Duration::ZERO;
     let mut inline_lists = 0usize;
+    let mut reclaimed = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 16]>::with_capacity(lists.len());
@@ -1693,7 +1772,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
         let (first, wake, mut queued) = promote_pending(&mut pending, &READY, by_size);
-        wake_workers(wake);
+        wake.notify();
         if let Some(rec) = first {
             run_inline(rec);
         }
@@ -1708,14 +1787,19 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     run_inline(rec);
                     continue;
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
+                // All remaining recordings are closed and off READY.
                 queued = 0;
             }
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
+            }
+            // A worker may have left READY without starting its first chunk.
+            // Race only its reservation, never an active translator.
+            if let Some(rec) = pending.iter().find(|rec| rec.steal_reserved()) {
+                reclaimed += 1;
+                run_inline(rec.clone());
+                continue;
             }
             if demand_boost {
                 for rec in &pending {
@@ -1773,6 +1857,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+            reclaimed,
             "deferred lists: submission time on the calling thread"
         );
         if let Some(t) = last_done {
@@ -2400,13 +2485,15 @@ impl<'a> Iterator for Commands<'a> {
     }
 }
 
-/// Only these calls change the root arguments of this recording without
-/// issuing commands. Keep the per-call wrappers in diagnostic builds so the
-/// writers and recording-time counters still see every call.
+/// Only setters which update this recording's state without issuing
+/// commands. Index/vertex bindings commonly interrupt a run of root
+/// arguments before the draw. Keep the per-call wrappers in diagnostic
+/// builds so the writers and recording-time counters still see every call.
 #[inline]
-fn root_bind(op: u64) -> bool {
+fn state_bind(op: u64) -> bool {
     !cfg!(feature = "diagnostics")
-        && (matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS)
+        && (matches!(op, TABLE | ROOT_VIEW | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS)
+            || op == Plain::QUAD_MASK as u64
             || op == Plain::COMPUTE_VIEW as u64
             || op == Plain::GRAPHICS_VIEW as u64
             || op == Plain::COMPUTE_CONSTANT as u64
@@ -2417,14 +2504,14 @@ fn root_bind(op: u64) -> bool {
 /// setters, in stream order, never across a draw, upload, cut, or the next
 /// abandonment check. A missing host skips just the first setter as before.
 #[inline]
-fn root_run<'a>(
+fn state_run<'a>(
     first: (u64, &'a [u64]),
     rest: &mut Commands<'a>,
     calls: &mut u64,
     mut bind: impl FnMut(u64, &'a [u64]),
 ) {
     bind(first.0, first.1);
-    while *calls % 64 != 63 && rest.0.first().is_some_and(|header| root_bind(header & 0xffff)) {
+    while *calls % 64 != 63 && rest.0.first().is_some_and(|header| state_bind(header & 0xffff)) {
         let (op, w) = rest.next().unwrap();
         *calls += 1;
         bind(op, w);
@@ -2432,8 +2519,26 @@ fn root_run<'a>(
 }
 
 #[inline]
-fn bind_root(s: &mut crate::draw::State, op: u64, w: &[u64]) {
+fn bind_state(s: &mut crate::draw::State, op: u64, w: &[u64]) {
     match op {
+        INDEX_BUFFER => {
+            // SAFETY: index_buffer copies a repr(C) view with u64/u32
+            // fields into aligned u64 storage. A null view clears the slot.
+            let views = unsafe { w[1..].align_to::<IndexView>() }.1;
+            s.set_index_buffer(views.first());
+        }
+        VERTEX_BUFFERS => {
+            let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+            if w[1] == 0 {
+                s.clear_vertex_buffers(start, count);
+            } else {
+                // SAFETY: vertex_buffers copies exactly count repr(C)
+                // integer views. Each view occupies two aligned words.
+                let views = unsafe { w[2..].align_to::<VertexView>() }.1;
+                s.set_vertex_buffers(start, &views[..count as usize]);
+            }
+        }
+        _ if op == Plain::QUAD_MASK as u64 => s.set_quad_mask(w[0]),
         TABLE => s.set_table_noted(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], (w[0] & 2 != 0).then_some(w[2])),
         ROOT_VIEW => s.set_view(w[0] & 1 != 0, (w[0] >> 32) as u32, w[1], w[2]),
         COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
@@ -2480,9 +2585,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if root_bind(op) {
+        if state_bind(op) {
             with_state(list, |_, s| {
-                root_run((op, w), &mut stream, &mut calls, |op, w| bind_root(s, op, w));
+                state_run((op, w), &mut stream, &mut calls, |op, w| bind_state(s, op, w));
             });
             continue;
         }
@@ -2757,6 +2862,53 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn descheduled_worker_cannot_start_a_stolen_or_requeued_list() {
+        let rec = job(false);
+        let queue = Mutex::new(ReadyQueue::new());
+        rec.reserve(0);
+        // An external call drains the prefix before the original worker runs.
+        assert!(rec.claim(&queue));
+        assert!(!rec.claim(&queue));
+        assert!(!rec.start_reserved(0, 1));
+        // A new chunk is reserved by a different worker. The previous
+        // worker waking up cannot mistake this reservation for its own.
+        rec.reserve(1);
+        assert!(!rec.start_reserved(0, 1));
+        assert!(rec.start_reserved(1, 3));
+        assert!(!rec.claim(&queue));
+        assert!(!rec.steal_reserved());
+        assert_eq!(unpack_owner(rec.owner.load(Acquire)), Some((1, 3)));
+    }
+
+    #[test]
+    fn reservation_has_exactly_one_winner_under_simultaneous_claims() {
+        let rec = job(true);
+        let barrier = std::sync::Barrier::new(2);
+        let n = 128;
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut started = Vec::new();
+                for epoch in 0..n {
+                    rec.reserve(2);
+                    barrier.wait();
+                    started.push(rec.start_reserved(2, 2 * epoch + 1));
+                    barrier.wait();
+                }
+                started
+            });
+            let mut inline = Vec::new();
+            for _ in 0..n {
+                barrier.wait();
+                inline.push(rec.steal_reserved());
+                barrier.wait();
+            }
+            for (started, stolen) in worker.join().unwrap().into_iter().zip(inline) {
+                assert_ne!(started, stolen);
+            }
+        });
+    }
+
+    #[test]
     fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
         let direct = super::upload_tests::closed_list();
         let direct_ptr: This = (&raw const *direct).cast();
@@ -2799,11 +2951,12 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
+                ..ReadyQueue::new()
             });
             let (first, wake, remaining) = promote_pending(&mut pending, &queue, by_size);
             assert_eq!(remaining, 2);
             let first = first.unwrap();
-            assert_eq!(wake, 2);
+            assert_eq!(wake, Wake::Only(2));
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
             assert!(Arc::ptr_eq(&first, expected[0]));
             let ready = held(&queue);
@@ -2829,15 +2982,25 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
+            ..ReadyQueue::new()
         });
         let (first, wake, remaining) = promote_pending(&mut pending, &queue, true);
         assert_eq!(remaining, 2);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
-        assert_eq!(wake, 1);
+        assert_eq!(wake, Wake::Only(1));
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn wake_every_worker_only_when_the_backlog_needs_them_all() {
+        assert_eq!(Wake::for_jobs(0, 6), Wake::Only(0));
+        assert_eq!(Wake::for_jobs(6, 0), Wake::Only(0));
+        assert_eq!(Wake::for_jobs(2, 6), Wake::Only(2));
+        assert_eq!(Wake::for_jobs(6, 6), Wake::All);
+        assert_eq!(Wake::for_jobs(9, 6), Wake::All);
     }
 
     #[test]
@@ -2977,7 +3140,7 @@ mod scheduler_tests {
     fn external_caller_can_claim_work_handed_back_before_wait_registration() {
         let rec = job(false);
         let urgent = job(true);
-        let queue = Mutex::new(ReadyQueue { queue: VecDeque::from([urgent.clone()]), idle: 0 });
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::from([urgent.clone()]), ..ReadyQueue::new() });
         std::thread::scope(|scope| {
             let mut inner = held(&rec.inner);
             inner.scheduled = true;
@@ -3040,15 +3203,37 @@ mod scheduler_tests {
     #[test]
     fn early_priority_is_stable_and_normal_work_stays_fifo() {
         let [a, b, c, d] = [job(false), job(true), job(false), job(true)];
-        let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
-        let mut fifo = queue.clone();
+        let jobs = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
+        let mut queue = ReadyQueue { queue: jobs.clone(), ..ReadyQueue::new() };
+        let mut fifo = ReadyQueue { queue: jobs, ..ReadyQueue::new() };
         for expected in [&b, &d, &a, &c] {
             assert!(Arc::ptr_eq(&take_ready(&mut queue, true, false).unwrap(), expected));
         }
-        assert!(queue.is_empty());
+        assert!(queue.queue.is_empty());
         for expected in [&a, &b, &c, &d] {
             assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn large_background_jobs_can_start_early_but_never_block_fifo_progress() {
+        let [a, b, c, big, tie] = std::array::from_fn(|_| job(false));
+        for rec in [&big, &tie] {
+            rec.handed_words.store(4 * CHUNK as u64, Release);
+        }
+        let jobs = VecDeque::from([a.clone(), b.clone(), c.clone(), big.clone(), tie.clone()]);
+        let mut fifo = ReadyQueue { queue: jobs.clone(), ..ReadyQueue::new() };
+        assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, false).unwrap(), &a));
+        let mut ready = ReadyQueue { queue: jobs, ..ReadyQueue::new() };
+        assert!(Arc::ptr_eq(&take_ready(&mut ready, false, true).unwrap(), &big));
+        let urgent = job(true);
+        ready.queue.push_back(urgent.clone());
+        assert!(Arc::ptr_eq(&take_ready(&mut ready, true, true).unwrap(), &urgent));
+        // Required work doesn't consume the oldest background job's turn.
+        for expected in [&a, &tie, &b, &c] {
+            assert!(Arc::ptr_eq(&take_ready(&mut ready, false, true).unwrap(), expected));
+        }
+        assert!(ready.queue.is_empty());
     }
 
     #[test]
@@ -3059,11 +3244,14 @@ mod scheduler_tests {
         tie_a.handed_words.store(500, Release);
         huge.handed_words.store(2000, Release);
         tie_b.handed_words.store(500, Release);
-        let mut queue = VecDeque::from([bg.clone(), small.clone(), tie_a.clone(), huge.clone(), tie_b.clone()]);
+        let mut queue = ReadyQueue {
+            queue: VecDeque::from([bg.clone(), small.clone(), tie_a.clone(), huge.clone(), tie_b.clone()]),
+            ..ReadyQueue::new()
+        };
         for expected in [&huge, &tie_a, &tie_b, &small, &bg] {
             assert!(Arc::ptr_eq(&take_ready(&mut queue, true, true).unwrap(), expected));
         }
-        assert!(queue.is_empty());
+        assert!(queue.queue.is_empty());
     }
 
     #[test]
@@ -3326,6 +3514,74 @@ mod pool_tests {
     use super::*;
 
     #[test]
+    fn spare_and_completed_hosts_share_both_idle_limits() {
+        use crate::list::{IDLE_MOST, idle_room};
+        let (count, bytes) = IDLE_MOST;
+        assert!(idle_room(count - 1, bytes - 1, 1));
+        assert!(idle_room(count - 1, bytes, 0));
+        assert!(!idle_room(count, 0, 0));
+        assert!(!idle_room(0, bytes, 1));
+        assert!(!idle_room(0, 1, u64::MAX));
+    }
+
+    #[test]
+    #[ignore = "fresh native D3D12 process with LARP_RECYCLE_SPARE_HOSTS=1 and LARP_DEFER_LISTS=1, run alone"]
+    fn hardware_detached_overflow_recycles_only_the_unused_host() {
+        use crate::list::{self, Made, boxed, host_list, idle_list};
+        use windows::core::Interface;
+        assert!(on() && deferring() && list::recycle_spare_hosts());
+        for kind in [0, 2] {
+            let compute = compute_for(kind);
+            let backs = &BACKS[usize::from(compute)];
+            let record = || {
+                let mut front = boxed(kind, std::ptr::null(), Made::Front);
+                front.thin.begin(kind, std::ptr::null());
+                let rec = front.thin.recording.clone().unwrap();
+                // Drain RESET and CLOSE here so no worker can hold the last
+                // reference while the test observes the two pools.
+                held(&rec.inner).scheduled = true;
+                front.thin.close();
+                assert!(rec.run(false).is_none() && rec.done());
+                front
+            };
+            let fillers: Vec<_> = (0..BACKS_MOST).map(|_| record()).collect();
+            let abandoned = record();
+            let mut front = record();
+            drop(fillers);
+            assert_eq!(held(backs).len(), BACKS_MOST);
+            drop(abandoned);
+            assert!(idle_list(compute).is_none(), "never submitted");
+
+            let ptr: This = (&raw mut *front).cast_const().cast();
+            let back = submitted(&[ptr])[0];
+            let active = host_list(back).unwrap().list.as_raw();
+            let (flight, order) = if kind == 0 {
+                list::detach(&[back])
+            } else {
+                let (_, flight, order) = list::detach_parts(&[back]).pop().unwrap();
+                (flight, order)
+            };
+            assert_eq!(order, [0]);
+            let spare = host_list(back).unwrap().list.as_raw();
+            assert_ne!(active, spare);
+            drop(front);
+            assert_eq!(held(backs).len(), BACKS_MOST);
+            assert!(idle_list(!compute).is_none());
+            let reused = idle_list(compute).expect("overflow returned the replacement");
+            assert_eq!(reused.list.as_raw(), spare);
+            assert!(reused.released());
+            reused.open();
+            assert!(!reused.released());
+            reused.close();
+            reused.release();
+            assert!(reused.released());
+            assert_eq!(flight[0].host().list.as_raw(), active);
+            assert!(!flight[0].host().released());
+            assert!(idle_list(compute).is_none());
+        }
+    }
+
+    #[test]
     fn the_pool_keeps_at_most_its_bytes() {
         let mut pool = Pool::new();
         // 1,024 streams grown to the most a stream may be kept at: 48 MiB
@@ -3469,7 +3725,7 @@ mod chunk_tests {
 
     #[test]
     #[cfg(not(feature = "diagnostics"))]
-    fn root_batches_preserve_order_and_stop_at_commands_and_abandonment_checks() {
+    fn state_batches_preserve_order_and_stop_at_commands_and_abandonment_checks() {
         let mut f = Front::default();
         f.begin(0, std::ptr::null());
         // Payload words may look like opcodes. A run cannot include any
@@ -3478,21 +3734,26 @@ mod chunk_tests {
         f.put(ROOT_VIEW, &[1, 200, 16]);
         f.put(Plain::GRAPHICS_VIEW as u64, &[0, 300]);
         f.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        f.put(INDEX_BUFFER, &[1, 0x1000, (42 << 32) | 128]);
+        f.put(VERTEX_BUFFERS, &[2 << 32, 1, 0x2000, (16 << 32) | 512, 0x3000, (8 << 32) | 256]);
+        f.put(Plain::QUAD_MASK as u64, &[u64::MAX]);
+        f.put(VERTEX_BUFFERS, &[2 << 32, 0]);
+        f.put(INDEX_BUFFER, &[0]);
         f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
         f.put(GRAPHICS_CONSTANTS, &[2, 3, UPLOAD, CLOSE]);
         f.put(COMPUTE_CONSTANTS, &[3, 0]);
         f.put(CLOSE, &[]);
         let mut state = crate::draw::State::default();
-        for (mut calls, lengths) in [(0, vec![4, 2]), (60, vec![2, 2, 2])] {
+        for (mut calls, lengths) in [(0, vec![9, 2]), (60, vec![2, 7, 2])] {
             let mut stream = Commands(&f.words);
             let mut seen = Vec::new();
             let mut runs = Vec::new();
             while let Some((op, w)) = stream.next() {
                 calls += 1;
-                if root_bind(op) {
+                if state_bind(op) {
                     let before = seen.len();
-                    root_run((op, w), &mut stream, &mut calls, |op, w| {
-                        bind_root(&mut state, op, w);
+                    state_run((op, w), &mut stream, &mut calls, |op, w| {
+                        bind_state(&mut state, op, w);
                         seen.push((op, w));
                     });
                     runs.push(seen.len() - before);
@@ -3762,6 +4023,34 @@ mod upload_tests {
             crate::pipeline::hint_recorded(ptr, None);
             com_release(ptr);
         }
+    }
+
+    #[test]
+    fn alternating_pins_survive_handover_but_never_cross_recordings() {
+        extern "system" fn keep(_: This) -> u32 { 1 }
+        let table = [std::ptr::null(), keep as *const (), keep as *const ()];
+        let interfaces = [table.as_ptr(); 5];
+        let pointers = interfaces.each_ref().map(|p| std::ptr::from_ref(p).cast::<Object>());
+        let mut front = super::Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // Keep this recording off the global worker queue. The fixture
+        // owns each interface until all recording references are gone.
+        super::held(&recording.inner).scheduled = true;
+        for _ in 0..128 {
+            for &p in &pointers[..4] {
+                front.retain(p);
+            }
+            front.put(super::Plain::STENCIL_REF as u64, &[1]);
+            front.hand_over();
+        }
+        assert_eq!(super::held(&recording.inner).refs.len(), 4);
+        front.retain(pointers[4]);
+        front.retain(pointers[0]); // evicted but its older pin is still valid
+        assert_eq!(front.refs, [pointers[4] as usize, pointers[0] as usize]);
+        front.begin(0, std::ptr::null());
+        front.retain(pointers[0]);
+        assert_eq!(front.refs, [pointers[0] as usize]);
     }
 
     #[test]

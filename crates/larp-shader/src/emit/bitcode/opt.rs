@@ -65,6 +65,8 @@ use crate::emit::shader::{
 mod amd_branches;
 mod guarded;
 mod metal_interpolation;
+mod predicate;
+mod stride;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -1403,16 +1405,22 @@ impl Module {
         const SINK_THRESHOLD: usize = 48;
         const REMAT_THRESHOLD: usize = 64;
         let tree = self.dominator_tree();
-        let (_, _, _, _, _, initial_peak) = self.compute_liveness_info(&tree);
-        if initial_peak < SINK_THRESHOLD {
+        let initial = self.compute_liveness_info(&tree);
+        if initial.5 < SINK_THRESHOLD {
             return;
         }
+        // Keep one snapshot across the threshold check and no-op rounds.
+        // A round that moves or clones instructions invalidates it for
+        // the next round, including when we advance to another phase.
+        let mut live = Some(initial);
         let loop_depth = self.loop_depths(&tree);
         let effects = self.effects();
 
         // Phase 1: Cross-block zero-cost code sinking (up to 4 passes for chains).
         for _ in 0..4 {
-            let (cross_idx, words, live_in, _, peak_in_blk, _) = self.compute_liveness_info(&tree);
+            let (cross_idx, words, live_in, _, peak_in_blk, _) =
+                live.get_or_insert_with(|| self.compute_liveness_info(&tree));
+            let words = *words;
             let nb = self.blocks.len();
             let ni = self.insts.len();
             let mut lca = vec![usize::MAX; ni];
@@ -1503,6 +1511,7 @@ impl Module {
             if !any_sunk {
                 break;
             }
+            live = None;
             for &b in &tree.order {
                 let mut new_body = std::mem::take(&mut prefix[b]);
                 for id in self.blocks[b].body.drain(..) {
@@ -1517,8 +1526,9 @@ impl Module {
         // Phase 2: Selective rematerialization of cheap ops across high-pressure blocks.
         for _ in 0..2 {
             let (cross_idx, words, live_in, _, peak_in_blk, cur_peak) =
-                self.compute_liveness_info(&tree);
-            if cur_peak < REMAT_THRESHOLD || words == 0 {
+                live.get_or_insert_with(|| self.compute_liveness_info(&tree));
+            let words = *words;
+            if *cur_peak < REMAT_THRESHOLD || words == 0 {
                 break;
             }
             let ni = self.insts.len();
@@ -1617,6 +1627,7 @@ impl Module {
             if per_blk_repl.is_empty() {
                 break;
             }
+            live = None;
             for &b in &tree.order {
                 let mut pref = std::mem::take(&mut remat_prefix[b]);
                 if !pref.is_empty() {
@@ -1657,7 +1668,8 @@ impl Module {
         if mode != SinkRematMode::CrossBlockRematAndIntraBlock {
             return;
         }
-        let (cross_idx, words, _, live_out, _, _) = self.compute_liveness_info(&tree);
+        let (cross_idx, words, _, live_out, _, _) =
+            live.unwrap_or_else(|| self.compute_liveness_info(&tree));
         let effects = self.effects();
         for &b in &tree.order {
             if self.blocks[b].body.len() < 12 {
@@ -2289,6 +2301,9 @@ impl Module {
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
+            if self.pixel_stage && passes & FOLD != 0 && predicate::enabled() {
+                self.fold_literal_mask_selects();
+            }
             self.drop_dead();
             self.dedup_barriers();
             self.narrow_barrier_modes();
@@ -7363,6 +7378,24 @@ impl Module {
         true
     }
 
+    fn diamond_use_sites(&self, tree: &Tree) -> Vec<Vec<(usize, Option<u32>)>> {
+        let mut uses = vec![Vec::new(); self.insts.len()];
+        for &b in &tree.order {
+            let block = &self.blocks[b];
+            for &id in block.phis.iter().chain(&block.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize].push((b, Some(id)));
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = block.term {
+                uses[u as usize].push((b, None));
+            }
+        }
+        uses
+    }
+
     fn fuse_same_cond_diamonds(&mut self) -> bool {
         let mut any_changed = false;
         for _round in 0..32 {
@@ -7372,36 +7405,7 @@ impl Module {
             let tree = self.dominator_tree();
             let effects = self.effects();
             let nb = self.blocks.len();
-            let mut def_block = vec![usize::MAX; self.insts.len()];
-            for &b in &tree.order {
-                for &p in &self.blocks[b].phis {
-                    def_block[p as usize] = b;
-                }
-                for &id in &self.blocks[b].body {
-                    def_block[id as usize] = b;
-                }
-            }
-            let _ = &def_block;
-            let mut use_sites: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); self.insts.len()];
-            for &b in &tree.order {
-                for &p in &self.blocks[b].phis {
-                    for_each_operand(&self.insts[p as usize].op, |v| {
-                        if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(p)));
-                        }
-                    });
-                }
-                for &id in &self.blocks[b].body {
-                    for_each_operand(&self.insts[id as usize].op, |v| {
-                        if let V::Inst(u) = v {
-                            use_sites[u as usize].push((b, Some(id)));
-                        }
-                    });
-                }
-                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
-                    use_sites[u as usize].push((b, None));
-                }
-            }
+            let mut round_uses = None;
 
             let collect_region = |start: usize,
                                   entry: usize,
@@ -7586,6 +7590,9 @@ impl Module {
                     continue;
                 }
 
+                // A matching pair is uncommon. Capture the original
+                // graph once, before this round can make its first edit.
+                let use_sites = round_uses.get_or_insert_with(|| self.diamond_use_sites(&tree));
                 let join1_body_set: FxHashSet<u32> = self.blocks[join1].body.iter().copied().collect();
                 let reg_t2_set: FxHashSet<usize> = reg_t2.iter().copied().collect();
                 let reg_f2_set: FxHashSet<usize> = reg_f2.iter().copied().collect();
@@ -9396,9 +9403,22 @@ impl Module {
                 } else {
                     self.raw_load_terms_offset(*index, true)
                 };
-                let Some((terms, off, clamped_2gb, shift_guard, align_block)) = address else {
+                let Some((mut terms, mut off, clamped_2gb, shift_guard, align_block)) = address else {
                     continue;
                 };
+                // A cyclic index normally makes even the last literal add
+                // opaque. Split it only if this loop proves the whole access
+                // stays below the guard, including the largest view shift.
+                if self.bounded_stride_loads
+                    && clamped_2gb
+                    && align_block.is_none()
+                    && off == 0
+                    && let [at] = terms.as_mut_slice()
+                    && let Some((base, delta)) = self.bounded_stride_address(b, *at, shift_guard, width)
+                {
+                    *at = base;
+                    off = delta;
+                }
                 if !terms.is_empty() && off >= 0x1000_0000 {
                     continue;
                 }
@@ -10214,6 +10234,56 @@ impl Module {
         any_changed
     }
 
+    /// Only reciprocal square roots need a user list in the legacy
+    /// multiply pass. Preserve both visit orders, including phi uses,
+    /// back-edges and repeated operands of the same instruction.
+    fn rsqrt_users(&self, reached: &[bool], protected: &[bool]) -> Vec<(usize, u32, V, Vec<u32>)> {
+        let mut sites = Vec::new();
+        if !self.funcs.iter().any(|f| f.name == "dx.op.unary.f32") {
+            return sites;
+        }
+        let mut cond_used = vec![false; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if reached[b] && let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                cond_used[u as usize] = true;
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if !protected[id as usize] && !cond_used[id as usize]
+                    && let Some(dot) = self.unary_arg(V::Inst(id), "dx.op.unary.f32", 25)
+                {
+                    sites.push((b, id, dot, Vec::new()));
+                }
+            }
+        }
+        if sites.is_empty() {
+            return sites;
+        }
+        let mut slot = vec![u32::MAX; self.insts.len()];
+        for (n, &(_, id, _, _)) in sites.iter().enumerate() {
+            slot[id as usize] = n as u32;
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && let Some((_, _, _, users)) = sites.get_mut(slot[u as usize] as usize)
+                    {
+                        users.push(id);
+                    }
+                });
+            }
+        }
+        sites
+    }
+
     fn simplify_legacy_muls(&mut self) -> bool {
         if crate::emit::shader_opt() & crate::emit::FAST_MUL_LEGACY == 0 {
             return false;
@@ -10247,73 +10317,41 @@ impl Module {
         self.backward_cone(&seeds, &mut protected);
 
         let mut rsqrt_changed = false;
-        let mut users_of: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
-        let mut cond_used: Vec<bool> = vec![false; self.insts.len()];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &id in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[id as usize].op, |v| {
-                    if let V::Inst(u) = v {
-                        users_of[u as usize].push(id);
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
-                cond_used[u as usize] = true;
-            }
-        }
         let mut clamp_sites: Vec<(usize, u32, V)> = Vec::new();
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
+        for (b, r_id, dot, r_users) in self.rsqrt_users(&reached, &protected) {
+            if r_users.is_empty() || self.min_positive_bound(dot, 4).is_some() {
                 continue;
             }
-            for &r_id in &blk.body {
-                if protected[r_id as usize] || cond_used[r_id as usize] {
-                    continue;
+            let mut terms: Vec<V> = Vec::new();
+            if !self.collect_finite_square_terms(dot, &mut terms, 6) || terms.is_empty() {
+                continue;
+            }
+            let mut has_mul = false;
+            let all_safe = r_users.iter().all(|&uid| {
+                if protected[uid as usize] {
+                    return false;
                 }
-                let Some(dot) = self.unary_arg(V::Inst(r_id), "dx.op.unary.f32", 25) else {
-                    continue;
-                };
-                if self.min_positive_bound(dot, 4).is_some() {
-                    continue;
-                }
-                let mut terms: Vec<V> = Vec::new();
-                if !self.collect_finite_square_terms(dot, &mut terms, 6) || terms.is_empty() {
-                    continue;
-                }
-                let r_users = &users_of[r_id as usize];
-                if r_users.is_empty() {
-                    continue;
-                }
-                let mut has_mul = false;
-                let all_safe = r_users.iter().all(|&uid| {
-                    if protected[uid as usize] {
-                        return false;
+                match self.insts[uid as usize].op {
+                    Op::Bin(Bin::Mul, ma, mb) => {
+                        let other = if ma == V::Inst(r_id) {
+                            mb
+                        } else if mb == V::Inst(r_id) {
+                            ma
+                        } else {
+                            return false;
+                        };
+                        has_mul = true;
+                        self.zero_when_terms_zero(other, dot, &terms, 3)
                     }
-                    match self.insts[uid as usize].op {
-                        Op::Bin(Bin::Mul, ma, mb) => {
-                            let other = if ma == V::Inst(r_id) {
-                                mb
-                            } else if mb == V::Inst(r_id) {
-                                ma
-                            } else {
-                                return false;
-                            };
-                            has_mul = true;
-                            self.zero_when_terms_zero(other, dot, &terms, 3)
-                        }
-                        Op::Cmp(pred::OEQ, ca, cb) => {
-                            (ca == V::Inst(r_id) && self.f32_value(cb) == Some(0.0))
-                                || (cb == V::Inst(r_id) && self.f32_value(ca) == Some(0.0))
-                        }
-                        _ => false,
+                    Op::Cmp(pred::OEQ, ca, cb) => {
+                        (ca == V::Inst(r_id) && self.f32_value(cb) == Some(0.0))
+                            || (cb == V::Inst(r_id) && self.f32_value(ca) == Some(0.0))
                     }
-                });
-                if has_mul && all_safe {
-                    clamp_sites.push((b, r_id, dot));
+                    _ => false,
                 }
+            });
+            if has_mul && all_safe {
+                clamp_sites.push((b, r_id, dot));
             }
         }
         if !clamp_sites.is_empty() {
@@ -11523,12 +11561,44 @@ impl Module {
         state
     }
 
+    /// The folds below require a wave operation (including selects of
+    /// waveReadLaneFirst) or a handle with the non-uniform flag set.
+    /// Dead declarations may cost an extra analysis but cannot omit one.
+    fn needs_wave_folds(&self, strict: bool) -> bool {
+        if self.funcs.iter().any(|f| f.name.starts_with("dx.op.wave")) {
+            return true;
+        }
+        // Removed instructions can have obsolete function IDs after
+        // drop_unused_functions. Visit only instructions still in blocks.
+        self.blocks.iter().any(|block| {
+            block.phis.iter().chain(&block.body).any(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    return false;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                (name == "dx.op.createHandleFromHeap"
+                    || (strict && name == "dx.op.createHandleFromBinding"))
+                    && args.get(3).is_some_and(|&v| self.int_k(v) == Some((1, 1)))
+            })
+        })
+    }
+
     /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform,
     /// clears `nonUniformIndex` on uniform handles, and folds uniform wave broadcasts.
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let (strict, nvidia) = self.wave_uniform_mode();
+        if !self.needs_wave_folds(strict) {
+            return false;
+        }
         let facts = self.wave_uniformity_impl(false);
-        let active_facts = (strict && self.pixel_stage).then(|| self.wave_uniformity_impl(true));
+        // Helper-lane selects are the only cases requiring a second
+        // fixed point over just the active lanes. Compute it on first use.
+        let active_facts = std::cell::OnceCell::new();
+        let active_at = |v, b| {
+            active_facts
+                .get_or_init(|| self.wave_uniformity_impl(true))
+                .at(v, b)
+        };
         // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
         // (directly or via `annotateHandle`) on AMD to prevent driver compiler crashes.
         let mut keep_nu = vec![false; self.insts.len()];
@@ -11575,17 +11645,17 @@ impl Module {
             if here == usize::MAX {
                 continue;
             }
-            if let Some(ref af) = active_facts
+            if strict && self.pixel_stage
                 && let Op::Select(c, t, f) = inst.op
             {
-                if self.is_helper_lane(c) && self.wave_rlf_arg(f) == Some(t) && af.at(t, here) {
+                if self.is_helper_lane(c) && self.wave_rlf_arg(f) == Some(t) && active_at(t, here) {
                     repl[id] = Some(t);
                     any_repl = true;
                     continue;
                 }
                 if self.bool_not(c).is_some_and(|nc| self.is_helper_lane(nc))
                     && self.wave_rlf_arg(t) == Some(f)
-                    && af.at(f, here)
+                    && active_at(f, here)
                 {
                     repl[id] = Some(f);
                     any_repl = true;
@@ -13582,6 +13652,82 @@ mod tests {
     }
 
     #[test]
+    fn pass_inputs_rsqrt_uses_include_back_edges_and_repeated_operands() {
+        let mut s = Shader::new(false);
+        let b = s.m.new_block();
+        let dead = s.m.new_block();
+        let zero = s.m.f32(0);
+        s.m.terminate(s.entry, Term::Br(b));
+        let phi = s.m.phi(b, s.t.f32);
+        let root = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[phi]);
+        let protected = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 25, &[zero]);
+        let other = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[root]);
+        let twice = s.m.bin(b, Bin::Mul, root, root);
+        s.m.set_phi(phi, vec![(zero, s.entry), (root, b)]);
+        s.m.terminate(b, Term::Br(b));
+        s.m.bin(dead, Bin::Add, root, protected);
+        s.m.terminate(dead, Term::Ret);
+        let id = |v| match v {
+            V::Inst(i) => i,
+            _ => unreachable!(),
+        };
+        let mut skip = vec![false; s.m.insts.len()];
+        skip[id(protected) as usize] = true;
+        let uses = s.m.rsqrt_users(&s.m.reached(), &skip);
+        assert_eq!(
+            uses,
+            [(b, id(root), phi, vec![id(phi), id(other), id(twice), id(twice)])]
+        );
+    }
+
+    #[test]
+    fn pass_inputs_wave_fold_checks_handle_flags_without_wave_intrinsics() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let yes = s.m.bool(true);
+        let no = s.m.bool(false);
+        s.m.set_wave_uniform(true, true);
+        let handle = s.op(
+            b, "createHandleFromHeap", Attr::ReadNone, s.t.handle, 218, &[zero, no, yes],
+        );
+        s.m.terminate(b, Term::Ret);
+        assert!(s.m.needs_wave_folds(false));
+        assert!(s.m.fold_uniform_wave_reads());
+        let args = s.m.call_args(handle, "dx.op.createHandleFromHeap").unwrap();
+        assert_eq!(args[3], no);
+        assert!(!s.m.needs_wave_folds(true));
+        assert!(!s.m.fold_uniform_wave_reads());
+    }
+
+    #[test]
+    fn pass_inputs_helper_select_needs_active_lane_facts_in_both_polarities() {
+        for inverted in [false, true] {
+            let mut s = Shader::new(true);
+            s.m.set_wave_uniform(true, true);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let helper = s.op(b, "isHelperLane.i1", Attr::ReadNone, s.t.i1, 221, &[]);
+            let lane = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let value = s.m.select(b, helper, lane, zero);
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[value]);
+            let selected = if inverted {
+                let yes = s.m.bool(true);
+                let active = s.m.bin(b, Bin::Xor, helper, yes);
+                s.m.select(b, active, first, value)
+            } else {
+                s.m.select(b, helper, value, first)
+            };
+            let dst = s.m.global("out", s.t.i32, 3);
+            let store = s.m.store_id(b, dst, selected);
+            s.m.terminate(b, Term::Ret);
+            assert!(!s.m.wave_uniformity_impl(false).at(value, b));
+            assert!(s.m.fold_uniform_wave_reads());
+            assert!(matches!(s.m.insts[store as usize].op, Op::Store(_, v) if v == value));
+        }
+    }
+
+    #[test]
     fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
         for holds in [true, false] {
             let mut m = Module::default();
@@ -14351,6 +14497,114 @@ mod tests {
             139,
             &[handle, address, unused, one, four],
         )
+    }
+
+    // Mesh record indexing and the separate counter inserted by the
+    // lowerer. The record count is unknown until the shader runs.
+    fn stride_loop(heap: bool, step: u32, limit: u32) -> (Shader, usize, V, Vec<V>) {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let b = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let step = s.m.i32(step);
+        let cap = s.m.i32(limit);
+        let stride = s.m.i32(60);
+        let mask = s.m.i32(12);
+        let handle = if heap {
+            s.heap_handle(entry, one, false, false, (11, 0))
+        } else {
+            s.root_srv_handle(3)
+        };
+        let ptr = s.m.global("record_count", s.t.i32, 3);
+        let count = s.m.load(entry, ptr);
+        let shift = s.m.bin(entry, Bin::And, count, mask);
+        s.m.terminate(entry, Term::Br(b));
+        let index = s.m.phi(b, s.t.i32);
+        let watchdog = s.m.phi(b, s.t.i32);
+        let base = s.m.bin(b, Bin::Mul, index, stride);
+        let mut values = Vec::new();
+        for delta in [0, 4, 8, 12] {
+            let off = if delta == 0 {
+                base
+            } else {
+                let k = s.m.i32(delta);
+                s.m.bin(b, Bin::Add, base, k)
+            };
+            let sum = s.m.bin(b, Bin::Add, off, shift);
+            let at = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[off, sum]);
+            let read = raw(&mut s, b, handle, at, true);
+            values.push(s.m.extract(b, read, 0));
+        }
+        let next = s.m.bin(b, Bin::Add, index, step);
+        let tick = s.m.bin(b, Bin::Add, one, watchdog);
+        s.m.set_phi(index, vec![(zero, entry), (next, b)]);
+        s.m.set_phi(watchdog, vec![(tick, b), (zero, entry)]);
+        let done = s.m.cmp(b, pred::IUGE, next, count);
+        let expired = s.m.cmp(b, pred::IUGE, tick, cap);
+        let stop = s.m.bin(b, Bin::Or, done, expired);
+        s.m.terminate(b, Term::CondBr(stop, exit, b));
+        s.m.terminate(exit, Term::Ret);
+        (s, b, index, values)
+    }
+
+    #[test]
+    fn bounded_stride_widens_with_an_independent_loop_limit() {
+        for heap in [false, true] {
+            let (mut s, b, _, values) = stride_loop(heap, 1, 256);
+            let name = "dx.op.rawBufferLoad.f32";
+            let reads = calls(&s.m, b, name);
+            assert_eq!(reads.len(), 4);
+            let guarded = s.m.call_args(reads[0], name).unwrap()[2];
+            assert!(!s.m.widen_regions(false, true));
+            s.m.bounded_stride_loads = true;
+            assert!(s.m.widen_regions(false, true));
+            assert_eq!(calls(&s.m, b, name), [reads[0]]);
+            let args = s.m.call_args(reads[0], name).unwrap();
+            assert_eq!(args[2], guarded);
+            assert_eq!(s.m.int_k(args[4]), Some((8, 15)));
+            for (lane, v) in values.into_iter().enumerate() {
+                assert!(matches!(instruction(&s.m, v), Op::Extract(src, n)
+                    if *src == reads[0] && *n == lane as u32));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_stride_refuses_unequal_counters_wrap_and_saturation() {
+        for (step, limit) in [(3, 256), (1, 0), (1, 40_000_000), (1, u32::MAX)] {
+            let (mut s, _, _, _) = stride_loop(true, step, limit);
+            s.m.bounded_stride_loads = true;
+            assert!(!s.m.widen_regions(false, true));
+        }
+    }
+
+    #[test]
+    fn bounded_stride_requires_exit_on_cap_and_zero_entry() {
+        for fault in ["both", "back", "initial"] {
+            let (mut s, b, index, _) = stride_loop(false, 1, 256);
+            s.m.bounded_stride_loads = true;
+            let Some(Term::CondBr(stop, exit, _)) = s.m.blocks[b].term else {
+                unreachable!()
+            };
+            match fault {
+                "both" => {
+                    let V::Inst(id) = stop else { unreachable!() };
+                    let Op::Bin(_, x, y) = s.m.insts[id as usize].op else { unreachable!() };
+                    s.m.insts[id as usize].op = Op::Bin(Bin::And, x, y);
+                }
+                "back" => s.m.blocks[b].term = Some(Term::CondBr(stop, b, exit)),
+                "initial" => {
+                    let V::Inst(id) = index else { unreachable!() };
+                    let one = s.m.i32(1);
+                    let Op::Phi(edges) = &mut s.m.insts[id as usize].op else { unreachable!() };
+                    edges[0].0 = one;
+                }
+                _ => unreachable!(),
+            }
+            assert!(!s.m.widen_regions(false, true));
+        }
     }
 
     #[test]
@@ -15634,6 +15888,44 @@ mod pr3145_tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn pass_inputs_diamond_sites_preserve_phi_and_branch_uses() {
+        let Diamond { k: Kit { mut m, b, .. }, x, y, c, then, other, join } = diamond();
+        let ty = m.type_of(x);
+        let phi = m.phi(join, ty);
+        m.set_phi(phi, vec![(x, then), (y, other)]);
+        let sites = m.diamond_use_sites(&m.dominator_tree());
+        let (V::Inst(x), V::Inst(c), V::Inst(phi)) = (x, c, phi) else { unreachable!() };
+        assert_eq!(sites[x as usize], [(b, Some(c)), (join, Some(phi))]);
+        assert_eq!(sites[c as usize], [(b, None)]);
+        assert!(!m.fuse_same_cond_diamonds());
+    }
+
+    #[test]
+    fn pass_inputs_recompute_liveness_after_sinking_a_full_block() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let dst = m.new_block();
+        let one = m.i32(1);
+        let values: Vec<_> = (0..72).map(|i| {
+            let k = m.i32(i);
+            m.bin(b, Bin::Add, k, one)
+        }).collect();
+        let original = m.blocks[b].body.clone();
+        for &value in &values {
+            m.call(dst, writes, vec![value, one]);
+        }
+        m.terminate(b, Term::Br(dst));
+        m.terminate(dst, Term::Ret);
+        assert!(m.peak_live_scalars() >= 64);
+        m.sink_and_rematerialize(SinkRematMode::CrossBlockAndRemat);
+        assert!(m.blocks[b].body.is_empty());
+        assert!(m.blocks[dst].body.starts_with(&original));
+        assert_eq!(m.compute_liveness_info(&m.dominator_tree()).1, 0);
+        let stable = m.blocks[dst].body.clone();
+        m.sink_and_rematerialize(SinkRematMode::CrossBlockAndRemat);
+        assert_eq!(m.blocks[dst].body, stable);
     }
 
     #[test]

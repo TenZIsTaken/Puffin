@@ -205,7 +205,7 @@ impl Drop for Batch {
         // replacements that could never be shed during gameplay.
         self.work.clear();
         for s in self.shaders.values() {
-            for slot in [&s.translated, &s.unreplaced, &s.quad] {
+            for slot in [&s.translated, &s.unreplaced, &s.quad].into_iter().chain(&s.unpromoted) {
                 if let Some(Some(t)) = slot.get() {
                     let _ = take_dxil(t);
                 }

@@ -2,6 +2,8 @@
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
 //! line ([`report`]). Nothing otherwise.
+//! `LARP_CARD_TIMES=rt` also splits graphics stretches by the number of
+//! non-null color resources and requested color slots at draw time.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -98,6 +100,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+pub(crate) mod unsent;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -129,6 +133,29 @@ fn on() -> bool {
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
     times()
+}
+
+fn split_targets() -> bool {
+    static SPLIT: OnceLock<bool> = OnceLock::new();
+    *SPLIT.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.eq_ignore_ascii_case("rt")))
+}
+
+/// The same PSO may be used with different views, including typed nulls.
+/// Include the counts in the mark key as well as its label so consecutive
+/// draws need no intervening pipeline switch to record a change.
+fn target_key(what: u64, live: usize, requested: usize) -> u64 {
+    what ^ ((live as u64 & 255) << 48) ^ ((requested as u64 & 255) << 56)
+}
+
+pub(crate) fn mark_draw(
+    list: &HostList, what: u64, p: &crate::pipeline::host::HostPipeline, live: usize, requested: usize,
+) {
+    if !split_targets() {
+        return mark(list, what, || pipeline(p));
+    }
+    mark(list, target_key(what, live, requested), || {
+        Cow::Owned(format!("{} [rt={live}/{requested}]", pipeline(p)))
+    });
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -445,7 +472,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
                 && times()
                 && let Some(host) = crate::host::host()
             {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+                layer.sent = Sending::now(host, crate::queues::GRAPHICS, false);
             }
         }
     });
@@ -492,16 +519,27 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    ages: Option<unsent::Ages>,
 }
 
+// The flight, layer and per-list records already carry a Sending.
+const _: () = assert!(std::mem::size_of::<Sending>() == 24);
+
 impl Sending {
-    /// A submission about to go to host queue `queue`.
-    fn now(host: &crate::host::Host, queue: usize) -> Self {
+    /// An independent helper send is never a title submission.
+    fn now(host: &crate::host::Host, queue: usize, title: bool) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let (clock, hz, cpu) = host.queue_calibration(queue).unwrap_or_default();
         Sending {
-            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            submission,
+            clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            ages: if title && queue == crate::queues::GRAPHICS && clock != 0 && hz != 0 {
+                unsent::at_send(cpu)
+            } else {
+                None
+            },
         }
     }
 }
@@ -509,7 +547,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, ages: None }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -520,7 +558,7 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         return;
     }
     if SENT.get().submission == 0 {
-        SENT.set(Sending::now(host, queue));
+        SENT.set(Sending::now(host, queue, true));
     } else {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
@@ -568,7 +606,7 @@ pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
     if !on() {
         return;
     }
-    let sent = if times() { Sending::now(host, queue) } else { Sending::default() };
+    let sent = if times() { Sending::now(host, queue, false) } else { Sending::default() };
     LAYERS.with(|layers| {
         for layer in layers.borrow_mut().iter_mut().filter(|x| x.prepended) {
             (layer.ahead, layer.prepended, layer.at, layer.queue, layer.sent) = (true, false, None, queue, sent);
@@ -778,6 +816,7 @@ struct Gaps {
     /// Before a submission's first list, until the submission was sent:
     /// the queue had nothing to run.
     unsent: Sum,
+    phases: unsent::Totals,
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
@@ -816,9 +855,13 @@ const SENT_LATE_MS: u64 = 1;
 /// came to the queue ([`Gaps`]). The clock at a send is read on the
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
-/// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    between_spans(queue, hz, &mut spans)
+}
+
+fn between_spans(queue: usize, hz: u64, spans: &mut Spans) -> Gaps {
+    let late = hz * SENT_LATE_MS / 1000;
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
@@ -835,6 +878,9 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if queue == crate::queues::GRAPHICS && cut > spans.reach {
+                    gaps.phases.add(cut - spans.reach, cut, s.sent, hz, &spans.last);
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -880,11 +926,12 @@ pub(crate) fn report() {
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
+    let mut by_targets = split_targets().then(TargetTimes::default);
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.unwrap_or(0));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -901,7 +948,12 @@ pub(crate) fn report() {
             }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
-                *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+                let time = ms(s.ticks) / frames;
+                let last = match &mut by_targets {
+                    Some(totals) => add_target_time(totals, last, time, s.stretches),
+                    None => last,
+                };
+                *last_stage.entry(last.to_owned()).or_default() += time;
             }
         }
         all.extend(
@@ -916,6 +968,9 @@ pub(crate) fn report() {
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
+        if queue == crate::queues::GRAPHICS {
+            gaps.phases.report(gaps.unsent, hz, frames);
+        }
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {
@@ -955,6 +1010,22 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    if let Some(totals) = by_targets {
+        // Rank before splitting. A small pass can otherwise disappear from
+        // both the top forty pipelines and the top thirty stage programs.
+        let mut rows = Vec::new();
+        for (name, _) in last_stage.iter().take(30) {
+            if let Some(groups) = totals.get(name) {
+                for (targets, (ms, count)) in groups {
+                    let rate = *count as f64 / frames;
+                    rows.push(format!("{name} [rt={targets}] {ms:.4} ({rate:.2})"));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            tracing::info!("draws by last stage and live/requested color targets (LARP_CARD_TIMES=rt), ms per frame (stretches per frame): {}", rows.join("; "));
+        }
+    }
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -984,6 +1055,46 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+type TargetTimes = std::collections::HashMap<String, std::collections::BTreeMap<String, (f64, u64)>>;
+
+fn add_target_time<'a>(totals: &mut TargetTimes, last: &'a str, ms: f64, count: u64) -> &'a str {
+    let Some((name, targets)) = last.strip_suffix(']').and_then(|s| s.rsplit_once(" [rt=")) else {
+        return last;
+    };
+    let row = totals.entry(name.to_owned()).or_default().entry(targets.to_owned()).or_default();
+    row.0 += ms;
+    row.1 += count;
+    name
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn same_pipeline_splits_on_live_or_requested_color_count() {
+        let mut seen = std::collections::HashSet::new();
+        for slots in 0..=8 {
+            for live in 0..=slots {
+                assert!(seen.insert(target_key(0x1_2340, live, slots) | 1));
+            }
+        }
+    }
+
+    #[test]
+    fn target_times_preserve_stage_totals_across_pairs_and_typed_nulls() {
+        let mut totals = TargetTimes::new();
+        let stage = "named [pixel abc]";
+        assert_eq!(add_target_time(&mut totals, stage, 1.0, 1), stage);
+        assert!(totals.is_empty());
+        for label in ["named [pixel abc] [rt=1/1]", "named [pixel abc] [rt=1/6]", "named [pixel abc] [rt=1/1]"] {
+            assert_eq!(add_target_time(&mut totals, label, 0.5, 3), stage);
+        }
+        assert_eq!(totals[stage]["1/1"], (1.0, 6));
+        assert_eq!(totals[stage]["1/6"], (0.5, 3));
+    }
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.

@@ -27,8 +27,44 @@ struct Key {
     size: u32,
 }
 
+// Four-way FIFO history of successful file misses. An alias in the index
+// only evicts an old marker: admission always compares the complete key.
+// The 16 shards together hold at most 65,536 markers and no extra payload.
+const HISTORY_SETS: usize = 1024;
+type Set = [Option<Key>; 4];
+
+#[derive(Default)]
+struct History(Vec<Set>);
+
+impl History {
+    fn index(key: &Key) -> usize {
+        // Use the next ten mixed bits below the four shard bits.
+        (mixed(key) >> 50) as usize & (HISTORY_SETS - 1)
+    }
+
+    fn contains(&self, key: Key) -> bool {
+        self.0.get(Self::index(&key)).is_some_and(|set| set.contains(&Some(key)))
+    }
+
+    fn remember(&mut self, key: Key) {
+        if self.0.is_empty() {
+            if self.0.try_reserve_exact(HISTORY_SETS).is_err() {
+                return; // A marker is optional under allocation pressure.
+            }
+            self.0.resize(HISTORY_SETS, [None; 4]);
+        }
+        let set = &mut self.0[Self::index(&key)];
+        // Another worker may have completed this same first read.
+        if !set.contains(&Some(key)) {
+            set.rotate_right(1);
+            set[0] = Some(key);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shard {
+    history: History,
     used: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
@@ -94,19 +130,26 @@ fn budget() -> usize {
     })
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
+fn shards() -> &'static [Mutex<Shard>; SHARDS] {
     static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+fn mixed(key: &Key) -> u64 {
     let seed = match key.source {
         Source::File {
             generation, offset, ..
         } => offset ^ generation.wrapping_mul(0x9e3779b97f4a7c15),
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
-    &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+    seed.wrapping_mul(0x9e3779b97f4a7c15)
 }
 
-fn count(hit: bool, size: usize, memory: bool) {
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    &shards()[(mixed(key) >> 60) as usize]
+}
+
+fn count(hit: bool, size: usize, memory: bool, first: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
     if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
         return;
@@ -115,6 +158,15 @@ fn count(hit: bool, size: usize, memory: bool) {
     static MEMORY: AtomicU64 = AtomicU64::new(0);
     static HITS: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static ADMIT: AtomicU64 = AtomicU64::new(0);
+    static FIRST_BYTES: AtomicU64 = AtomicU64::new(0);
+    if first {
+        FIRST.fetch_add(1, Relaxed);
+        FIRST_BYTES.fetch_add(size as u64, Relaxed);
+    } else if !hit && !memory {
+        ADMIT.fetch_add(1, Relaxed);
+    }
     if hit {
         HITS.fetch_add(1, Relaxed);
         BYTES.fetch_add(size as u64, Relaxed);
@@ -124,11 +176,19 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
     let requests = REQUESTS.fetch_add(1, Relaxed) + 1;
     if requests % 1024 == 0 {
+        // An approximate live snapshot, one lock at a time, outside lookup.
+        let live_bytes: usize = shards().iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).used)
+            .sum();
         tracing::info!(
             requests,
             memory = MEMORY.load(Relaxed),
             hits = HITS.load(Relaxed),
             reused_mb = BYTES.load(Relaxed) >> 20,
+            file_first_misses = FIRST.load(Relaxed),
+            file_admit_misses = ADMIT.load(Relaxed),
+            file_first_bytes = FIRST_BYTES.load(Relaxed),
+            live_bytes,
             "dstorage: zlib reuse"
         );
     }
@@ -177,20 +237,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         return None;
     }
     if size < 4096 || size as usize > limit {
-        // Keep retryable decodes private even with the cache disabled. A
-        // decoder can write past its returned prefix (e.g. libdeflate's wide
-        // stores on padded input). Never publish these bytes on success.
-        return Some((|| {
-            let compressed = super::unpacked_source(request, 0)?;
-            let mut data = Scratch::intermediate(size as usize).map_err(|_| {
-                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
-            })?;
-            let Ok(n) = super::inflate(&compressed, &mut data) else {
-                return Ok(Entry::Replay(compressed));
-            };
-            data.truncate(n);
-            Ok(Entry::Uncached(data))
-        })());
+        return Some(uncached(request));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
     let source = if memory {
@@ -210,10 +257,25 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     };
     let key = Key { source, size };
     let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
-    count(hit.is_some(), size as usize, memory);
+    let (hit, first) = {
+        let mut cache = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.get(&key);
+        let first = hit.is_none() && !memory && !cache.history.contains(key);
+        (hit, first)
+    };
+    count(hit.is_some(), size as usize, memory, first);
     if let Some(data) = hit {
         return Some(Ok(Entry::Decoded(data)));
+    }
+    if first {
+        // Use the worker's bounded, initialized scratch for one-off file
+        // reads. A failed read or recovery does not prime admission. Parallel
+        // first touches may both use scratch; neither blocks the other.
+        let result = uncached(request);
+        if matches!(&result, Ok(Entry::Uncached(_))) {
+            bucket.lock().unwrap_or_else(|e| e.into_inner()).history.remember(key);
+        }
+        return Some(result);
     }
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
@@ -235,6 +297,22 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
             .insert(key, decoded.clone(), limit);
         Ok(Entry::Decoded(decoded))
     })())
+}
+
+// Keep retryable decodes private even with the cache disabled. A
+// decoder can write past its returned prefix (e.g. libdeflate's wide
+// stores on padded input). Never publish these bytes on success.
+fn uncached(request: &Request) -> Result<Entry<'_>, HRESULT> {
+    let size = request.destination_size;
+    let compressed = super::unpacked_source(request, 0)?;
+    let mut data = Scratch::intermediate(size as usize).map_err(|_| {
+        super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+    })?;
+    let Ok(n) = super::inflate(&compressed, &mut data) else {
+        return Ok(Entry::Replay(compressed));
+    };
+    data.truncate(n);
+    Ok(Entry::Uncached(data))
 }
 
 /// Failed plain file reads only. Use the original handle for the retry,
@@ -388,7 +466,7 @@ pub(super) mod tests {
     }
 
     // Compare the actual request dispatcher with the cache disabled, on a
-    // miss, and on a second request. Observe the post-fill GPU notification
+    // first/admitted misses, and a hit. Observe the post-fill GPU notification
     // on this worker, including when the decoder reports an error.
     fn compare(
         request: Request,
@@ -398,7 +476,7 @@ pub(super) mod tests {
     ) -> Vec<u8> {
         let mut baseline = Vec::new();
         let size = request.destination_size as usize;
-        for limit in [0, MIB, MIB] {
+        for (pass, limit) in [0, MIB, MIB, MIB].into_iter().enumerate() {
             let mut out = vec![0xa5; size];
             let request = Request {
                 destination: out.as_mut_ptr().cast(),
@@ -414,10 +492,12 @@ pub(super) mod tests {
                 baseline = out;
             } else {
                 assert!(out == baseline, "cached output differed from direct output");
-                assert_eq!(
-                    shard(&key).lock().unwrap().data.contains_key(&key),
-                    cacheable
-                );
+                let cache = shard(&key).lock().unwrap();
+                let file = matches!(key.source, Source::File { .. });
+                assert_eq!(cache.data.contains_key(&key), cacheable && (!file || pass > 1));
+                if file {
+                    assert_eq!(cache.history.contains(key), cacheable);
+                }
             }
         }
         baseline
@@ -594,6 +674,46 @@ pub(super) mod tests {
             size: 8,
         }
     }
+    #[test]
+    fn history_is_bounded_and_never_confuses_colliding_file_keys() {
+        let mut history = History::default();
+        let original = key(1);
+        assert!(!history.contains(original));
+        history.remember(original);
+        history.remember(original);
+        let index = History::index(&original);
+        assert_eq!(history.0[index].iter().flatten().count(), 1);
+        assert!(!history.contains(key(2)));
+        let unequal = [
+            Key { size: 9, ..original },
+            Key { source: Source::File { generation: 1, offset: 0, bytes: 3 }, ..original },
+            Key { source: Source::File { generation: 1, offset: 4096, bytes: 4 }, ..original },
+        ];
+        for other in unequal {
+            assert!(!history.contains(other));
+        }
+        for size in 9..13 {
+            let changed = Key { size, ..original };
+            assert_eq!(History::index(&changed), index);
+            history.remember(changed);
+        }
+        assert_eq!(history.0.len(), HISTORY_SETS);
+        assert!(!history.contains(original));
+        assert!(history.contains(Key { size: 12, ..original }));
+    }
+
+    #[test]
+    fn scanning_unrelated_files_does_not_consume_payload_budget() {
+        let mut cache = Shard::default();
+        let hot = key(1);
+        cache.insert(hot, Arc::new(vec![1; 8]), 8);
+        for i in 2..10_000 {
+            cache.history.remember(key(i));
+        }
+        assert_eq!(cache.used, 8);
+        assert_eq!(cache.get(&hot).unwrap().as_slice(), &[1; 8]);
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();

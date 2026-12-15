@@ -1,5 +1,5 @@
 //! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
+//! `larp_tracy::ON`): the title's queue calls and
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
@@ -11,8 +11,13 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//! Without a trace server, LARP_SUBMIT_TIMINGS=1 samples just the
+//! submission stages and logs cumulative wall times at frame reports.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -42,6 +47,10 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    HeapSend,
+    HeapCut,
+    CopySignal,
+    TileMappings,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -108,6 +117,10 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapSend => at!("submit: heap_send"),
+        Place::HeapCut => at!("submit: heapfeed cut"),
+        Place::CopySignal => at!("submit: signal copies"),
+        Place::TileMappings => at!("submit: tile mappings"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -141,14 +154,130 @@ pub(crate) fn enter(place: Place) -> Opened {
     Opened { zone: Some(zone), outer }
 }
 
-/// `Host::submit` until the guard goes: its first stage is the lock.
-pub(crate) fn submission() -> Opened {
+fn open_submission() -> Opened {
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
     Opened { zone: Some(zone), outer }
+}
+
+const COUNT: usize = Place::Sync as usize + 1;
+static STAGE_NS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+
+pub(crate) fn measuring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SUBMIT_TIMINGS").is_some_and(|v| v == "1"))
+}
+
+/// These are subintervals of HeapSend, not extra work to add to its time.
+/// Count once per drain, never once per write or upload block.
+#[derive(Clone, Copy)]
+pub(crate) enum Drain {
+    Gather,
+    Partition,
+    Stage,
+    Writers,
+    Send,
+}
+
+static DRAIN_NS: [AtomicU64; Drain::Send as usize + 1] = [const { AtomicU64::new(0) }; Drain::Send as usize + 1];
+
+pub(crate) struct HeapTiming(Option<Instant>);
+
+impl HeapTiming {
+    pub(crate) fn start() -> Self {
+        Self(measuring().then(Instant::now))
+    }
+
+    #[inline]
+    pub(crate) fn finish(&mut self, step: Drain) {
+        if let Some(since) = &mut self.0 {
+            let now = Instant::now();
+            DRAIN_NS[step as usize].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+            *since = now;
+        }
+    }
+}
+
+/// The timer belongs to this submission even if another zone is opened
+/// inside it. Count repeated per-list steps individually, including the
+/// final stage on early returns. No timer reads in ordinary runs.
+#[must_use]
+pub(crate) struct Submission {
+    _opened: Opened,
+    stage: Option<(Instant, Place)>,
+}
+
+pub(crate) fn submission() -> Submission {
+    Submission {
+        _opened: open_submission(),
+        stage: measuring().then(|| (Instant::now(), Place::Lock)),
+    }
+}
+
+impl Submission {
+    #[inline]
+    fn mark(&mut self, next: Place) {
+        if let Some((since, stage)) = &mut self.stage {
+            let now = Instant::now();
+            STAGE_NS[*stage as usize].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+            *since = now;
+            *stage = next;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to(&mut self, place: Place) {
+        self.mark(place);
+        to(place);
+    }
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        self.mark(Place::Lock);
+    }
+}
+
+pub(crate) fn report(frames: usize) {
+    if !measuring() {
+        return;
+    }
+    crate::list::report_spares(frames);
+    let us = |p: Place| STAGE_NS[p as usize].swap(0, Ordering::Relaxed) / 1000;
+    let drain = |p: Drain| DRAIN_NS[p as usize].swap(0, Ordering::Relaxed) / 1000;
+    tracing::info!(
+        frames,
+        lock_us = us(Place::Lock),
+        plan_us = us(Place::Plan),
+        blocked_us = us(Place::Blocked),
+        sweep_us = us(Place::Sweep),
+        begin_us = us(Place::Begin),
+        ask_once_us = us(Place::AskOnce),
+        steps_us = us(Place::Steps),
+        preludes_us = us(Place::Preludes),
+        flush_us = us(Place::Flush),
+        snapshots_us = us(Place::Snapshots),
+        pieces_send_us = us(Place::PiecesSend),
+        texture_send_us = us(Place::TextureSend),
+        small_send_us = us(Place::SmallSend),
+        heap_send_us = us(Place::HeapSend),
+        heap_gather_us = drain(Drain::Gather),
+        heap_partition_us = drain(Drain::Partition),
+        heap_stage_us = drain(Drain::Stage),
+        heap_writers_us = drain(Drain::Writers),
+        heap_dispatch_us = drain(Drain::Send),
+        heap_cut_us = us(Place::HeapCut),
+        copy_signal_us = us(Place::CopySignal),
+        tile_mappings_us = us(Place::TileMappings),
+        card_before_us = us(Place::CardBefore),
+        execute_us = us(Place::Execute),
+        after_us = us(Place::After),
+        sync_us = us(Place::Sync),
+        "submission stage totals"
+    );
 }
 
 impl Drop for Opened {

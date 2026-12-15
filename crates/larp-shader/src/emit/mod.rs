@@ -209,6 +209,12 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Experimental widening of raw SRV reads in bounded mesh loops.
+pub fn bounded_stride_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BOUNDED_STRIDE_LOADS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 

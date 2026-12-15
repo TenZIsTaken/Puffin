@@ -1,0 +1,8 @@
+# LARP_INPUT_SCRIPT for a stationary camera sweep from a copied on-foot save.
+# Let the script finish before moving the camera manually.
+foot+10s stick r 0.58 0
+foot+40s stick r 0 0
+foot+50s stick r -0.58 0
+foot+80s stick r 0 0
+foot+90s stick r 0.68 0
+foot+120s stick r 0 0

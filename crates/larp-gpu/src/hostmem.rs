@@ -407,11 +407,20 @@ pub(crate) fn second() {
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed, force_info);
     if force_info {
+        if let Some(pools) = crate::heaps::pc_space() {
+            for (kind, s) in ["upload", "readback", "shared"].into_iter().zip(pools) {
+                tracing::info!(
+                    kind, heaps = s.heaps, grows = s.grows, capacity_kib = s.capacity >> 10,
+                    free_kib = s.free >> 10, empty_kib = s.empty >> 10, largest_kib = s.largest >> 10,
+                    "host buffer heap space"
+                );
+            }
+        }
         let [containers, source, translations, code] = crate::pipeline::kept();
-        if let Some((idle, hits, misses)) = crate::mips::read_pool_usage() {
+        if let Some((idle, hits, misses, released)) = crate::mips::read_pool_usage() {
             tracing::info!(
                 containers, source_mb = source >> 20, translations, translated_mb = code >> 20,
-                idle_reads_mb = idle >> 20, hits, misses, "shader and mip caches"
+                idle_reads_mb = idle >> 20, hits, misses, released_reads_mb = released >> 20, "shader and mip caches"
             );
         }
         let [[live, kept], [shared, retained]] = crate::ownedslab::usage();

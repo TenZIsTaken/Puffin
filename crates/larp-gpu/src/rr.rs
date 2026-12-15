@@ -525,6 +525,17 @@ pub(crate) fn gather(
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
+        // Keep the reason string stable for fallback()'s deduplication.
+        // A bound frame ahead of this dispatch is invalid too; the two
+        // frame numbers disambiguate that case from an old guide.
+        static EXPIRED: AtomicU64 = AtomicU64::new(0);
+        let expired = EXPIRED.fetch_add(1, Relaxed) + 1;
+        if expired <= 10 || expired.is_multiple_of(100) {
+            tracing::info!(
+                present = now, bound_frame = bound.frame, age = now.saturating_sub(bound.frame),
+                limit, expired, "Ray Reconstruction: expired G-buffer"
+            );
+        }
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
@@ -664,6 +675,9 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+        let kinds = convert::Kinds::of(&map);
+        assert!(kinds.rough_from_normal && kinds.gloss);
+        assert_eq!(kinds.rough_channel, 0);
     }
 
     #[test]

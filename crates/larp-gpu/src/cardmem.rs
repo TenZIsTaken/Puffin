@@ -542,10 +542,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // The free-space total also includes streamed textures. Only a fully
     // empty buffer heap is a candidate for release without moving resources.
     // Sampling the allocator is optional if another thread is using it.
-    if let Some([buffers, fixed]) = crate::heaps::card_space() {
+    if let Some([buffers, fixed, objects]) = crate::heaps::card_space() {
+        let object_capacity = objects.capacity;
         tracing::info!(
             buffer_heaps = buffers.heaps,
             buffer_grows = buffers.grows,
+            buffer_capacity_kib = buffers.capacity >> 10,
             buffer_free_kib = buffers.free >> 10,
             buffer_empty_kib = buffers.empty >> 10,
             buffer_largest_kib = buffers.largest >> 10,
@@ -554,6 +556,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
             tile_free_kib = fixed.free >> 10,
             tile_empty_kib = fixed.empty >> 10,
             tile_largest_kib = fixed.largest >> 10,
+            object_grows = objects.grows,
+            object_live_kib = (object_capacity - objects.free) >> 10,
+            object_capacity_kib = object_capacity >> 10,
+            object_empty_kib = objects.empty >> 10,
+            object_largest_kib = objects.largest >> 10,
             "card buffer heap space"
         );
     }

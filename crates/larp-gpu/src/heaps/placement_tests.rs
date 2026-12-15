@@ -11,7 +11,7 @@ fn card_preserves_the_only_large_run_across_heaps() {
     let mut heaps = [Some(Heap::new((), 64, 44, None)), Some(split)];
     assert_eq!(reserve(&mut heaps, 12, true), Some((1, 0)));
     assert_eq!(reserve(&mut heaps, 20, true), Some((0, 44)));
-    assert_eq!(space(&heaps), CardSpace { heaps: 2, grows: 0, free: 12, empty: 0, largest: 12 });
+    assert_eq!(space(&heaps), CardSpace { heaps: 2, capacity: 128, free: 12, largest: 12, ..Default::default() });
 }
 
 #[test]
@@ -35,10 +35,91 @@ fn tight_hole_keeps_room_for_the_next_large_buffer() {
     let mut heaps = [None, Some(h), Some(Heap::new((), 64, 0, Some(123)))];
     assert_eq!(reserve(&mut heaps, 8, true), Some((1, 48)));
     assert_eq!(reserve(&mut heaps, 32, true), Some((1, 0)));
-    assert_eq!(space(&heaps), CardSpace { heaps: 2, grows: 0, free: 64, empty: 64, largest: 64 });
+    assert_eq!(space(&heaps), CardSpace { heaps: 2, capacity: 128, free: 64, empty: 64, largest: 64, ..Default::default() });
     assert_eq!(reserve(&mut heaps, 64, true), Some((2, 0)));
     assert_eq!(heaps[2].as_ref().unwrap().empty_since, None);
-    assert_eq!(space(&heaps), CardSpace { heaps: 2, grows: 0, free: 0, empty: 0, largest: 0 });
+    assert_eq!(space(&heaps), CardSpace { heaps: 2, capacity: 128, ..Default::default() });
+}
+
+#[test]
+fn first_pc_heaps_fit_every_eligible_cut_and_burst_independently() {
+    let started = AtomicUsize::new(0);
+    for kind in [Kind::ReadBack, Kind::Shared] {
+        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || true), FIRST_PC_HEAP);
+        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || panic!()), SMALL_CARD_HEAP);
+        for len in (STEP..=MOST).step_by(STEP as usize) {
+            let initial = AtomicUsize::new(0);
+            let size = first_pc_size(kind, SMALL_CARD_HEAP, len, &initial, || true);
+            assert!(size >= len && size.is_multiple_of(STEP));
+            let expected = if len <= FIRST_PC_HEAP {
+                FIRST_PC_HEAP
+            } else if len <= 2 * FIRST_PC_HEAP {
+                2 * FIRST_PC_HEAP
+            } else {
+                MOST
+            };
+            assert_eq!(size, expected);
+        }
+    }
+}
+
+#[test]
+fn concurrent_pc_growth_claims_one_small_heap_per_pool() {
+    let started = AtomicUsize::new(0);
+    for kind in [Kind::Shared, Kind::ReadBack] {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || true)))
+                .collect();
+            let mut sizes: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, [FIRST_PC_HEAP, SMALL_CARD_HEAP, SMALL_CARD_HEAP, SMALL_CARD_HEAP]);
+        });
+    }
+}
+
+#[test]
+fn first_pc_heap_leaves_other_devices_and_pools_unchanged() {
+    for kind in [Kind::Card, Kind::Upload, Kind::CardObjects, Kind::CardTilesFixed] {
+        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &AtomicUsize::new(0), || panic!()), SMALL_CARD_HEAP);
+    }
+    for kind in [Kind::Shared, Kind::ReadBack] {
+        let started = AtomicUsize::new(0);
+        for len in [0, MOST + STEP] {
+            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, len, &started, || panic!()), SMALL_CARD_HEAP);
+        }
+        assert_eq!(started.load(Ordering::Relaxed), 0);
+        assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &started, || false), SMALL_CARD_HEAP);
+        for normal in [heap_size_for(0), heap_size_for(SMALL_CARD), unified_heap_size(kind).unwrap()] {
+            let initial = AtomicUsize::new(0);
+            assert_eq!(first_pc_size(kind, normal, STEP, &initial, || panic!()), normal);
+            // If the adapter became known after initial growth, never
+            // introduce a tiny heap in the middle of the working set.
+            assert_eq!(first_pc_size(kind, SMALL_CARD_HEAP, STEP, &initial, || panic!()), SMALL_CARD_HEAP);
+        }
+    }
+}
+
+#[test]
+fn pc_spare_keeps_the_burst_heap_and_reuses_its_full_range() {
+    for kind in [Kind::ReadBack, Kind::Shared] {
+        for initial in [FIRST_PC_HEAP, 2 * FIRST_PC_HEAP, MOST] {
+            for (returned, old) in [(initial, SMALL_CARD_HEAP), (SMALL_CARD_HEAP, initial)] {
+                let mut heaps = [
+                    Some(Heap::new((), old, 0, None)),
+                    Some(Heap::new((), returned, returned, None)),
+                ];
+                heaps[1].as_mut().unwrap().put(0, returned);
+                let retire = if replace_spare(kind, returned, old) { 0 } else { 1 };
+                heaps[retire] = None;
+                assert_eq!(space(&heaps).empty, SMALL_CARD_HEAP);
+                let kept = 1 - retire;
+                assert_eq!(reserve(&mut heaps, MOST, false), Some((kept, 0)));
+                assert_eq!(reserve(&mut heaps, MOST, false), Some((kept, MOST)));
+                assert!(reserve(&mut heaps, STEP, false).is_none());
+            }
+        }
+    }
 }
 
 fn next(seed: &mut u64) -> u64 {

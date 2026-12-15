@@ -122,12 +122,21 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !crate::cardzones::times() {
+        return Timed(None);
+    }
+    if INSIDE.replace(true) {
+        // A nested call can submit work of its own. Do not attribute any
+        // further sends in either call to the outer ExecuteCommandLists.
+        crate::cardzones::unsent::cancel();
         return Timed(None);
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
+        Call::Execute => {
+            crate::cardzones::unsent::begin();
+            happened(Then::Execute);
+        }
         _ => {}
     }
     Timed(Some((what, Instant::now())))
@@ -137,6 +146,9 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
+        if matches!(what, Call::Execute) {
+            crate::cardzones::unsent::cancel();
+        }
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);

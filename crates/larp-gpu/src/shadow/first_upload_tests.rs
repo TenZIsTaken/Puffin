@@ -44,9 +44,14 @@ pub(crate) fn refuse_once<T>(test: impl FnOnce() -> T) -> T {
 }
 
 /// A registered, CPU-backed object whose source can be reused after recording.
-/// The tests never submit a command list or rely on inducing real memory pressure.
+/// Staging failure tests need no submissions or real memory pressure.
 #[cfg(windows)]
 pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
+    with_object_size(5 << 20, test)
+}
+
+#[cfg(windows)]
+fn with_object_size(len: usize, test: impl FnOnce(&mut [u8])) {
     use crate::bufobj::{self, Heap, Object};
     use std::sync::Arc;
 
@@ -62,7 +67,7 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
 
     assert!(!bufobj::direct_wanted(), "run without LARP_OBJECT_DIRECT");
     assert!(super::buffers().is_empty() && !super::owned_sends_waiting(), "run in isolation");
-    let mut bytes = vec![0x35u8; 5 << 20];
+    let mut bytes = vec![0x35u8; len];
     let object = Object::new(bytes.as_mut_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
     assert!(bufobj::created(&object).is_empty());
     let _guard = RegisteredObject(object.clone());
@@ -72,7 +77,12 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
 
 #[cfg(windows)]
 fn assert_idle() {
-    assert_eq!(crate::host::submissions(), (0, 0), "run this test alone");
+    assert_idle_after(0);
+}
+
+#[cfg(windows)]
+fn assert_idle_after(completed: u64) {
+    assert_eq!(crate::host::submissions(), (completed, completed), "run this test alone");
     assert!(buffers().is_empty());
     assert!(LOOSE.read().unwrap().is_empty());
     assert_eq!(regions::taken_now(), [0, 0]);
@@ -100,26 +110,112 @@ impl Drop for Registration {
 
 #[cfg(windows)]
 fn check_bytes(send: &OwnedSend, expected: &[u8]) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
-
     assert!(send.own_buffer());
     assert_eq!((send.offset, send.len), (0, expected.len() as u64));
-    let read = D3D12_RANGE {
-        Begin: 0,
-        End: expected.len(),
-    };
+    // SAFETY: this dedicated upload is still held.
+    assert_eq!(unsafe { send.upload.GetDesc().Width }, send.len);
+    check_range(send, expected);
+}
+
+#[cfg(windows)]
+fn check_range(send: &OwnedSend, expected: &[u8]) {
+    assert_eq!(send.len, expected.len() as u64);
+    check_buffer(&send.upload, send.offset as usize, expected);
+}
+
+#[cfg(windows)]
+fn check_buffer(buffer: &ID3D12Resource, offset: usize, expected: &[u8]) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+
+    let read = D3D12_RANGE { Begin: offset, End: offset + expected.len() };
     let mut data = std::ptr::null_mut();
-    // SAFETY: this dedicated upload is still held and has no GPU users. Balance
+    // SAFETY: this buffer is still held and has no GPU users. Balance
     // the additional read mapping before reporting a mismatch.
     let matches = unsafe {
-        assert_eq!(send.upload.GetDesc().Width, send.len);
-        send.upload.Map(0, Some(&read), Some(&mut data)).unwrap();
+        assert!(buffer.GetDesc().Width >= read.End as u64);
+        buffer.Map(0, Some(&read), Some(&mut data)).unwrap();
         let equal = !data.is_null()
-            && std::slice::from_raw_parts(data.cast::<u8>(), expected.len()) == expected;
-        send.upload.Unmap(0, Some(&D3D12_RANGE::default()));
+            && std::slice::from_raw_parts(data.cast::<u8>().add(read.Begin), expected.len()) == expected;
+        buffer.Unmap(0, Some(&D3D12_RANGE::default()));
         equal
     };
-    assert!(matches, "queued upload did not contain the expected snapshot");
+    assert!(matches, "buffer did not contain the expected snapshot");
+}
+
+#[test]
+fn recycled_padding_is_initialized_only_on_first_upload() {
+    use super::{Upload, upload_len};
+    for len in [1, 4099, 65535, 65536, 65537, 1048576] {
+        assert_eq!(upload_len(len, true, Upload::First), len.next_multiple_of(1 << 16));
+        assert_eq!(upload_len(len, false, Upload::First), len);
+        for why in [Upload::Written, Upload::Readback] {
+            assert_eq!(upload_len(len, true, why), len);
+            assert_eq!(upload_len(len, false, why), len);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated native Windows D3D12 device with default shadow slabs"]
+fn recycled_object_upload_preserves_payload_and_zeroes_padding() {
+    use crate::bufobj::{Closed, Heap, Object};
+    use crate::hostmem::Pool;
+
+    const SIZE: u64 = 2 << 16;
+    let host = crate::host::host().expect("a D3D12 device with enhanced barriers");
+    assert_idle();
+    let transfer = |to: &ID3D12Resource, from: &ID3D12Resource| {
+        let list = host.new_list().unwrap();
+        // SAFETY: both buffers cover SIZE and stay live until execute returns.
+        unsafe { list.list.CopyBufferRegion(to, 0, from, 0, SIZE) };
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        list.release();
+    };
+    with_object_size(65536 + 137, |bytes| {
+        let start = bytes.as_mut_ptr() as usize;
+        let source = Object::new(start, bytes.len(), 0, 0, Heap::Coherent, false, false);
+        let first = Shadow::uploaded_copy(source.clone()).unwrap();
+        assert!(!first.recycled_tail);
+        // The hole must contain nonzero bytes for a missing tail upload to fail.
+        let first_address = first.gpu;
+        let (seed, ptr) = host.upload_buffer(Pool::Upload, SIZE).unwrap();
+        assert!(!ptr.is_null());
+        // SAFETY: a private, idle upload mapping of SIZE bytes.
+        unsafe { ptr.write_bytes(0xcd, SIZE as usize) };
+        transfer(&first.buffer, &seed);
+        // A recorded command can keep the resource alive past the Shadow.
+        let held = first.buffer.clone();
+        drop(first);
+        let second = Shadow::uploaded_copy(source).unwrap();
+        assert!(!second.recycled_tail);
+        drop(held);
+        // The exact-sized hole before the second allocation is reusable now.
+        let copy = find(start as u64, bytes.len() as u64).unwrap();
+        assert!(copy.recycled_tail);
+        assert_eq!(copy.gpu, first_address);
+        let mut initial = bytes.to_vec();
+        initial.resize(SIZE as usize, 0);
+        bytes.fill(0xa6);
+        assert!(matches!(object_written(copy.uploaded.as_ref().unwrap()), Closed::Sent));
+        {
+            let pending = OWNED_SENDS.lock().unwrap();
+            assert_eq!(pending.sends.len(), 2);
+            check_range(&pending.sends[0], &initial);
+            check_range(&pending.sends[1], bytes);
+        }
+        // Leave both uploads queued. The real copy planner must keep the
+        // first upload's zero suffix while taking the later payload.
+        let result = host.read_back_buffer(Pool::ReadBack, SIZE).unwrap();
+        transfer(&result, &copy.buffer);
+        assert!(!owned_sends_waiting());
+        initial[..bytes.len()].copy_from_slice(bytes);
+        check_buffer(&result, 0, &initial);
+        drop(second);
+    });
+    assert_idle_after(2);
 }
 
 #[cfg(windows)]

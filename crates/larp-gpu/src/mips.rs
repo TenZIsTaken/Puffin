@@ -492,21 +492,28 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
-/// Blocks given back, by class (their addresses), and their bytes.
+/// Blocks given back by class, newest at the back. The second field is
+/// the last observed frame-meter tick when the block became idle.
 struct Pool {
-    free: [Vec<usize>; POOL_CLASSES],
+    free: [VecDeque<(usize, u64)>; POOL_CLASSES],
     bytes: usize,
     limit: usize,
+    tick: u64,
+    pressure: u8,
+    released: u64,
 }
 
 impl Pool {
     fn new(limit: usize) -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0, limit }
+        Pool {
+            free: [const { VecDeque::new() }; POOL_CLASSES],
+            bytes: 0, limit, tick: 0, pressure: 0, released: 0,
+        }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let (at, _) = self.free.get_mut(class)?.pop_back()?;
         self.bytes -= cap;
         Some(at)
     }
@@ -518,9 +525,42 @@ impl Pool {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
-        free.push(at);
+        // Retaining a block is optional. Fall back to freeing it if the
+        // return queue itself cannot grow under memory pressure.
+        if free.try_reserve(1).is_err() {
+            return false;
+        }
+        free.push_back((at, self.tick));
         self.bytes += cap;
         true
+    }
+
+    /// Only idle blocks can appear here. A checked-out block has no age
+    /// until it is returned by its last storage request. Keep the newest
+    /// block of every size and spread frees across frame-meter ticks.
+    fn age(&mut self, limited: bool) -> SmallVec<[(usize, usize); 32]> {
+        let mut cold = SmallVec::new();
+        self.tick = self.tick.saturating_add(1);
+        self.pressure = if limited { self.pressure.saturating_add(1) } else { 0 };
+        if self.pressure < 3 {
+            return cold;
+        }
+        let mut bytes = 0;
+        for (class, free) in self.free.iter_mut().enumerate().rev() {
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            while free.len() > 1 && self.tick - free[0].1 >= 10 {
+                let (at, _) = free.pop_front().unwrap();
+                cold.push((at, cap));
+                self.bytes -= cap;
+                self.released += cap as u64;
+                bytes += cap;
+                // At most one large buffer, or a short batch of small ones.
+                if bytes >= 4 << 20 || cold.len() == 32 {
+                    return cold;
+                }
+            }
+        }
+        cold
     }
 }
 
@@ -537,9 +577,28 @@ static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| {
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64)> {
-    let bytes = POOL.try_lock().ok()?.bytes;
-    Some((bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed)))
+pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64, u64)> {
+    let pool = POOL.try_lock().ok()?;
+    Some((pool.bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed), pool.released))
+}
+
+/// Use the same headroom test as pipeline compilation. Never block a
+/// present on this mutex and never call the allocator with it held.
+#[cfg(windows)]
+pub(crate) fn age_read_pool() {
+    if POOL_MISSES.load(Relaxed) == 0 || crate::host::on_wine() {
+        return;
+    }
+    let limited = crate::pipeline::compile_budget(3).1.is_some();
+    let cold = match POOL.try_lock() {
+        Ok(mut pool) => pool.age(limited),
+        Err(_) => return,
+    };
+    for (at, cap) in cold {
+        // Reuse the original deallocator outside the pool lock. The block
+        // was removed from the queue and has no remaining owners.
+        drop(Memory { at: at as *mut u8, len: cap, cap, pooled: false });
+    }
 }
 
 /// Whether read buffers come from the pool ([`Memory`]).
@@ -4402,6 +4461,58 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn read_pool_reclaims_only_cold_idle_blocks_after_sustained_pressure() {
+        let mut pool = Pool::new(POOL_BYTES);
+        for at in 1..=4 {
+            assert!(pool.give(0, 4096, at));
+        }
+        assert!(pool.give(1, 8192, 5));
+        for _ in 0..9 {
+            assert!(pool.age(true).is_empty());
+        }
+        // Checked out, returned recently, and the sole block of a
+        // different size. None can be discarded.
+        assert_eq!(pool.take(0, 4096), Some(4));
+        assert_eq!(pool.take(0, 4096), Some(3));
+        assert!(pool.give(0, 4096, 3));
+        assert!(pool.age(false).is_empty());
+        assert!(pool.age(true).is_empty());
+        assert!(pool.age(true).is_empty());
+        assert_eq!(pool.age(true).as_slice(), &[(1, 4096), (2, 4096)]);
+        assert_eq!(pool.released, 8192);
+        assert_eq!(pool.bytes, 3 * 4096);
+        assert_eq!(pool.take(1, 8192), Some(5));
+        assert_eq!(pool.take(0, 4096), Some(3));
+        assert_eq!(pool.take(0, 4096), None);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn read_pool_reclamation_bounds_work_and_preserves_lifo_reuse() {
+        let mut pool = Pool::new(POOL_BYTES);
+        for at in 1..=50 {
+            assert!(pool.give(0, 4096, at));
+        }
+        for at in 51..=53 {
+            assert!(pool.give(11, 8 << 20, at));
+        }
+        for _ in 0..10 {
+            assert!(pool.age(false).is_empty());
+        }
+        assert!(pool.age(true).is_empty());
+        assert!(pool.age(true).is_empty());
+        assert_eq!(pool.age(true).as_slice(), &[(51, 8 << 20)]);
+        assert_eq!(pool.age(true).as_slice(), &[(52, 8 << 20)]);
+        assert_eq!(pool.age(true).len(), 32);
+        assert_eq!(pool.take(0, 4096), Some(50));
+        assert_eq!(pool.age(true).len(), 16);
+        assert!(pool.age(true).is_empty());
+        assert_eq!(pool.take(0, 4096), Some(49));
+        assert_eq!(pool.take(11, 8 << 20), Some(53));
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]

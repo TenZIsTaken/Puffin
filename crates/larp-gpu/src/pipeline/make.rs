@@ -375,7 +375,10 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_METAL_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    /// Most permutations warm the disk cache without ever being bound.
+    /// Allocate the full host state only when publishing a retained PSO.
+    /// The box stays in place for every subsequent draw and dispatch.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -637,7 +640,7 @@ impl Pending {
             if let Some(began) = began {
                 self.make_us.store(u32::try_from(began.elapsed().as_micros()).unwrap_or(u32::MAX), Ordering::Relaxed);
             }
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -957,7 +960,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+    p.made.get().and_then(Option::as_deref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -982,7 +985,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
-        return made.as_ref();
+        return made.as_deref();
     }
     let frame = crate::frame::current();
     let first = p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1036,7 +1039,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_ref()
+    result?.as_deref()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -2154,6 +2157,14 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Stop at the actual drain, before cache cleanup and HOLD_EMPTY.
+        // A producer may already have refilled the queue under this lock.
+        if bulk_building() && cfg!(windows) && !larp_core::host::on_wine() {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if WAITING.load(Ordering::Relaxed) == 0 {
+                queue.pressure_work(false, Instant::now);
+            }
+        }
         say_drained();
     }
 }
@@ -2458,6 +2469,7 @@ struct Queue {
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
     bulk_limit: BulkLimit,
+    pressure_time: Option<BulkPressure>,
     // Only opt-in reserves can grow the fitted pool. The first phase to
     // finish closes admission permanently, even during worker creation.
     recovery: Option<StartupRecovery>,
@@ -2481,6 +2493,7 @@ impl Queue {
             unconfirmed: Vec::new(),
             compiling: Vec::new(),
             bulk_limit: BulkLimit::Full,
+            pressure_time: None,
             recovery: None,
             reserves_retired: false,
             tighter: super::MemoryLimit::Ram,
@@ -2534,6 +2547,31 @@ impl Queue {
         })
     }
 
+    // HOLD and AT_PHASES can overlap. Account for the union once, but
+    // report a later, disjoint render-phase wait as its own batch.
+    fn pressure_phase(
+        &mut self,
+        hold: bool,
+        phases: bool,
+        pending: bool,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<BulkPressure> {
+        if hold || phases {
+            self.pressure_time.get_or_insert_with(BulkPressure::default).startup |= hold;
+            self.pressure_work(pending, now);
+            None
+        } else {
+            self.pressure_work(false, now);
+            self.pressure_time.take().filter(|time| time.had_work)
+        }
+    }
+
+    fn pressure_work(&mut self, pending: bool, now: impl FnOnce() -> Instant) {
+        if let Some(time) = &mut self.pressure_time {
+            time.work(self.bulk_limit, pending, now);
+        }
+    }
+
     // Called under QUEUE immediately before claiming work, including
     // after a wakeup. No sleeping or driver work while holding this lock.
     fn pause_for_memory(&mut self, worker: usize, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
@@ -2547,6 +2585,9 @@ impl Queue {
         let headroom = available.map(|(commit, phys)| commit.min(phys));
         let next = self.bulk_limit.update(headroom);
         if next != self.bulk_limit {
+            if let Some(time) = &mut self.pressure_time {
+                time.changed(next, WAITING.load(Ordering::Relaxed) != 0, Instant::now);
+            }
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
                 && next != BulkLimit::Full
@@ -2607,8 +2648,8 @@ impl Queue {
         if commit < floor || ram >= needed {
             return None;
         }
-        // Two 1 s samples on the cache worker plus a short allowance for
-        // the first mapped pages. Polling is bounded even on a busy host.
+        // The cache worker can confirm physical pressure early within this
+        // interval. Polling stays bounded even if the idle worker is starved.
         let end = *self.preload_deadline.get_or_insert_with(|| {
             tracing::info!(physical_mb = ram >> 20, "pipelines: briefly deferring drawn preloads under RAM pressure");
             now + Duration::from_millis(2500)
@@ -2747,11 +2788,25 @@ fn set_worker_phase(flag: &AtomicBool, active: bool) {
     // Reclassify sleepers under the same lock as the eligibility check and wait.
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     flag.store(active, Ordering::Relaxed);
+    let report = if cfg!(windows) && !larp_core::host::on_wine() {
+        queue.pressure_phase(
+            startup_active(),
+            AT_PHASES.load(Ordering::Relaxed),
+            WAITING.load(Ordering::Relaxed) != 0,
+            Instant::now,
+        )
+    } else {
+        None
+    };
     if !active {
         queue.end_phase(bulk_building());
     }
     for work in [Work::Any, Work::Requested, Work::Parked] {
         work.signal().notify_all();
+    }
+    drop(queue);
+    if let Some(time) = report {
+        time.report();
     }
 }
 
@@ -2791,7 +2846,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn enqueue(queue: &mut Queue, p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+            PEAK.fetch_max(waiting, Ordering::Relaxed);
+            if waiting == 1 {
+                queue.pressure_work(true, Instant::now);
+            }
         }
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
@@ -2874,6 +2933,9 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
             && let Some(floor) = drawn_floor
             && let Some(delay) = queue.preload_delay(floor, Instant::now(), sample)
         {
+            if let Some(end) = queue.preload_deadline {
+                crate::drivercache::drawn_preloads_blocked(end);
+            }
             queue.done(worker);
             queue = work.signal().wait_timeout(queue, delay)
                 .unwrap_or_else(|e| e.into_inner()).0;
@@ -3200,6 +3262,63 @@ enum BulkLimit {
     Full,
     Low,
     Critical,
+}
+
+/// Time under each Windows memory admission limit while queued or compiling
+/// work exists. The limits govern new starts, not the number of threads
+/// already inside the driver. Idle gaps pause timing without changing the
+/// limit or counting a spurious recovery.
+#[derive(Default)]
+struct BulkPressure {
+    startup: bool,
+    had_work: bool,
+    active: Option<(BulkLimit, Instant)>,
+    low: Duration,
+    critical: Duration,
+    low_entries: u64,
+    critical_entries: u64,
+    recoveries: u64,
+}
+
+impl BulkPressure {
+    fn changed(&mut self, limit: BulkLimit, pending: bool, now: impl FnOnce() -> Instant) {
+        match limit {
+            BulkLimit::Full => self.recoveries += 1,
+            BulkLimit::Low => self.low_entries += 1,
+            BulkLimit::Critical => self.critical_entries += 1,
+        }
+        self.work(limit, pending, now);
+    }
+
+    fn work(&mut self, limit: BulkLimit, pending: bool, now: impl FnOnce() -> Instant) {
+        self.had_work |= pending;
+        let next = (pending && limit != BulkLimit::Full).then_some(limit);
+        if self.active.map(|(limit, _)| limit) == next {
+            return;
+        }
+        let now = now();
+        if let Some((previous, began)) = self.active {
+            let elapsed = now.saturating_duration_since(began);
+            match previous {
+                BulkLimit::Low => self.low += elapsed,
+                BulkLimit::Critical => self.critical += elapsed,
+                BulkLimit::Full => unreachable!(),
+            }
+        }
+        self.active = next.map(|limit| (limit, now));
+    }
+
+    fn report(self) {
+        tracing::info!(
+            phase = if self.startup { "startup" } else { "render_phases" },
+            two_worker_limit_ms = self.low.as_millis() as u64,
+            one_worker_limit_ms = self.critical.as_millis() as u64,
+            two_worker_entries = self.low_entries,
+            one_worker_entries = self.critical_entries,
+            full_recoveries = self.recoveries,
+            "host pipeline workers: Windows bulk memory pressure"
+        );
+    }
 }
 
 impl BulkLimit {
@@ -3603,6 +3722,32 @@ fn say_drained() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pending_publication_reserves_only_a_pointer_until_retained() {
+        let pending = Pending::new(Vec::new(), None);
+        let inline = std::mem::size_of::<OnceLock<Option<HostPipeline>>>();
+        let slot = std::mem::size_of_val(&pending.made);
+        let payload = std::mem::size_of::<HostPipeline>();
+        eprintln!("publication bytes inline={inline} slot={slot} retained_payload={payload}");
+        assert_eq!(slot, std::mem::size_of::<OnceLock<usize>>());
+        assert!(slot < inline);
+    }
+
+    #[test]
+    fn pending_publication_distinguishes_unmade_from_refused() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert!(p.made.get().is_none());
+        assert!(peek(&p).is_none());
+        // A draw already asked for this PSO. A refusal must remain final
+        // without enqueuing a retry or recording an unrelated first use.
+        p.asked.store(42, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(peek(&p).is_none());
+        assert!(ready(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), 42);
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn drop_evidence_distinguishes_preload_admission_from_tier_and_prior_warming() {
@@ -3979,6 +4124,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: Default::default(),
         })
     }
 
@@ -4432,6 +4578,59 @@ mod tests {
         assert_eq!(queue.bulk_limit, BulkLimit::Critical);
         queue.end_phase(false);
         assert_eq!(queue.bulk_limit, BulkLimit::Full);
+    }
+
+    #[test]
+    fn bulk_pressure_counts_limit_transitions_and_the_last_capped_tail() {
+        use BulkLimit::*;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut time = BulkPressure::default();
+        time.work(Full, true, || panic!("no pressure to time"));
+        time.changed(Low, true, || at(10));
+        time.work(Low, true, || panic!("unchanged limit"));
+        time.changed(Critical, true, || at(40));
+        time.changed(Low, true, || at(70));
+        time.changed(Full, true, || at(90));
+        time.changed(Critical, true, || at(110));
+        time.work(Critical, false, || at(135));
+        time.work(Critical, false, || panic!("already drained"));
+        assert_eq!(time.low, Duration::from_millis(50));
+        assert_eq!(time.critical, Duration::from_millis(55));
+        assert_eq!((time.low_entries, time.critical_entries, time.recoveries), (2, 2, 1));
+        assert!(time.active.is_none());
+    }
+
+    #[test]
+    fn bulk_pressure_excludes_idle_gaps_and_groups_overlapping_phases_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut queue = Queue::new();
+        assert!(queue.pressure_phase(true, false, false, || at(0)).is_none());
+        queue.bulk_limit = BulkLimit::Low;
+        queue.pressure_time.as_mut().unwrap().changed(BulkLimit::Low, true, || at(10));
+        // Drain, then refill with the same admission limit during HOLD.
+        queue.pressure_work(false, || at(50));
+        queue.pressure_work(true, || at(500));
+        assert!(queue.pressure_phase(true, true, true, || panic!("overlap")).is_none());
+        assert!(queue.pressure_phase(false, true, true, || panic!("still bulk")).is_none());
+        queue.end_phase(true);
+        let first = queue.pressure_phase(false, false, false, || at(560)).unwrap();
+        assert!(first.startup);
+        assert_eq!(first.low, Duration::from_millis(100));
+        assert_eq!((first.low_entries, first.recoveries), (1, 0));
+        queue.end_phase(false);
+        assert!(queue.pressure_time.is_none());
+
+        // A later render wait has independent counters, even with no cap.
+        assert!(queue.pressure_phase(false, true, true, || panic!("unlimited")).is_none());
+        let second = queue.pressure_phase(false, false, false, || panic!("unlimited")).unwrap();
+        assert!(!second.startup);
+        assert_eq!(second.low + second.critical, Duration::ZERO);
+        assert_eq!(second.low_entries, 0);
+        // Empty render waits produce no report.
+        assert!(queue.pressure_phase(false, true, false, || at(600)).is_none());
+        assert!(queue.pressure_phase(false, false, false, || at(601)).is_none());
     }
 
     #[test]

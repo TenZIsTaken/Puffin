@@ -676,8 +676,8 @@ pub(crate) struct Stage {
     /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
-    /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Arc<Plan>,
+    /// The selected translation and what a bind reads of it ([`Plan`]).
+    pub(crate) plan: super::StagePlan,
 }
 
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
@@ -860,17 +860,10 @@ impl Plan {
 }
 
 impl Stage {
+    #[inline]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            self.shader.unpromoted_translated(self.quad)
-        } else if self.quad {
-            self.shader.quad_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
-        } else {
-            self.shader.translated()
-        }
-        .expect("host pipelines are made from translated shaders")
+        debug_assert!(!self.fallback || !(self.quad || self.lean));
+        &self.plan.translation
     }
 }
 
@@ -1000,7 +993,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 
 /// Follow exactly the same selection when checking a relinked Metal pair
 /// as when creating the root signature and acquiring its bytecode.
-pub(super) fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
+pub(super) fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Arc<Translated>> {
     if lean {
         s.unpromoted_translated(quad)
     } else if quad {
@@ -2421,6 +2414,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: Default::default(),
         })
     }
 

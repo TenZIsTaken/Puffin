@@ -121,6 +121,10 @@ std::arch::global_asm!(
     "5:",
     "vzeroupper",
     "2:",
+    // R8 still holds the original length. Skip both zero-count REP
+    // instructions when the vector loops copied every byte.
+    "test r8b, 31",
+    "jz larp_read_in_place_avx2_end",
     "mov rcx, r8",
     "and rcx, 31",
     "shr rcx, 3",
@@ -470,5 +474,61 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "windows"))]
+mod tests {
+    use super::copy_known;
+
+    #[test]
+    fn copy_known_handles_vector_boundaries_and_every_rep_tail() {
+        let src: Vec<u8> = (0..4224).map(|i| (i * 131 + 17) as u8).collect();
+        let mut dst = vec![0; src.len()];
+        for len in (63..=161).chain([255, 256, 257, 4095, 4096, 4097]) {
+            for (from, to) in [(0, 0), (1, 31), (16, 1), (63, 32)] {
+                dst.fill(0xcd);
+                assert!(copy_known(src[from..].as_ptr(), dst[to..].as_mut_ptr(), len));
+                assert_eq!(&dst[to..to + len], &src[from..from + len]);
+                assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcd));
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_recovers_from_vector_qword_and_byte_faults() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        const PAGE: usize = 4096;
+        struct Reservation(*mut std::ffi::c_void);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                // SAFETY: This test owns the entire reservation until drop.
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+
+        // SAFETY: Reserve two pages at an address chosen by the OS.
+        // Leave the second uncommitted to fault reads past the boundary.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let _held = Reservation(base);
+        // SAFETY: The first page is within the reservation held above.
+        assert_eq!(unsafe { VirtualAlloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE) }, base);
+        let mut dst = [0xcd; 160];
+        for (visible, len) in [(63, 64), (127, 128), (128, 136), (128, 129), (136, 137)] {
+            // SAFETY: The start lies on the committed page. Only the fault-
+            // protected assembly is asked to cross into the reserved page.
+            let src = unsafe { base.cast::<u8>().add(PAGE - visible) };
+            dst.fill(0xcd);
+            assert!(!copy_known(src, dst.as_mut_ptr(), len));
+            assert!(dst[visible..].iter().all(|&b| b == 0xcd));
+            // An exact-boundary read still succeeds after fault recovery.
+            assert!(copy_known(src, dst.as_mut_ptr(), visible));
+            assert!(dst[..visible].iter().all(|&b| b == 0));
+            assert!(dst[visible..].iter().all(|&b| b == 0xcd));
+        }
     }
 }

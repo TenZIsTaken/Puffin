@@ -13,8 +13,8 @@
 //! as the host copies do: what orders the record's write before the
 //! clamp's read is the title's barrier to execute-indirect, widened to the
 //! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
+//! write before the fetch one buffer barrier after it
+//! (`crate::barriers::clamp_after`). The budget's words are touched
 //! by atomics only (in the source below), between clamps unordered. The
 //! executions that read the scratch record no barrier of their own.
 //!
@@ -617,7 +617,7 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
 /// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
 /// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
-/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
+/// followed by [`crate::barriers::clamp_after`]. Returns the scratch
 /// buffer, byte offset, and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
@@ -888,7 +888,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
 /// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// buffer barrier orders it before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -900,16 +900,20 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
-    if recorded {
+    // The clamp itself reads the argument and count buffers. A title
+    // barrier ordering those reads may still be queued, especially after
+    // the first clamp has already initialized this list's budget.
+    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how, || {
         list.note_gpu_work();
+    });
+    if recorded {
         crate::barriers::clamp_after(list, dst);
     }
     recorded
 }
 
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
+/// calling `before_dispatch` only after validation ([`record_passes`]). `how`:
 /// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
 /// with nothing recorded, if the layout or the addresses do not fit the
 /// clamp.
@@ -923,6 +927,7 @@ fn record_clamp_at(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
+    before_dispatch: impl FnOnce(),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -968,6 +973,7 @@ fn record_clamp_at(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    before_dispatch();
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
@@ -1289,7 +1295,8 @@ mod tests {
                 (&upload, 0),
                 None,
                 (2, PART_BYTES as u32, 1),
-                split_flags("2dc364df5d3278b8")
+                split_flags("2dc364df5d3278b8"),
+                || {}, // Native test list, no pending host barriers.
             ));
             list.ResourceBarrier(&[
                 transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1364,6 +1371,83 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to record and read back multiple clamps on one list"]
+    fn repeated_clamps_observe_each_queued_argument_write() {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let list = host.new_list().unwrap();
+        let input = [[7u32, 1, 1], [PART + 3, 1, 1], [13, 1, 1]];
+        let (upload, data) = host.upload_buffer(Pool::Upload, std::mem::size_of_val(&input) as u64).unwrap();
+        // SAFETY: the mapped upload spans all three dispatch records.
+        unsafe { data.cast::<[[u32; 3]; 3]>().write_unaligned(input) };
+        let args = host.uav_buffer(Pool::Bind, PART_BYTES).unwrap();
+        let mut results = Vec::new();
+        for i in 0..input.len() {
+            // Reuse the very same argument bytes. Order the previous read
+            // before overwriting them, then leave the new producer wait
+            // queued. Only the first clamp gets a budget initialization.
+            if i != 0 {
+                crate::barriers::sync_wait(&list);
+            }
+            list.note_gpu_work();
+            // SAFETY: both live buffers cover the requested dispatch record.
+            unsafe { list.list.CopyBufferRegion(&args, 0, &upload, i as u64 * PART_BYTES, PART_BYTES) };
+            crate::barriers::sync_wait(&list);
+            results.push(bound_split(&list, (&args, 0), "2dc364df5d3278b8").unwrap());
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        // Read the scratch records without executing the generated work.
+        let back = host.read_back_buffer(Pool::ReadBack, input.len() as u64 * SPLIT_BYTES).unwrap();
+        let copy = host.new_list().unwrap();
+        for (i, (dst, at)) in results.iter().enumerate() {
+            copy.note_gpu_work();
+            // SAFETY: one complete scratch slot into a distinct readback range.
+            unsafe { copy.list.CopyBufferRegion(&back, i as u64 * SPLIT_BYTES, dst, *at, SPLIT_BYTES) };
+        }
+        copy.close();
+        host.execute(&[&copy]);
+        // SAFETY: execute waits for completion, and each slot holds SPLIT records.
+        let got = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let got = mapped.cast::<[[[u32; 3]; SPLIT as usize]; 3]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            got
+        };
+        list.release();
+        copy.release();
+        for (actual, xs) in got.into_iter().zip([[7, 0, 0, 0], [PART, 3, 0, 0], [13, 0, 0, 0]]) {
+            assert_eq!(actual, xs.map(|x| [x, 1, 1]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 buffers to exercise both layout and address validation"]
+    fn rejected_clamps_leave_the_list_untouched() {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let list = host.new_list().unwrap();
+        let (src, _) = host.upload_buffer(Pool::Upload, PART_BYTES).unwrap();
+        let dst = host.uav_buffer(Pool::Bind, SPLIT_BYTES).unwrap();
+        let budget = host.uav_buffer(Pool::Bind, 256).unwrap();
+        // SAFETY: a live buffer, never submitted by this test.
+        let address = unsafe { budget.GetGPUVirtualAddress() };
+        let c = clamp().unwrap();
+        for (stride, at, budget) in [(8, 0, address), (12, 2, address), (12, 0, address + 2)] {
+            assert!(!clamp_into_at(
+                &list, c, (&dst, at), budget, (&src, 0), None, (2, stride, 1), IN_PARTS,
+            ));
+            assert!(!list.has_gpu_work());
+        }
+        list.close();
+        list.release();
     }
 
     #[test]

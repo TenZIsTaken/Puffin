@@ -233,7 +233,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut<const TIMED: bool>(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -270,6 +270,9 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     let late = first > 0 && crate::host::late();
+    if TIMED && late && crate::queues::for_kind(queue(this).kind) == crate::queues::GRAPHICS {
+        crate::cardzones::unsent::immediate();
+    }
     // A concurrent signal or wait on this title queue goes after every
     // group of the immediate submission.
     let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
@@ -292,6 +295,10 @@ fn submit_cut(this: This, lists: &[This]) {
         // slots until the title's reset and the ring ran out as before
         // (one run: 3,143 of 15,942 tables refused in one frame).
         crate::list::tables_done(&lists[..first]);
+    }
+    if TIMED {
+        // Held work and calls it releases can belong to an earlier frame.
+        crate::cardzones::unsent::cancel();
     }
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
@@ -794,14 +801,28 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    // The same switch framewaits::call checks. Specialize the normal path
+    // so it needs no extra timing checks, counter reads or TLS accesses.
+    if crate::cardzones::times() {
+        let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+        execute_now::<true>(this, count, lists);
+    } else {
+        execute_now::<false>(this, count, lists);
+    }
+}
+
+fn execute_now<const TIMED: bool>(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
-            made = crate::list::thin_submitted(lists);
+            made = if TIMED {
+                crate::cardzones::unsent::thin(|| crate::list::thin_submitted(lists))
+            } else {
+                crate::list::thin_submitted(lists)
+            };
             &made[..]
         } else {
             lists
@@ -815,7 +836,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut::<TIMED>(this, lists);
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);

@@ -3,7 +3,8 @@
 The Memory Trial changes the translation layer. It preserves the selected
 resolution, texture quality, upscaler, worker policy, memory targets and
 frame pacing options. All before/after results below are controlled
-workloads. There is no matched GTA VI frame-rate result for this build yet.
+workloads. The [frame timing study](windows-frame-timing.md) includes live
+GTA VI runs using this build as the starting point.
 
 ## The starting point
 

@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -278,7 +279,7 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
+/// A closed, allocator-free host list waiting for reuse, and the bytes of
 /// upload memory it keeps.
 struct Idle(crate::host::HostList, u64);
 
@@ -313,6 +314,76 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+
+fn idle_room(kept: usize, bytes: u64, adding: u64) -> bool {
+    kept < IDLE_MOST.0 && bytes.checked_add(adding).is_some_and(|n| n <= IDLE_MOST.1)
+}
+
+/// Both completed lists and unused replacements share the existing limits.
+/// Decide under the lock even when the caller saw room in `IDLE_FULL`.
+fn keep_idle(host: crate::host::HostList) -> bool {
+    let bytes = host.scratch_kept();
+    let pool = usize::from(host.compute);
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = idle.0[0].len() + idle.0[1].len();
+    if !idle_room(kept, idle.1, bytes) {
+        return false;
+    }
+    idle.0[pool].push(Idle(host, bytes));
+    idle.1 += bytes;
+    if kept + 1 == IDLE_MOST.0 {
+        IDLE_FULL.store(true, Ordering::Release);
+    }
+    true
+}
+
+fn recycle_spare_hosts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var_os("LARP_RECYCLE_SPARE_HOSTS").is_some_and(|s| s == "1")
+            && !crate::host::on_wine()
+    })
+}
+
+static BACK_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static SPARES_RECYCLED: AtomicU64 = AtomicU64::new(0);
+static SPARE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn report_spares(frames: usize) {
+    tracing::info!(
+        frames,
+        enabled = recycle_spare_hosts(),
+        overflow = BACK_OVERFLOW.swap(0, Ordering::Relaxed),
+        recycled = SPARES_RECYCLED.swap(0, Ordering::Relaxed),
+        spare_misses = SPARE_MISSES.swap(0, Ordering::Relaxed),
+        "deferred spare host totals"
+    );
+}
+
+/// The deferred wrapper pool was full and the last recording owner is
+/// dropping its wrapper. After `detach` or `detach_parts`, the queue owns
+/// the recording and this wrapper holds only its unused replacement.
+/// A reset clears `taken`. Never release a lease here, even on abandonment.
+fn recycle_overflow(list: &mut List) {
+    let measuring = crate::submitzones::measuring();
+    if measuring {
+        BACK_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    }
+    if !recycle_spare_hosts()
+        || !*list.taken.get_mut()
+        || !list.earlier.is_empty()
+        || !list.gate.is_empty()
+        || IDLE_FULL.load(Ordering::Acquire)
+        || !list.host.as_ref().is_some_and(|host| host.released())
+    {
+        return;
+    }
+    let kept = list.host.take().is_some_and(keep_idle);
+    if measuring && kept {
+        SPARES_RECYCLED.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Keep enough cleared draw states for the observed ~100-list gameplay load,
 /// without inheriting the much larger host-list retention ceiling.
@@ -366,8 +437,13 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). Of the type asked for
 /// (`compute`, as the one it replaces); one that has run, or a new one.
 fn spare_list(compute: bool) -> Option<crate::host::HostList> {
-    idle_list(compute)
-        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
+    idle_list(compute).or_else(|| {
+        let host = crate::host::host()?;
+        if crate::submitzones::measuring() {
+            SPARE_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+        host.new_closed_list_for(compute).ok()
+    })
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -400,17 +476,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
-        let bytes = host.scratch_kept();
-        let pool = usize::from(host.compute);
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = idle.0[0].len() + idle.0[1].len();
-        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0[pool].push(Idle(host, bytes));
-            idle.1 += bytes;
-            if kept + 1 == IDLE_MOST.0 {
-                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
-            }
-        } else {
+        if !keep_idle(host) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
         }
