@@ -221,7 +221,7 @@ struct Shape {
 fn shape(desc: D3D12_RESOURCE_DESC) -> Option<Shape> {
     let bpp = match desc.Format.0 {
         9..=14 => 8,
-        23..=25 | 27..=32 | 87 | 90 | 91 => 4,
+        23..=32 | 87 | 88 | 90..=93 => 4,
         _ => return None,
     };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D

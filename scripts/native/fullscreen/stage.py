@@ -86,6 +86,9 @@ def assemble(source, small, full, name, destination):
     changed = checks[1][0]
     if before[target] == changed[target]:
         raise ValueError("identical shader")
+    _, cbvs, tsrvs = variants.variant(variants.ref.SHADER.read_text(encoding="utf-8"), name == "cbv-typed")
+    variants.audit_psv((source / target).read_bytes(), [], [])
+    variants.audit_psv((full / name / target).read_bytes(), cbvs, tsrvs)
     destination.mkdir(parents=True, exist_ok=False)
     after = {**before, **changed}
     # Copy into new files only. A failed preparation cannot modify any input.

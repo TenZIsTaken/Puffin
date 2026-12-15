@@ -75,6 +75,14 @@ For the same complete windows, 422 NVML GPM samples covered 106.44 of 106.74 sec
 * Vertex `7affbd5bbaa830f3` plus pixel `7c649c422f6208e4` occupied 0.230 ms per frame over all 3,432 frames. The 222 printed samples totalled 666 vertex and 818,380,800 pixel invocations, consistent with one 2560 × 1440 fullscreen triangle. The checked-in replacement is a candidate for independent native resource binding.
 * The depth helper totalled 1,419 vertex and 777,384,960 pixel invocations across 2,781 sampled stretches. This is consistent with 473 fullscreen triangles at 1712 × 960. These counts alone cannot establish a paired stencil transfer.
 
+## Original fullscreen draw inventory
+
+The [standalone binding study](../scripts/native/fullscreen/README.md) compares a fixed native layout with the original hand-written pixel replacement on synthetic inputs. Its 16 additional `FSP1` hardware preflights exercised three promoted constant buffers, with and without 20 promoted typed SRVs. The measured full-resolution pilot used the fixed layout. All these results remain isolated from gameplay.
+
+For a separate unscored capture, build with feature `replay` and select a new, absolute, private `LARP_FULLSCREEN_CAPTURE` directory ending in `.fsprobe`. The original draw must match both shader hashes, active pipeline and root, the expected replacement digest prefix, and the guarded target shape. `LARP_FULLSCREEN_AFTER` defaults to 120 already presented frames. Leave both unset on timing runs. The probe is one-shot, including failed or abandoned attempts.
+
+Use `python -IB scripts/native/fullscreen/inventory.py <private-path.fsprobe>` to audit the target pair and the 26 shader table words where available. Recording-time CPU descriptor observations are hints. Cross-check the execution-time host view identities, shifts, texture subresources, constant and buffer ranges, samplers, exact vertex stage and pipeline before attempting independent replay. The current inventory cannot pass a replay or trial gate. A future replay must reproduce the original target first.
+
 ## Depth and stencil copies
 
 Run `stats` to collect `depth twin recording traffic` in addition to sampled queries. The JSON field `depth_twin_traffic` sums all available reports in the selected windows. It is null for older builds and other modes. Check its `frames` against `frames_in_windows`. The counts describe **recording** on direct and compute lists. A discarded or replayed list, or a delayed submission, can make landed work differ from recorded work.

@@ -1,0 +1,135 @@
+"""Inspect one private FS_PROBE_1 capture. Never emits shader inputs or a replay pack."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import fullscreen_reference as ref
+
+
+def dwords(value, count):
+    words = json.loads(value)
+    if type(words) is not list or len(words) != count:
+        raise ValueError("wrong dword count")
+    return [ref.u32(v) for v in words]
+
+
+def parse(data):
+    lines = data.splitlines()
+    if not lines or lines[0] != "FS_PROBE_1":
+        raise ValueError("unknown probe format")
+    fields = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition("=")
+        if not sep or name in fields or not value:
+            raise ValueError("invalid inventory")
+        fields[name] = value
+    for key, expected in (
+        ("complete", "false"), ("replay_allowed", "false"), ("vertex", "7affbd5bbaa830f3"),
+        ("pixel", "7c649c422f6208e4"), ("draw", "[3, 1, 0, 0]"),
+    ):
+        if fields[key] != expected:
+            raise ValueError("unexpected draw or unsupported eligibility claim")
+    if not re.fullmatch(r"104f3b4fe5710bbb[0-9a-f]{48}", fields["pixel_blake3"]):
+        raise ValueError("unrecognized original replacement")
+    return fields
+
+
+def tables(fields):
+    if fields["table_words"] == "unavailable":
+        return {"gpu_words": 0}
+    ud = dwords(fields["pixel_words"], 12)
+    layout = ref.reference(ref.SHADER.read_text(encoding="utf-8"))[1]
+    indices = dwords(fields["table_indices"], len(layout))
+    words = dwords(fields["table_words"], len(layout))
+    kinds = Counter()
+    same_index, inline, invalid = [], [], []
+    constant_sizes = {}
+    missing, typed_mismatch, typed_checked = [], [], 0
+    typed_kinds = {"Buffer<float4>": 10, "Texture1D<float4>": 1, "Texture2D<float4>": 2,
+                   "Texture2DArray<float4>": 7, "Texture3D<float4>": 4}
+    for i, (view, idx, word) in enumerate(zip(layout, indices, words, strict=True)):
+        base = ud[8 + int(view["table"] == "B")]
+        if base % 32 or ref.u32(base + view["offset"]) // 32 != idx:
+            raise ValueError("inconsistent lookup indices")
+        # Hints only. A matching guest index does not prove the host
+        # descriptor was immutable or that it addressed the requested data.
+        hint = fields[f"recording_view[{i}]"]
+        match = re.fullmatch(r"Some\(\((\d+), (\d+), (\d+), (\w+).*\)\)", hint)
+        kinds[match[4] if match else "unavailable"] += 1
+        if not match:
+            missing.append(view["name"])
+        if match and int(match[1]) == word:
+            same_index.append(view["name"])
+            if view["kind"] in typed_kinds and int(match[3]) != 0:
+                typed_checked += 1
+                if int(match[3]) != typed_kinds[view["kind"]]:
+                    typed_mismatch.append(view["name"])
+        if view["kind"] == "cbuffer":
+            size = re.search(r"Constant\((\d+), (\d+)\)", hint)
+            constant_sizes[view["name"]] = {
+                "needed": view["required_bytes"], "guest": int(size[2]) if size else None,
+                "guest_alignment_mod_256": int(size[1]) % 256 if size else None,
+            }
+            if word >> 31:
+                inline.append(view["name"])
+                if ((word << 4) & 0xffffffff) + view["required_bytes"] - 4 > 2147483584:
+                    invalid.append(view["name"])
+                continue
+        if word >= 999999:
+            invalid.append(view["name"])
+    return dict(gpu_words=len(words), recording_view_kinds=dict(kinds),
+                slot_number_agreements=len(same_index), inline_constants=inline,
+                missing_recording_views=missing, typed_shapes_observed_at_same_index=typed_checked,
+                typed_shape_disagreements=typed_mismatch,
+                constant_bytes=constant_sizes, null_or_clamped=invalid)
+
+
+def inspect(directory):
+    path = directory / "inventory.txt"
+    if path.stat().st_size > 65536:
+        raise ValueError("oversized inventory")
+    fields = parse(path.read_text(encoding="utf-8"))
+    width, height, fmt, stride = (int(fields[k]) for k in ("width", "height", "format", "row_bytes"))
+    bpp = 8 if 9 <= fmt <= 14 else 4 if 23 <= fmt <= 32 or fmt in (87, 88, 90, 91, 92, 93) else None
+    if not bpp or not 0 < width <= 4096 or not 0 < height <= 2160 or stride != width * bpp:
+        raise ValueError("invalid image layout")
+    try:
+        import blake3
+    except ImportError:
+        blake3 = None
+    hashes = {}
+    for name in ("before", "after"):
+        path = directory / (name + ".bin")
+        if path.stat().st_size != height * stride:
+            raise ValueError("incorrect image size")
+        original = fields[name + "_blake3"]
+        if not re.fullmatch("[0-9a-f]{64}", original):
+            raise ValueError("missing capture digest")
+        with path.open("rb") as stream:
+            hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if blake3:
+                stream.seek(0)
+                if hashlib.file_digest(stream, blake3.blake3).hexdigest() != original:
+                    raise ValueError("capture digest mismatch")
+    if (hashes["before"] == hashes["after"]) != (fields["before_blake3"] == fields["after_blake3"]):
+        raise ValueError("inconsistent capture digest comparison")
+    return dict(replay_allowed=False, complete=False, missing=fields["missing"].split(","),
+                presents_at_record=int(fields["presents_at_record"]), size=[width, height], format=fmt,
+                image_sha256=hashes, capture_digests_verified=bool(blake3),
+                target_changed=hashes["before"] != hashes["after"], tables=tables(fields))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    try:
+        report = inspect(parser.parse_args().directory)
+    except (KeyError, ValueError, OSError) as exc:
+        parser.error(f"invalid or incomplete inventory ({exc})")
+    print(json.dumps(report, indent=2))

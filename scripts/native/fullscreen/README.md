@@ -55,12 +55,65 @@ The parser checks pack identity, program hashes, expected sample count, phase or
 
 `FSR1` is little endian. The header holds the magic, filmic flag, width, height and seed. Three length-prefixed DXIL containers follow in VS, A, B order. Each of 26 records stores six dwords (kind, table index, width, height, depth or slices, payload length) and tightly packed data. A payload SHA-256 covers all preceding bytes. The reader enforces a 96 MiB cap, fixed shapes and descriptor indices, and complete payloads. It rejects extra bytes. The renderer uses device-reported footprints, 256-byte row pitch alignment and 512-byte placement alignment, including each array subresource and each 3D depth slice.
 
+## Isolated variants with Puffin's root layout
+
+The two `FSP1` variants retain the three shifted raw views, user constants and samplers. The first uses `b128..b130 space1` for the three constant buffers. The second additionally moves 20 typed views to `t0..t19 space2`. The sidecars are generated from the same checked binding map. The initial standalone `FSR1` layout cannot be dropped into Puffin. Neither trial shader is installed by these tools.
+
+```powershell
+python -IB "$src\variants.py" "$work\variants01" --size small --seed 31
+python -IB "$src\variants.py" "$work\variants02" --size full --seed 0
+foreach ($grid in @('variants01', 'variants02')) {
+    foreach ($pack in Get-ChildItem "$work\$grid" -Filter *.fsr) {
+        $result = & "$work\fullscreen.exe" --run $pack.FullName
+        if ($LASTEXITCODE) { throw 'Variant preflight failed' }
+        $result | Set-Content -Encoding utf8 "$work\$grid\$($pack.BaseName)-result.json"
+    }
+}
+# Point $baseline at an offline copy of the complete original shader-replace pack.
+foreach ($variant in @('cbv', 'cbv-typed')) {
+    python -IB "$src\stage.py" $baseline "$work\variants01" "$work\variants02" $variant "$work\trial-$variant\shader-replace"
+    if ($LASTEXITCODE) { throw 'Pack preparation failed' }
+}
+```
+
+`FSP1` inserts two dwords after the seed for the variant (1 or 2) and inline-CB flag (0 or 1). Arm B is an experimental binding strategy. The field named `native_sha256` in the shared result schema identifies B. The stage tool verifies all eight preflights per variant against the payloads, sidecars and baseline. It requires identical candidate hashes across grids and identical images between separate and inline CBs, then creates a fresh directory with the rest of the baseline unchanged. It cannot validate the guest's actual views or shader eligibility.
+
+On 2026-12-15, all 16 hardware preflights passed on the RTX 5070 Ti. Each combination of grid and seed, grading path, constant layout and promotion mode matched the original RGBA16F output exactly. Negative controls exercised scene substitution, main dither, filmic jitter, display mode and the cross-row legacy sRGB vector, including unchanged outputs in inactive paths. These were correctness runs only.
+
+All 14 offline tests passed with the C++ reader enabled. The private trial pack inventories verified 197 files for `cbv` and 198 for `cbv-typed`. SHA-256 for the original pixel program was `3f8f6d98b5080bb337212e0bde2cf40dd069fbb05be940c1905b0864f3c0258c`. Candidate hashes were `d19bd15493e848942477799f91ff90e70df2492ec2e47ab87d59b4b3e2be0faa` and `6cb9e3c5baac73770101b6670536e4f5fde29481dd06c210f2e0273b8a505411` respectively. The original directory remained read-only. An independent PSV0 table audit checked all 6 original declarations and 9 or 29 candidate declarations including register bounds, spaces and typed dimensions.
+
+## Private original-draw inventory
+
+Use a Windows build with `--features replay` and the **unmodified** baseline shader pack. For an unscored run set `LARP_FULLSCREEN_CAPTURE` to an absolute new directory ending in `.fsprobe` under a private existing parent. `LARP_FULLSCREEN_AFTER` is the minimum number of presents already observed at recording time (default 120). Clear both variables for any measured run. The recording-time count can differ from the final presentation sequence.
+
+The first matching direct draw consumes the request, including when rejected or abandoned. The probe checks the active host PSO, root, original shader digest prefix and size, query state, target and render layout. It reads one uncompressed single-sample, one-mip, single-slice color target up to 4096 × 2160 before and after the same draw. Each copy restores the render layout. The target readbacks together hold at most 135 MiB. A further 104 bytes record 26 words from the bound table buffer when that buffer can be resolved to a unique live scratch chunk. Files are written after the host fence. Never check in or share these private files.
+
+```powershell
+python -IB "$src\inventory.py" "$work\gameplay.fsprobe"
+```
+
+The inspector checks the original shader pair, draw shape, sizes and lookup offsets, and reports SHA-256 digests of the tightly packed images. The optional Python `blake3` module verifies the recorded BLAKE3 hashes. The summary indicates when this verification is unavailable. CPU descriptor observations may change before submission. The probe deliberately does not read the entire mutable shift table. Its output lacks authoritative raw shifts, held view identities, shader inputs and exact vertex and pipeline reconstruction. No replay reader accepts it. Even a complete future capture must independently reproduce the original result before candidate comparisons.
+
+`LARP_SHADER_REPLACE` selects a whole replacement directory. Future runtime tests require an isolated, independently warmed cache per pack, enabled binding promotion, a successful root-signature fit and confirmation of the actual selected shader and declarations. A driver refusal or fallback invalidates a trial. Resume the unchanged baseline for control runs. No live trial is justified by these synthetic results alone.
+
 ## Required live capture work
 
 1. Gate a one-shot diagnostic on the exact vertex `7affbd5bbaa830f3` and pixel `7c649c422f6208e4` pair, after successful bind and before the direct draw in `draw.rs`. Verify count, base vertex, instance range, topology, predicates, effective PSO, target write mask, blend, depth, stencil, sample settings, viewport and scissor. Save the actual vertex shader, its data dependencies, root signature and sampler descriptions. Reject unsupported states.
 2. Retain the final A/B table placements from `stage_lists`, the pixel root dwords and the actual `t252` list and `t253` shift data. Read the GPU-visible words and shifts in execution order. Cross-check the association with immutable descriptors held through the submission. `resolve_slots` expects 12 dwords and maps keyed by dword index. It rejects ambiguous nulls, unaligned offsets and clamping. It does not verify descriptor lifetimes.
 3. Save exact resource and view descriptions, component mappings, all reachable mip, slice and plane payloads, and GPU-visible raw and constant ranges. Use `bindings.json` to enumerate 18 texture SRVs, two typed buffers, three raw buffers and three CBVs. Preserve row pitches, array ordering, format and subresource metadata. Require title data availability through normal fences. Refuse aliases, residency uncertainty, partial captures, cropped input, unresolved descriptor changes or unverified queue ownership. Existing `passrec` alone cannot establish this contract.
 4. Capture the target immediately before and after that draw and restore original resource states. Keep copies outside title queries. Retain resources until completion, tie the record to the submitted list and frame, and discard failed or repeated recordings. Use a new wire version for actual captures. Reproduce the observed output with A before comparing B. Require exact results across held-out saves, phases, SDR/HDR settings where available, then verify live appearance and frame timings independently.
+
+### Follow-up design for a complete capture
+
+The current `FS_PROBE_1` target copies and table words are an inventory. The following constraints apply to the proposed next experiment. No additional input copies or PSO retention run today.
+
+* Retain only the matched pair's successful graphics description in `pipeline/host.rs`. Preserve `root_blob`, both actual `code_bytes` slices and field-by-field values from the final host PSO after fallback selection. Avoid serializing raw COM pointers, structure padding, cached driver blobs or the abbreviated state string. Refuse unhandled input layouts, extra stages, depth bounds and unknown dynamic state. Include the actual vertex arguments, viewport, scissor, topology, active root indices and static samplers. A procedural synthetic triangle is insufficient.
+* Resolve coherent guest records under the active view heap with `descriptor::stage::find` while `Live::serial()` is nonzero. Its `Taken` borrows data only within that bind. Clone only validated source resources into the recording's keeps, and retain plain values for the report. No deferred closure may follow a guest pointer or a borrowed staged view. Reject aliases, casts, twins, mutable or missing identities and out-of-range slots. Check real views after format and mip adjustment, including swizzles and nulls. An entry's guest index, type and slot shape alone cannot prove its current contents.
+* Obtain inline constants from the existing `heapfeed::card_buffer` and `copy_holding` matching the immutable raw heap view. Check origin, length, aligned offset, required shader coverage and high-bit encoding. Do not call the lazy view maker to infer what was bound. A separate dynamic CBV needs the actual staged buffer and offset from its raw view publication. A second lookup by guest address is insufficient. Resolve typed and raw ranges from the held descriptor and `Taken::answer`, checking element offset, count and physical bounds.
+* Copy exactly the three shift words for validated raw slots from the retained `t253` resource. Require the GPU's `t252` words to equal those slot numbers when they land, then check shifts against the recorded bias and every shader access. A changed slot voids the entire capture. Use GPU copies into private readback storage. Never load from a write-combined CPU mapping. Never dump unrelated heap regions.
+* Only issue a texture copy when resource and layout are proven before recording. `HostList::last_use` folds all reads into `TEXTURE_READ` including depth. `layout_of_now` starts from submitted state and may miss another recorded list still ahead of this one. Require an explicit current-list transition covering every copied subresource with copy-readable layout and scope, or prove an invariant resting state. Reject unknown ownership, cross-queue writes, undefined reads, partial residency and unresolved overlap. Copy the exact selected mip, slice and plane range using the device's footprints and checked row and slice strides.
+* Preflight all ranges and bounded allocations before extra commands. Proposed initial bounds are 256 MiB including the two target readbacks, 512 copied subresources, 26 logical pixel inputs, two stage payloads and one matched recording per process. Reject overflow, excess, repeat submissions, reset before submission, incomplete fences and device loss. Keep GPU references through the recording's final use and expose only copied bytes after fence completion. Avoid timing this run.
+* Validate an independent reader using deliberately stale indices, missing subresources, alias conflicts, shifted rows, altered constants and wrong sampler settings. Validate the original against both captured target images before candidate replay. Reconstruct the original high-bit addressing exactly. A dense virtual heap, sparse mapping or compact rebasing can change the measured cost, so report that choice and check the original separately before drawing performance conclusions.
 
 ## First machine validation on 2026-12-15
 

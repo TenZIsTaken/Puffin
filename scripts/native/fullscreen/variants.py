@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -14,6 +15,47 @@ ref = pack.ref
 STEM = "7c649c422f6208e4.pixel"
 SHAPES = {"Buffer<float4>": "buf", "Texture1D<float4>": "tex1d", "Texture2D<float4>": "tex2d",
           "Texture2DArray<float4>": "tex2darray", "Texture3D<float4>": "tex3d"}
+PSV_KINDS = {"buf": 10, "tex1d": 1, "tex2d": 2, "tex2darray": 7, "tex3d": 4}
+
+
+def audit_psv(data, cbvs, tsrvs):
+    """Match DXC's PSV0 declarations to the exact sidecars and original interface."""
+    if not 36 <= len(data) <= 65536 or data[:4] != b"DXBC":
+        raise ValueError("invalid DXIL container")
+    size, parts = struct.unpack_from("<2I", data, 24)
+    if size != len(data) or not 1 <= parts <= 32 or 32 + parts * 4 > size:
+        raise ValueError("invalid DXIL header")
+    table = None
+    for at in struct.unpack_from(f"<{parts}I", data, 32):
+        if not 32 + parts * 4 <= at <= size - 8:
+            raise ValueError("invalid DXIL offset")
+        tag, length = struct.unpack_from("<4sI", data, at)
+        if at + 8 + length > size:
+            raise ValueError("truncated DXIL part")
+        if tag == b"PSV0":
+            if table is not None:
+                raise ValueError("duplicate PSV0")
+            table = data[at + 8:at + 8 + length]
+    if table is None or len(table) < 12:
+        raise ValueError("missing PSV0 binding table")
+    offset = 4 + struct.unpack_from("<I", table)[0]
+    if offset + 8 > len(table):
+        raise ValueError("truncated PSV0 header")
+    count, stride = struct.unpack_from("<2I", table, offset)
+    if stride != 24 or offset + 8 + count * stride > len(table):
+        raise ValueError("unsupported PSV0 binding records")
+    records = [struct.unpack_from("<6I", table, offset + 8 + i * stride) for i in range(count)]
+    expected = [(2, 0, 0, 0, 13, 0)]
+    expected.extend((1, 0, s, s, 14, 0) for s in range(3))
+    expected.extend((4, 1, t, t, 11, 0) for t in (252, 253))
+    for row in cbvs:
+        b = int(row.split()[0])
+        expected.append((2, 1, b, b, 13, 0))
+    for row in tsrvs:
+        reg, _, _, kind = row.split()
+        expected.append((3, 2, int(reg), int(reg), PSV_KINDS[kind], 0))
+    if sorted(records) != sorted(expected):
+        raise ValueError("PSV0 does not match the original interface and generated binding sidecars")
 
 
 def variant(source, typed):
@@ -57,6 +99,7 @@ def build_variant(directory, typed, dxc):
     src.write_text(code, encoding="utf-8", newline="\n")
     dxil = payload / f"{STEM}.dxil"
     subprocess.run([dxc, *ref.FLAGS, "-Fo", dxil, "-Fc", asm, src], check=True)
+    audit_psv(dxil.read_bytes(), cbvs, tsrvs)
     before = (directory / "translated.asm").read_text(encoding="utf-8")
     after = asm.read_text(encoding="utf-8")
     # Same interface, image reads and outputs. Retain all dynamic raw handles.
@@ -79,6 +122,7 @@ def main():
     parser.add_argument("--seed", type=int, default=517)
     args = parser.parse_args()
     ref.build(args.directory, args.dxc)
+    audit_psv((args.directory / "translated.dxil").read_bytes(), [], [])
     pack.vertex(args.directory, args.dxc)
     for typed in (False, True):
         candidate = build_variant(args.directory, typed, args.dxc)
