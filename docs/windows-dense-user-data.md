@@ -37,3 +37,22 @@ The first attempt failed on seven vs six inputs. Freed space affected the retry 
 The validator accepted all 290 resulting modules. Five focused CPU tests passed, including a full-register oracle on 256 sparse layouts. There is no game performance, GPU accuracy, stability or native equivalence result here. The next evidence should cover unseen shader hashes, linked and unpromoted variants, the same source words through isolated GPU readback, and real mesh/pixel passes under the actual driver. Include full-resolution temporal image comparisons for flashing and stale input regressions. No promotion on a visual discrepancy.
 
 The historical `v072_cache_compat` source snapshot was already stale at c5a200b. Its pinned translator digest starts with `634856ef` and the pre-change source digest computed with its length-prefixed normalized input algorithm starts with `ed21d239`. Preserve that test and its history. No claim of cache compatibility with a previous translator is made.
+
+## Held-out compiler and offscreen results
+
+With the production compiler fixed at 4ee5e47, the preselected A4 and A5 groups had digest `ab137206d752381e50bd9ab432b306816b9b643127429d366138174f271029f8` in source order. Run each check alone after the SDK and private input setup above.
+
+```powershell
+$env:LARP_TEST_SHADER_SAMPLE = 'holdout'
+cargo test --locked -p larp-shader --features host --lib -- frozen_shader_pairs --ignored --nocapture --test-threads=1
+cargo test --locked -p larp-shader --features host --lib -- sparse_and_packed_readback --ignored --nocapture --test-threads=1
+```
+
+| Prefix | Inputs | Failed in both | Smaller | Original DWORDs | Packed DWORDs | Compute shaders | With NVIDIA zero |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A4 | 65 | 0 | 64 | 1,216 | 380 | 9 | 55 |
+| A5 | 78 | 0 | 71 | 1,356 | 396 | 10 | 62 |
+
+All 286 modules passed validation. The 21 unpromoted pairs with second hash byte below 32 were byte-identical including metadata. These static counts have no draw weights. A4 and A5 are now observed data for future changes.
+
+The [driver check](../crates/larp-shader/src/emit/bitcode/user_rows_gpu_tests.rs) used five synthetic input layouts, each compiled both ways through the actual relocation code and DXIL emitter. Three included dynamic row addressing. Each compute pipeline processed 32 full, partial and repeated bindings into distinct 256-byte records using a root UAV. Every word matched the original register model including reversed reads and sentinels, across 320 dispatches and 20,480 words. There was no presentation. This does not test real game outputs, graphics stages, PSO linking or the title binder.

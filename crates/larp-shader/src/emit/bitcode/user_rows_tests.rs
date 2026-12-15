@@ -1,6 +1,10 @@
 use super::*;
 use crate::emit::{self, bitcode::Attr, shader::Shader};
 
+#[cfg(all(windows, feature = "host"))]
+#[path = "user_rows_gpu_tests.rs"]
+mod gpu;
+
 fn read(s: &mut Shader, h: V, index: u32, z: Option<V>) -> V {
     let mut row = s.m.i32(index / 4);
     if let Some(z) = z {
@@ -171,6 +175,12 @@ fn frozen_shader_pairs() {
     reader.read_exact(&mut tag).unwrap();
     assert_eq!(&tag, b"VICPSHD1");
     // Split by content digest before translating or inspecting the result.
+    let prefix = match std::env::var("LARP_TEST_SHADER_SAMPLE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("development") => 0,
+        Ok("holdout") => 0xa4,
+        _ => panic!("choose development or holdout"),
+    };
+    let mut lean = 0;
     let mut groups = [[0u64; 8]; 2];
     let mut sample = blake3::Hasher::new();
     let mut identities = std::collections::HashSet::new();
@@ -188,7 +198,7 @@ fn frozen_shader_pairs() {
         reader.read_exact(&mut bytes).unwrap();
         records += 1;
         let hash = blake3::hash(&bytes);
-        let group = hash.as_bytes()[0] as usize;
+        let group = hash.as_bytes()[0].wrapping_sub(prefix) as usize;
         if group >= groups.len() || !identities.insert(hash) {
             continue;
         }
@@ -210,6 +220,19 @@ fn frozen_shader_pairs() {
             _ => panic!("translation result changed at record {records}"),
         };
         let (from, to) = (a.user_data_dwords(), b.user_data_dwords());
+        // Check the unpromoted contract on a fixed subset. Replacements
+        // use these same physical indices even when packing is requested.
+        if hash.as_bytes()[1] < 32 {
+            let (plain, candidate) = emit::with_promote_cbvs_disabled(|| (run(false), run(true)));
+            match (plain, candidate) {
+                (Ok(left), Ok(right)) => {
+                    assert!(left == right, "lean code or interface changed at {records}");
+                    lean += 1;
+                }
+                (Err(left), Err(right)) => assert_eq!(left.to_string(), right.to_string()),
+                _ => panic!("lean support changed at {records}"),
+            }
+        }
         assert!(to <= from);
         assert_eq!(
             a.user_data.len(),
@@ -249,7 +272,7 @@ fn frozen_shader_pairs() {
         assert!(g[0] > g[1] && g[2] > 0);
     }
     eprintln!(
-        "records={records} sample={} groups={groups:?}",
+        "records={records} prefix={prefix:x} lean={lean} sample={} groups={groups:?}",
         sample.finalize()
     );
 }
