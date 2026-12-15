@@ -32,6 +32,7 @@
 // allocation of a piece not yet held), and answers `E_OUTOFMEMORY` (`E_FAIL` for anything else),
 // or for those that answer nothing, the empty answer. (LarpCity PR #5691.)
 #include "D3D12MemAlloc.h"
+#include "stream_trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -136,13 +137,38 @@ struct Heaps {
     struct Held {
         UINT64 taken;
         int pool;
+        UINT32 trace_epoch;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
     // Under lock, including equal-size replacements and actual destruction
     // after GPU retirement. Rejected trial placements never become pieces.
     UINT64 revision[5] = {};
     std::atomic<UINT64> sparse_scan{0};
+    StreamEvent trace = nullptr;
+    UINT32 trace_epoch = 0;
 };
+
+// Installed before publishing the allocator. The process holds the allocator
+// and callback throughout the run. Snapshot calls run only on the trace worker.
+extern "C" void larp_d3d12ma_trace(Heaps* heaps, StreamEvent callback) noexcept {
+    heaps->trace = callback;
+}
+
+extern "C" HRESULT larp_d3d12ma_trace_stats(Heaps* heaps, UINT64* pairs) noexcept {
+    return guarded([&]() -> HRESULT {
+        for (int i = 0; i < 5; ++i) {
+            D3D12MA::Statistics s = {};
+            heaps->pools[i]->GetStatistics(&s);
+            pairs[2*i] = s.BlockBytes;
+            pairs[2*i+1] = s.AllocationBytes;
+        }
+        D3D12MA::Budget own = {};
+        heaps->allocator->GetBudget(&own, nullptr);
+        pairs[10] = own.Stats.BlockBytes;
+        pairs[11] = own.Stats.AllocationBytes;
+        return S_OK;
+    });
+}
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
@@ -180,8 +206,10 @@ struct Piece final : IUnknown {
     UINT64 size;
     // The pool it is of; -1: a heap of its own.
     int pool;
+    UINT32 trace_id;
 
-    Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
+    Piece(Heaps* h, D3D12MA::Allocation* a, int p, StreamAttempt& attempt)
+        : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p), trace_id(attempt.id) {
         if (pool >= 0) {
             std::lock_guard<std::mutex> g(heaps->lock);
             growth();
@@ -189,6 +217,14 @@ struct Piece final : IUnknown {
             held.taken += size;
             held.pool = pool;
             ++heaps->revision[pool];
+            if (trace_id) {
+                // An epoch ends when a heap becomes empty. The allocator can
+                // retain an empty block. Only its own statistics count capacity.
+                if (!held.trace_epoch) held.trace_epoch = ++heaps->trace_epoch;
+                attempt.claimed(held.trace_epoch, a->GetOffset());
+            }
+        } else if (trace_id) {
+            attempt.claimed(0, a->GetOffset());
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -204,6 +240,7 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
+            if (trace_id) heaps->trace(5, trace_id, 0, 0);
             if (pool >= 0) {
                 std::lock_guard<std::mutex> g(heaps->lock);
                 auto it = heaps->taken.find(heap);
@@ -214,6 +251,7 @@ struct Piece final : IUnknown {
                 }
             }
             allocation->Release();
+            if (trace_id) heaps->trace(6, trace_id, 0, 0);
             delete this;
         }
         return left;
@@ -223,9 +261,9 @@ struct Piece final : IUnknown {
 // The piece holding `allocation`, of `pool`; none where it could not be made (its count in
 // `Heaps::taken`, or the piece itself, wanted memory there was not), and the allocation is then
 // given back, as nothing holds it. Throws nothing.
-static Piece* piece_for(Heaps* heaps, D3D12MA::Allocation* allocation, int pool) noexcept {
+static Piece* piece_for(Heaps* heaps, D3D12MA::Allocation* allocation, int pool, StreamAttempt& attempt) noexcept {
     try {
-        return new Piece(heaps, allocation, pool);
+        return new Piece(heaps, allocation, pool, attempt);
     } catch (...) {
         // A constructor that throws leaves no count behind: the map's growth is the last step.
         allocation->Release();
@@ -353,6 +391,7 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (piece->trace_id) heaps->trace(SUCCEEDED(hr) ? 3 : 4, piece->trace_id, 0, 0);
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -375,8 +414,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     HRESULT hr;
     const UINT64 compact_block = 32ULL << 20;
     const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
-    int pool = -1;
-    if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
+    const int pool = info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1
+        ? -1 : pool_for(target, on_small, info->SizeInBytes);
+    StreamAttempt attempt(heaps->trace, pool, *info);
+    if (pool < 0) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
@@ -384,7 +425,6 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
         *how = 2;
     } else {
-        pool = pool_for(target, on_small, info->SizeInBytes);
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
@@ -397,7 +437,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     if (FAILED(hr)) return hr;
-    Piece* piece = piece_for(heaps, allocation, pool);
+    Piece* piece = piece_for(heaps, allocation, pool, attempt);
     if (!piece) return E_OUTOFMEMORY;
     return made_at(heaps, device, piece, desc, state, texture);
 }
@@ -605,6 +645,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
+    StreamAttempt attempt(heaps->trace, pool, info, true);
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
@@ -632,7 +673,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
         return E_FAIL;
     }
     *bytes = allocation->GetSize();
-    Piece* piece = piece_for(heaps, allocation, pool);
+    Piece* piece = piece_for(heaps, allocation, pool, attempt);
     if (!piece) {
         *bytes = 0;
         return E_OUTOFMEMORY;

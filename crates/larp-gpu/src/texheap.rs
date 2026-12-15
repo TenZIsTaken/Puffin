@@ -42,6 +42,8 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_S
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+mod trace;
+
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
@@ -160,6 +162,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    trace::start(&allocator);
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MiB)",
@@ -446,6 +449,13 @@ mod tests {
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            static EVENTS: std::sync::Mutex<Vec<(u32, u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+            extern "C" fn record(op: u32, id: u32, a: u64, b: u64) -> u32 {
+                let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                events.push((op, id, a, b));
+                if op == 1 { events.len() as u32 } else { id }
+            }
+            trace::larp_d3d12ma_trace(heaps, record);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -472,12 +482,31 @@ mod tests {
             assert_eq!(place(&mut texture), E_OUTOFMEMORY);
             assert!(texture.is_null());
             assert_eq!(taken(), 0, "the allocator's piece is given back");
+            {
+                let mut events = EVENTS.lock().unwrap();
+                assert!(!events.is_empty());
+                for pair in events.chunks(2) {
+                    assert_eq!((pair[0].0, pair[1].0), (1, 7), "both denied attempts must be closed");
+                }
+                events.clear();
+            }
 
             // And the shim works on: no lock is left taken, nothing is counted twice.
             larp_d3d12ma_fail_growths(0);
             place(&mut texture).ok().expect("placed once memory is there");
             let texture = ID3D12Resource::from_raw(texture);
             assert!(taken() > 0);
+            let mut pairs = [0u64; 12];
+            trace::larp_d3d12ma_trace_stats(heaps, pairs.as_mut_ptr()).ok().unwrap();
+            {
+                let events = EVENTS.lock().unwrap();
+                assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3]);
+                assert_eq!(events[1].2, 1, "the first occupied heap epoch");
+                let pool = events[0].1 as usize;
+                assert!(pool < 5);
+                assert_eq!(pairs[2 * pool + 1], events[0].2);
+                assert_eq!(pairs[11], events[0].2);
+            }
 
             // The sparse heaps' list cannot grow: none is found, nothing is free.
             let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
@@ -489,6 +518,8 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+            let events = EVENTS.lock().unwrap();
+            assert_eq!(&events[3..], &[(5, 1, 0, 0), (6, 1, 0, 0)]);
         }
     }
 

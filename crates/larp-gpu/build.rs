@@ -1,5 +1,5 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! Compiles D3D12 Memory Allocator, the texture pool shim and the
+//! allocation trace in `d3d12ma/` for Windows targets.
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
