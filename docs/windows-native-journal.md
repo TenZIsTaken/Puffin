@@ -1,5 +1,7 @@
 # Windows native efficiency study
 
+**Resume with the [current goal and testing amendment](windows-native-goal.md).** The user requested an architecture-first development cycle on 2026-12-15. Batch expensive verification after significant changes and keep the complete acceptance standard.
+
 ## Acceptance and scope
 
 The goal remains open. The reference must be independently optimized, run on the same hardware, reproduce the workload and pass separate fidelity checks. A Puffin build provides a regression control only. Track throughput (at least 95% of native), real-frame p95 and p99 (at most 110% of native), added CPU and GPU execution costs (each below 5%), added system memory and VRAM (each at most 10%) and compatibility separately. Require matched scenes, held-out captures, repeated runs, hardware counters, stability and visual review. No summing overlapping timings or shared memory views. No speed credit for lost work, changed settings or generated frames.
@@ -144,10 +146,35 @@ These samples show both a supply gap and low occupancy during the workload. Driv
 
 The [upload report](windows-short-gaps.md) measured about 58 decimal MB/frame of actual copy commands. Changes to the block count left queue waits and unsent intervals close across these two instrumented runs. The C01 alias audit found 486 observed objects with 1,531,634,478 guest bytes over 415,600,256 unique bytes, 1,553,399,808 host bytes and 226,951,168 protected bytes. Exact span and descriptor candidates accounted for zero bytes. Overlap alone is insufficient evidence of reclaimable memory. Check last-reader fences and representation lifetimes before allowing reuse.
 
+## 2026-12-15 • warm crossover, 22:36–22:49 UTC
+
+Reproduce with `python scripts/translation_pairs.py HEAP_SHORT_GAPS B01 B02 B03 B04 --gpu-utc-offset-minutes 0` from the run store using the absolute script path. The private report is `short-ABBA.json`. These four consecutive play processes used the same candidate binary, title, initial save tree, input, bindings, runtime, shaders, prior warmed pipeline cache and settings. Each launch updated that cache. Each arm ran once in each position of a pair. No simultaneous build, second game, GPM, screen capture, GPU queries, detailed submit tracing or paired planner. Memory sampling, interval and hitch logging stayed enabled. Each play remained in the foreground on the 4K screen and returned normally. No reported render or order loss. No sampled power or thermal limit. Recheck frame-level equivalence separately.
+
+| Run | Planner | Frames | FPS | p50 ms | p95 ms | p99 ms | Hold 1 FPS | Hold 2 FPS | Draws/frame | Deferred wait ms | W |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| B01 | Original | 4923 | 44.753 | 19.952 | 40.428 | 46.907 | 36.864 | 41.388 | 7068 | 5.503 | 136.64 |
+| B02 | Short | 4884 | 44.403 | 20.369 | 40.894 | 47.143 | 36.041 | 42.430 | 7144 | 5.596 | 136.24 |
+| B03 | Short | 4962 | 45.110 | 20.732 | 35.533 | 41.574 | 37.909 | 42.524 | 7281 | 4.983 | 137.66 |
+| B04 | Original | 4933 | 44.859 | 19.979 | 39.838 | 46.350 | 36.499 | 42.014 | 7220 | 5.402 | 137.47 |
+
+Frame metrics use all 19,702 real intervals across the four plays. Draws and deferred waits cover 21 complete budget windows per play (4,780 / 4,744 / 4,805 / 4,776 frames). The first control alone spent 0.01588 ms/frame on pipeline waits. Mean device usage ranged from 10,570 to 10,717 MiB, process commit from 21,553 to 21,881 MiB and working set from 10,572 to 10,704 MiB. These are process or device observations with no native subtraction.
+
+The two signed short-minus-original effects were −0.350 and +0.251 FPS. Median frame time rose by 0.417 and 0.753 ms. P95 changed by +0.466 and −4.305 ms, p99 by +0.236 and −4.776 ms. Two pairs give no consistent benefit. Preserve the outlying B03 and keep short gaps opt-in. Prioritize translation work and dependencies over further block-count tuning. Repeat in reverse order before any reconsideration. Do not pool thousands of correlated frames into a test of independent trials.
+
+The offline [anticipation study](windows-pipeline-anticipation.md) covered only 7 of 34 calibration stall keys and 6 of 31 disjoint keys with 512 speculative proposals. Keep the pre-play catalog frozen. Avoid broad new preloads with unmeasured residency.
+
+## 2026-12-15 • change of testing cadence
+
+At the user's direction, stop the edit-by-edit series of live game tests. Finish the existing X05 capture, preserve its controls and perform the remaining comparison offline. Do not automatically launch queued diagnostics or another crossover block. Use archived data, small correctness checks and offline experiments to build the next architecture. Group costly tests around the decision on that architecture.
+
+X03 was invalidated by the operator after accidental mouse input. The monitor confirmed focus loss at 22:57:06 UTC. X04 lost focus during the first turn, from 22:59:55 to 23:00:07. Preserve both with INVALID.txt and exclude both. Visual selection now checks window position, size and focus through the route, and rejects manual invalidation. The B01–B04 timing block had already ended. X01 and X02 showed differing idle poses and camera framing with the same configuration.
+
+The 7cb8151 replay library suite passed 1,173 tests, 67 ignored. A later test link reused an obsolete C++ allocator library from a separate snapshot sharing the Cargo output directory. The missing symbols were verified with dumpbin. Rebuilding the shim in the working tree resolved the issue. The expanded suite passed 1,179 tests, 69 ignored. The Python suite ran 163 tests with one skipped. Keep source snapshots and generated native libraries paired. The new copy-planner reference matched the production planner and a byte-level oracle on 500 synthetic streams. No actual captured upload timing has yet been measured.
+
 ## Priorities and next measurements
 
-1. Identify the late deferred lists during queue starvation. Test ordering and translation work by list on the same scene. Distinguish on-core work from sleep, blocking and deferred pipeline misses.
-2. Break down the 33 MB/frame heap writes by announcement and the 24 MB/frame of object and GPU-writable uploads by source. Compare emitted traffic, time behind waits and peak capacity against one change at a time. Finish the short-gap ABBA block with query modes disabled. Keep default behavior unchanged.
-3. Capture real grading inputs and draw state for the independent shader. Require a matching original replay, then exact output on held-out captures before any promotion. Extend descriptor replay to bindings and submission.
-4. Check upload pool trimming, mapping and alias lifetimes in longer traversals. Separate process commit, physical residency, per-device usage and logical ownership. Protect the untrained seed for stall prediction tests.
-5. Recheck gameplay, camera alignment, incidental activity, rare stalls and compatibility beyond this route. Construct a held-out frame workload and independently optimized resource plan. All five native comparisons remain open.
+1. Implement a reusable binding and command translation plan. C02 observed about 150,000 root attempts and 89,000 host setter calls per frame, with 1.43 ms of measured GPU gaps overlapping deferred translation. Start in draw.rs and pipeline/host.rs. Compile stable source mappings once, patch changing values, validate every dynamic binding and preserve the generic fallback. Coordinate the parallel command-stream, descriptor and submission investigations.
+2. Extend to pass dependencies, resource ownership and submission. Profile the late recording and replay recurring command sequences with independent CPU and GPU checks. Test the mechanism on held-out frames and dynamic changes.
+3. At the next substantial trial, gather compatible metadata for the 33 MB/frame heap stream and 24 MB/frame of object and GPU-writable uploads, streamed allocation lifetimes and root binding replay. Use the independent placement reference. Keep side effects and payload checks explicit.
+4. Isolate high-cost GPU passes and capture the original grading interface. Require matching original replay and exact held-out output before any promotion. Keep the untrained pipeline seed intact.
+5. Validate the integrated architecture on controlled and representative gameplay with independent reference workloads. Separate diagnostic probes and score runs. All five native comparisons remain open.
