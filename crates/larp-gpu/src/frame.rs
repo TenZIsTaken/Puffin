@@ -87,6 +87,20 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+// A title can start another frame while the previous present is in flight.
+// Script anchors for the optional interval log use returns, not origin tokens.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn count_present() -> u64 {
+    PRESENTS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Latest metered present for LARP_PRESENT_INTERVALS input-script anchors.
+/// The ordinary path never increments this count.
+pub fn metered_presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// Remember the effective setting at boot without starting the title's clock.
 pub fn configure_fps(fps: Option<u32>) {
     clock().configured_fps = fps;

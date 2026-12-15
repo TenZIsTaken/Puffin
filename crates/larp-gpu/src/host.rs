@@ -27,6 +27,7 @@ pub(crate) use larp_core::host::on_wine;
 mod cardwait;
 mod framecost;
 mod sweepfree;
+mod twin_cost;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -590,6 +591,18 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    if close_timings() {
+        tracing::info!(
+            frames = frames as u64,
+            lists = c[COPY_LIST_COUNT],
+            signals = c[COPY_SIGNAL_COUNT],
+            dependencies = waits[0],
+            waits = waits[1],
+            copies = ?[c[0], c[2], c[4], c[6]],
+            bytes = ?[c[1], c[3], c[5], c[7]],
+            "copy queue totals in heap, object, taken, pieces order (LARP_SUBMIT_TIMINGS)"
+        );
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -3278,6 +3291,9 @@ fn record_plane_pass(
     let mip_count = u32::from(of.MipLevels);
     if slice_count == 0 || mip_count == 0 {
         return;
+    }
+    if crate::cardzones::sampled_counters() {
+        twin_cost::draw(&of, range);
     }
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
     // SAFETY: an open list and live pass objects (alive for the process).
@@ -12860,7 +12876,7 @@ impl HostList {
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
-            self.zones.reset();
+            self.zones.discard(&self.list);
         }
         #[cfg(feature = "diagnostics")]
         if self.has_gpu_work() && let Some((heap, back)) = self.stamps() {
@@ -13457,6 +13473,9 @@ impl HostList {
                 && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.covers(next) {
+                if crate::cardzones::sampled_counters() {
+                    twin_cost::copy(twin, depth.shape(), sub, None, colour, self.compute);
+                }
                 return false;
             }
             if allow_strip
@@ -13478,12 +13497,15 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
+        let selected = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
         } else {
             requested
         };
-        let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
+        let copied = record_twin_copy(&self.list, depth, twin, selected, colour);
+        if copied && crate::cardzones::sampled_counters() {
+            twin_cost::copy(twin, depth.shape(), sub, Some(selected), colour, self.compute);
+        }
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied
             && let Some(entry) = known
@@ -15911,6 +15933,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    interval_end: Option<u64>,
     costs: framecost::Window,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
@@ -15930,6 +15953,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            interval_end: (std::env::var_os("LARP_PRESENT_INTERVALS").is_some_and(|v| v == "1"))
+                .then_some(0),
             costs: framecost::Window::default(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -15947,6 +15972,14 @@ impl Meter {
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
         let costs = std::mem::take(&mut self.costs);
+        // Publish in original order before the percentile sort. A single
+        // line per window avoids per-frame formatting and file writes.
+        if let Some(end) = self.interval_end {
+            tracing::info!(
+                end, dropped = costs.dropped, indirect = costs.indirect,
+                us = ?times, "present interval sequence"
+            );
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -15985,6 +16018,9 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        if let Some(end) = &mut self.interval_end {
+            *end = crate::frame::count_present();
+        }
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
@@ -16080,6 +16116,7 @@ impl Meter {
         let dropped = dropped_count as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect_count = crate::list::take_indirect();
+        self.costs.indirect += indirect_count;
         let indirect = indirect_count as f64 / frames;
         // A single lost draw can round to zero in the per-frame summary.
         // Reuse the same interval and counters without draining them twice.
@@ -16361,6 +16398,9 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            if crate::cardzones::sampled_counters() {
+                twin_cost::report(logged_frames as u64);
+            }
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

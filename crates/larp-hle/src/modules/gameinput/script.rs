@@ -248,6 +248,10 @@ impl Scripted {
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
+            let present = larp_gpu::frame::metered_presents();
+            if present != 0 && matches!(step.what, What::Stick(1, ..)) {
+                tracing::info!(frame, present, "input script: right stick anchor");
+            }
             tracing::info!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),

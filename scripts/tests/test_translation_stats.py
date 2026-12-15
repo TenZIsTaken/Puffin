@@ -39,6 +39,17 @@ def card_line(frames, graphics, compute, stretches):
 
 
 class TranslationStats(unittest.TestCase):
+    def test_pipeline_counter_records_preserve_card_report_pairing(self):
+        lines = [
+            *window(100, 5000000, 2000, 8),
+            "graphics queue pipeline counter coverage frames=100 hz=1000",
+            'graphics queue pipeline counters program="compute 1" stretches=10',
+            card_line(100, 17, 0, "compute 1 17.000 (1.0, 17.000)"),
+        ]
+        self.assertEqual(summarize(lines)["Graphics queue (ms/frame)"], 17)
+        lines.insert(-1, "unrelated")
+        self.assertNotIn("Graphics queue (ms/frame)", summarize(lines))
+
     def test_weighted_windows_exclude_menu_and_incomplete_samples(self):
         lines = (window(300, 5000000, 11, 1) + window(50, 3000000, 2000, 20)
                  + window(150, 5000000, 4000, 12) + window(80, 1000000, 5000, 2)[:1])

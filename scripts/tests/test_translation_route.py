@@ -30,6 +30,38 @@ def hitch(seconds, ms):
 
 
 class TranslationRouteTests(unittest.TestCase):
+    def sequence(self):
+        marks = orbit()
+        anchored = []
+        for line, end in zip(marks, (3, 33, 43, 73, 83, 113)):
+            frame = line.split("frame ")[1].split(",")[0]
+            anchored.extend([log(0, f"input script: right stick anchor frame={frame} present={end}"), line])
+        values = [1, 1] + list(range(1_000, 1_110)) + [5_000_000] * 2
+        windows = [
+            log(5, f"present interval sequence end=43 dropped=2 indirect=0 us={values[:42]}"),
+            log(110, f"present interval sequence end=115 dropped=0 indirect=1 us={values[42:]}"),
+        ]
+        return anchored + windows
+
+    def test_complete_present_intervals_preserve_order_and_boundaries(self):
+        stats = measure(next(plays(self.sequence())))
+        self.assertEqual(stats["Present intervals"], 110)
+        self.assertEqual(stats["Present p50 (ms)"], 1.054)
+        self.assertEqual(stats["Present p95 (ms)"], 1.104)
+        self.assertEqual(stats["Present p99 (ms)"], 1.108)
+        self.assertEqual(stats["Hold 2 present FPS"], round(10e6 / sum(range(1070, 1080)), 3))
+        self.assertEqual(stats["Covered drops"], 2)
+        self.assertEqual(stats["Covered indirect skips"], 1)
+
+    def test_present_intervals_fail_closed(self):
+        lines = self.sequence()
+        for broken in (lines[1:], lines[:-1], lines[:-2], lines + lines[-1:],
+                       lines[:-1] + [lines[-1].replace("end=115", "end=116")],
+                       lines[:-1] + [lines[-1].replace("1042", "0")],
+                       lines[:-1] + [lines[-1].replace("]", "")]):
+            with self.assertRaises(ValueError):
+                measure(next(plays(broken)))
+
     def test_drop_reports_separate_preload_and_boundary_windows(self):
         def budget(seconds, drops):
             return log(seconds, f"frame budget frames=100 draws=4000 dropped={drops}")

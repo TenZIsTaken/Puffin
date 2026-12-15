@@ -236,9 +236,12 @@ def summarize(lines, min_draws=1000, memory=()):
     samples = over = 0
     playing = False
     for line in lines:
-        # cardzones can print two diagnostic lines before the queue totals.
+        # cardzones can print diagnostic lines before the queue totals.
         # Any unrelated line still breaks the association with the FPS line.
         if card_frames:
+            if ("graphics queue pipeline counter coverage " in line
+                    or "graphics queue pipeline counters " in line):
+                continue
             if "graphics queue unsent intervals (LARP_CARD_TIMES)" in line and not targets_seen:
                 unsent = unsent_times(line, card_frames) if unsent is None else {}
                 continue

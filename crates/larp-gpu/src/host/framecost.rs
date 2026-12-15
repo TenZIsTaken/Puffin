@@ -10,6 +10,7 @@ use super::{
 pub(super) struct Window {
     draws: u64,
     pub(super) dropped: u64,
+    pub(super) indirect: u64,
     us: [u64; HITCH_SLOTS],
 }
 

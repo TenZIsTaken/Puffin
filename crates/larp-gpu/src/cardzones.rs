@@ -4,6 +4,8 @@
 //! line ([`report`]). Nothing otherwise.
 //! `LARP_CARD_TIMES=rt` also splits graphics stretches by the number of
 //! non-null color resources and requested color slots at draw time.
+//! `LARP_CARD_TIMES=stats` pairs sparse pipeline statistics queries with
+//! the timestamps of direct title lists on native Windows.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -100,6 +102,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+mod statistics;
+pub(crate) use statistics::requested as sampled_counters;
 pub(crate) mod unsent;
 
 /// The mark at the start of a list ([`own`]): what the title records before
@@ -135,6 +139,14 @@ pub(crate) fn draws_by_pipeline() -> bool {
     times()
 }
 
+/// Keep the existing list boundaries, clock calibration and queue attribution
+/// but omit per-pipeline timestamps and the second resolve used to time probes.
+/// This still incurs a readback per marked list.
+fn lists_only() -> bool {
+    static LISTS: OnceLock<bool> = OnceLock::new();
+    *LISTS.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.eq_ignore_ascii_case("lists")))
+}
+
 fn split_targets() -> bool {
     static SPLIT: OnceLock<bool> = OnceLock::new();
     *SPLIT.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.eq_ignore_ascii_case("rt")))
@@ -161,7 +173,7 @@ pub(crate) fn mark_draw(
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if lists_only() { 1 } else if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -202,8 +214,9 @@ struct Stamps {
     back: ID3D12Resource,
     /// `back`, mapped for as long as it lives.
     at: *const u64,
-    /// The heap's timestamps: the bytes of half of `back`, over 8.
+    /// Timestamp capacity per copy. Pipeline statistics follow both copies.
     count: u32,
+    statistics: Option<statistics::Sampler>,
 }
 
 /// A place in a list where its work became another kind.
@@ -214,7 +227,7 @@ struct Mark {
 
 #[derive(Default)]
 struct Marks {
-    stamps: Option<Stamps>,
+    stamps: Option<Box<Stamps>>,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -254,19 +267,43 @@ impl OnList {
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
+
+    /// A failed bind can leave the native list empty after opening a query.
+    /// Pair it before Close even though the list will never be measured.
+    pub(crate) fn discard(&self, list: &ID3D12GraphicsCommandList) {
+        if !on() {
+            return;
+        }
+        {
+            let m = self.marks();
+            if let Some(stats) = m.stamps.as_ref().and_then(|s| s.statistics.as_ref()) {
+                stats.end(list, m.marks.len() as u32);
+            }
+        }
+        self.reset();
+    }
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
-fn stamps(count: u32) -> Option<Stamps> {
+fn stamps(count: u32, sample: bool) -> Option<Box<Stamps>> {
     let device = &crate::host::host()?.device;
+    let stats = sample.then(|| statistics::Sampler::new(device, count - 2)).flatten();
+    stamps_for(device, count, stats)
+}
+
+fn stamps_for(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    count: u32,
+    statistics: Option<statistics::Sampler>,
+) -> Option<Box<Stamps>> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
+        Width: u64::from(count) * 8 * 2 + statistics.as_ref().map_or(0, |s| s.bytes()),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -289,7 +326,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    Some(Box::new(Stamps { heap: heap?, back: back?, at: at.cast(), count, statistics }))
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -298,6 +335,14 @@ fn stamps(count: u32) -> Option<Stamps> {
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
+        return;
+    }
+    if lists_only() {
+        // reset() clears the key on reuse. Mark the first entry even when a
+        // helper has no START, without flushing or splitting pending barriers.
+        if list.zones.key.load(Ordering::Relaxed) == 0 {
+            marked(&list.list, &list.zones, 1, None, Cow::Borrowed("whole command list"));
+        }
         return;
     }
     let scope = SCOPE.get();
@@ -327,7 +372,7 @@ fn marked(
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(limit() as u32 + 2, statistics::enabled_for(list));
             m.on = m.stamps.is_some();
         }
     }
@@ -339,9 +384,15 @@ fn marked(
         return;
     }
     let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
+    if let Some(stamps) = &mut m.stamps {
+        if let Some(stats) = &stamps.statistics {
+            stats.end(list, at);
+        }
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        if let Some(stats) = &mut stamps.statistics {
+            stats.begin(list, at);
+        }
     }
     m.marks.push(Mark { scope, name });
 }
@@ -368,7 +419,10 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = times() && !lists_only() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    if let Some(stats) = &stamps.statistics {
+        stats.end(list, count);
+    }
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -378,6 +432,9 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
             list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
+    }
+    if let Some(stats) = &stamps.statistics {
+        stats.resolve(list, count, &stamps.back, u64::from(stamps.count) * 8 * 2);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
@@ -441,7 +498,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         Some(layer) => layer,
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            let Some(stamps) = stamps(3, false) else {
                 return;
             };
             let zones = OnList::default();
@@ -711,7 +768,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        sum(queue, &m.marks, t, stamps);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -761,13 +818,24 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// Swap times and sampled counters under the same lock at report boundaries.
+#[derive(Default)]
+struct Window {
+    sums: std::collections::HashMap<String, Sum>,
+    statistics: statistics::Totals,
+}
+
+static SUMS: [Mutex<Option<Window>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+fn sum(queue: usize, marks: &[Mark], t: &[u64], stamps: &Stamps) {
+    let mut window = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let Window { sums, statistics } = window.get_or_insert_with(Default::default);
+    if let Some(stats) = &stamps.statistics {
+        // SAFETY: called on landing, while the readback is still mapped.
+        let at = unsafe { stamps.at.add(stamps.count as usize * 2) };
+        unsafe { stats.read(at, marks, t, statistics) };
+    }
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -932,12 +1000,15 @@ pub(crate) fn report() {
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.unwrap_or(0));
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(Window { sums, statistics }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
+        if queue == crate::queues::GRAPHICS {
+            statistics.report(&sums, hz, frames as u64);
+        }
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
