@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 #[cfg(test)]
 mod offline;
+pub(crate) mod packets;
 
 const MAGIC: &[u8; 8] = b"PFRBIND1";
 const DRAWS: usize = 32;
@@ -80,6 +81,9 @@ fn request() -> Option<&'static Request> {
 /// Moves with the recording across worker handoffs. Any unsuccessful bind
 /// leaves it open, so the next bind discards the incomplete prefix.
 pub(super) struct Probe {
+    // Mutually exclusive with .vkb. Piggyback the existing opt-in
+    // branch at Sent so ordinary play pays no new per-setter checks.
+    packet: Option<Box<packets::Attempts>>,
     list: u64,
     first: u64,
     open: bool,
@@ -96,6 +100,7 @@ pub(super) struct Probe {
 impl Probe {
     fn new(list: u64, first: u64) -> Self {
         Self {
+            packet: None,
             list,
             first,
             open: true,
@@ -147,6 +152,10 @@ impl Probe {
     }
 
     pub(super) fn view(&mut self, param: u32, kind: Arg, value: u64, changed: bool) {
+        if let Some(packet) = &mut self.packet {
+            packet.note(param, kind, value, changed);
+            return;
+        }
         if self.slot(param, kind, 1, [0, u8::from(changed)]) {
             let next = self.ids.len() as u32 + 1;
             let id = self.ids.entry((kind as u8, value)).or_insert(next);
@@ -155,6 +164,10 @@ impl Probe {
     }
 
     pub(super) fn words(&mut self, param: u32, words: &[u32], range: Option<&Range<usize>>) {
+        if let Some(packet) = &mut self.packet {
+            packet.note(param, Arg::Constants, words.len() as u64, range.is_some());
+            return;
+        }
         let span = range.map_or([0; 2], |r| [r.start as u8, (r.end - r.start) as u8]);
         if self.slot(param, Arg::Constants, words.len(), span) {
             for word in words {
@@ -193,7 +206,14 @@ impl Probe {
 }
 
 pub(super) fn start(probe: &mut Option<Box<Probe>>, list: u64, compute: bool, fresh: bool) {
-    let Some(r) = request() else { return };
+    let Some(r) = request() else {
+        if let Some(attempts) = packets::binding(list, compute) {
+            *probe = Some(Box::new(Probe { packet: Some(attempts), ..Probe::new(list, 0) }));
+        } else if probe.is_some() {
+            *probe = None;
+        }
+        return;
+    };
     if compute || r.done.load(Relaxed) {
         *probe = None;
         return;
@@ -210,7 +230,8 @@ pub(super) fn start(probe: &mut Option<Box<Probe>>, list: u64, compute: bool, fr
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = path.with_extension(format!("vkb.{}.partial", std::process::id()));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("vkb");
+    let temp = path.with_extension(format!("{ext}.{}.partial", std::process::id()));
     let mut file = std::fs::File::create_new(&temp)?;
     let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
@@ -219,8 +240,19 @@ fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-pub(super) fn finish(probe: &mut Option<Box<Probe>>) {
+pub(super) fn finish(
+    state: &mut super::State,
+    list: &super::HostList,
+    pipeline: &super::HostPipeline,
+    heap: Option<packets::Heap<'_>>,
+) {
+    let probe = &mut state.sent.probe;
     let Some(p) = probe else { return };
+    if let Some(attempts) = p.packet.take() {
+        *probe = None;
+        packets::bound(state, list, pipeline, heap, *attempts);
+        return;
+    }
     if !p.complete() {
         if !p.valid {
             *probe = None;

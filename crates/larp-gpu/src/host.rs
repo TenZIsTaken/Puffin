@@ -13060,6 +13060,8 @@ impl HostList {
         if !self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             return;
         }
+        #[cfg(feature = "replay")]
+        crate::draw::packets::host_work();
         // As on a merge conflict, record synchronously while this list
         // owns the batch. Keep both Vec allocations for its next barrier.
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
@@ -13070,6 +13072,8 @@ impl HostList {
     /// Commands that cannot modify either twin can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        #[cfg(feature = "replay")]
+        crate::draw::packets::host_work();
         self.flush_pending_barriers();
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);

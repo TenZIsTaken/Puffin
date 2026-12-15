@@ -3605,6 +3605,8 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
 
 #[cfg(feature = "replay")]
 mod root_replay;
+#[cfg(feature = "replay")]
+pub(crate) use root_replay::packets;
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5773,7 +5775,7 @@ impl State {
         }
         #[cfg(feature = "replay")]
         if self.sent.probe.is_some() {
-            root_replay::finish(&mut self.sent.probe);
+            root_replay::finish(self, list, p, list_ctx.map(|(_, host, key, staged, _, _)| (host, key, staged)));
         }
         true
     }
@@ -10190,6 +10192,8 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             #[cfg(feature = "replay")]
+            packets::drawn(self, list, &[count, instances, from, first_instance]);
+            #[cfg(feature = "replay")]
             if let Some(probe) = probe {
                 probe.finish(list);
             }
@@ -10390,6 +10394,10 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            #[cfg(feature = "replay")]
+            if !expand_rects {
+                packets::drawn(self, list, &[indices, instances, first, base as u32, first_instance]);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

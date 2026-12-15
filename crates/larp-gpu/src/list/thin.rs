@@ -2576,11 +2576,17 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let mut stream = Commands(words);
     #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
     let mut templates = plans::acquire();
+    #[cfg(feature = "replay")]
+    let mut packets = crate::draw::packets::chunk();
     while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
+        // state_run and templates consume only state_bind successors.
+        // Their whole span remains inside this one CPU-only setter step.
+        #[cfg(feature = "replay")]
+        let _observation = packets.as_mut().and_then(|c| packet_steps::observe(c, op, w, abandoned));
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -2711,6 +2717,9 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     }
     (calls, closed)
 }
+
+#[cfg(feature = "replay")]
+mod packet_steps;
 
 /// The table of a list whose calls are written down: that of the others
 /// with the methods that record replaced (slots as in [`super::METHODS`]).
