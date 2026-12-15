@@ -174,6 +174,8 @@ fn patches(
                 ordinal: ordinal(slot)?,
             },
             RootType::Other(emit::USER_PROMOTED_SRV_SHIFTS) => Patch::Shift(dst),
+            // Filled from the live descriptor slot in the promotion loop.
+            RootType::Other(emit::USER_INDEXED_SRV) => continue,
             RootType::Other(emit::USER_VIEW_BIAS) => Patch::Bias { dst, slot },
             RootType::Other(emit::USER_MEMORY_BASE) => Patch::Base(dst),
             RootType::Other(emit::USER_QUAD_MASK) => Patch::Quad(dst),
@@ -374,9 +376,9 @@ impl Program {
         shifts: u32,
         view: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
         memory: Option<&crate::memory::Ready>,
+        buffer: &mut [u32; LIMIT],
     ) -> bool {
         if let Some((param, n)) = self.constants {
-            let mut buffer = [0; LIMIT];
             let values = &mut buffer[..usize::from(n)];
             if !self.fill(state, compute, made, shifts, memory, values) {
                 return false;
@@ -569,6 +571,7 @@ mod tests {
             emit::USER_GROUP_BASE,
             emit::USER_ZERO,
             emit::USER_VIEW_BIAS,
+            emit::USER_INDEXED_SRV,
         ]
         .into_iter()
         .enumerate()
@@ -602,12 +605,14 @@ mod tests {
                 made.swap(0, 1);
             }
             let mut actual = [0u32; 44];
+            actual[42] = (rng >> 10) & 0xfffff;
             assert!(p.fill(&mut state, compute, &made, rng, Some(&mem), &mut actual));
             let mut expected = [0u32; 44];
             for u in &data {
                 expected[u.index as usize] = match u.root {
                     RootType::Table => made.iter().find(|m| m.0 == u.slot).unwrap().1,
                     RootType::Other(emit::USER_PROMOTED_SRV_SHIFTS) => rng,
+                    RootType::Other(emit::USER_INDEXED_SRV) => (rng >> 10) & 0xfffff,
                     RootType::Other(kind) => {
                         state.host_word(compute, kind, u.slot, u.dword, Some(&mem))
                     }

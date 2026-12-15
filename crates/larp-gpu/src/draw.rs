@@ -5387,6 +5387,10 @@ impl State {
             } else {
                 None
             };
+            // Resolve the original views before filling the rest of b0. Both
+            // binders use this stage-local buffer and leave indexed SRVs in
+            // place. No value or heap address survives this bind.
+            let mut stack_values = [0u32; 64];
             let mut promoted_srv_shifts = 0u32;
             if !stage.promoted_srvs.is_empty() {
                 self.seen.objects_now();
@@ -5420,8 +5424,8 @@ impl State {
                     crate::descriptor::stage::seq(),
                     crate::descriptor::stage::moved(),
                 );
-                for &(shift_idx, table_slot, entry, encoded_shape, param) in &stage.promoted_table_srvs {
-                    let Some((handle, bias)) = self
+                for &(shift_idx, table_slot, entry, encoded_shape, target) in &stage.promoted_table_srvs {
+                    let Some((slot, bias)) = self
                         .promoted_table_view_slot(
                             list,
                             host,
@@ -5434,7 +5438,6 @@ impl State {
                             encoded_shape,
                             ResourceType::Srv,
                         )
-                        .map(|(slot, bias)| (host.gpu_handle(slot), bias))
                     else {
                         self.scratch.made = made;
                         once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
@@ -5443,9 +5446,14 @@ impl State {
                     if shift_idx != 0xFF {
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
                     }
-                    // SAFETY: an open list; `handle` points into the bound shader-visible
-                    // view heap at a shape-verified live (or null) SRV descriptor.
-                    unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                    use crate::pipeline::host::SrvTarget;
+                    match target {
+                        SrvTarget::Word(index) => stack_values[usize::from(index)] = slot,
+                        SrvTarget::Table(param) => {
+                            // SAFETY: the checked live (or null) view belongs to this heap.
+                            unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(slot).ptr) };
+                        }
+                    }
                 }
                 if let Some(bundle) = &stage.promoted_bundle {
                     let Some(first) = self.promoted_bundle_slot(
@@ -5531,6 +5539,7 @@ impl State {
             if let Some(program) = bind_program::get(stage) {
                 let ok = program.execute(
                     self, list, compute, writes, &made, promoted_srv_shifts, list_view, memory.as_ref(),
+                    &mut stack_values,
                 );
                 self.scratch.made = made;
                 // A dynamic failure must take the original drop path. Never
@@ -5542,7 +5551,6 @@ impl State {
             }
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
-                let mut stack_values = [0u32; 64];
                 let mut heap_values = if dwords > stack_values.len() {
                     let mut v = std::mem::take(&mut self.scratch.values);
                     v.clear();
@@ -5558,6 +5566,7 @@ impl State {
                 let roots = if compute { &self.compute } else { &self.graphics };
                 for u in &t.host.user_data {
                     let value = match u.root {
+                        RootType::Other(larp_shader::emit::USER_INDEXED_SRV) => continue,
                         RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) => promoted_srv_shifts,
                         RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
                             let Ok(bias) = view_bias(roots, &self.upload_blocks, u.slot, |a| {

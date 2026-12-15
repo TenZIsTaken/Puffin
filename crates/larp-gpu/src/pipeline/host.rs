@@ -630,6 +630,30 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SrvTarget {
+    Table(u32),
+    Word(u8),
+}
+
+// The process host owns a single device. Check this once and bail out to
+// the existing lean pipeline before allocating bindings on an unknown tier.
+fn indexed_srv_device(device: &ID3D12Device) -> bool {
+    static TIER3: OnceLock<bool> = OnceLock::new();
+    *TIER3.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: The feature, type and byte size agree. The call is synchronous.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                std::mem::size_of_val(&options) as u32,
+            )
+        };
+        ok.is_ok() && options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3
+    })
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -644,7 +668,7 @@ pub(crate) struct Stage {
     pub(crate) promoted_srvs: Vec<(u8, u8, u32, u32, u32)>,
     /// Tier-3 promoted 1-DWORD descriptor-table SRVs (`space2`):
     /// `(raw_shift_idx_or_ff, table root parameter, table entry index, encoded_shape, ours)`.
-    pub(crate) promoted_table_srvs: Vec<(u8, u8, u32, u8, u32)>,
+    pub(crate) promoted_table_srvs: Vec<(u8, u8, u32, u8, SrvTarget)>,
     /// The bundle of promoted table SRVs: several views behind one root
     /// descriptor table (`HostShader::promoted_bundle`).
     pub(crate) promoted_bundle: Option<BundlePlan>,
@@ -1124,6 +1148,12 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        for &(shader, _, masked) in &stages {
+            let t = &translation(shader, masked, fallback, lean)?.host;
+            if t.indexed_srvs() && (t.indexed_srv_inputs().is_none() || !indexed_srv_device(&host.device)) {
+                return if lean { None } else { Self::build(shaders, g, quad, fallback, true) };
+            }
+        }
         let any_stage_stores = stages
             .iter()
             .any(|&(s, _, quad)| translation(s, quad, fallback, lean).is_none_or(|t| t.stores));
@@ -1348,6 +1378,13 @@ impl HostPipeline {
             // The promoted table SRVs with a table each, then the bundle's
             // (`HostShader::table_srv_split`).
             let (own_tables, bundled) = t.table_srv_split();
+            // The logical register still determines the raw bias lane,
+            // including holes in a former bundle. Do not create a range or
+            // advance params for indices already carried in b0.
+            for (word, &(reg, slot, entry, shape)) in t.indexed_srv_inputs()?.iter().zip(&t.promoted_table_srvs) {
+                let shift = if shape == 11 { 15 - reg } else { 0xff };
+                stage.promoted_table_srvs.push((shift, slot, entry, shape, SrvTarget::Word(word.index as u8)));
+            }
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
                 let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
                 ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -1366,7 +1403,7 @@ impl HostPipeline {
                 };
                 stage
                     .promoted_table_srvs
-                    .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
+                    .push((shift_idx, table_slot, entry, encoded_shape, SrvTarget::Table(params.len() as u32)));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {

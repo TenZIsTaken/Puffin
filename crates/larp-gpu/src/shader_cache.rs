@@ -971,7 +971,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     }
     let packed_shifts = r.word()? != 0;
     let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
-    r.0.is_empty().then_some(HostShader {
+    let shader = r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
         user_data,
@@ -994,7 +994,9 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         promoted_table_uavs,
         raw_uav_shift_base,
         packed_shifts,
-    })
+    })?;
+    shader.indexed_srv_inputs()?;
+    Some(shader)
 }
 
 #[cfg(test)]
@@ -1356,6 +1358,34 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn indexed_srvs_round_trip_and_reject_broken_correspondence() {
+        use larp_shader::emit::{UserData, USER_INDEXED_SRV};
+        let key = Fixture::key();
+        let mut s = shader();
+        s.promoted_table_srvs = vec![(2, 3, 11, 11), (5, 1, 13, 2)];
+        s.promoted_bundle = 2;
+        s.user_data.push(UserData { index: 0, slot: 0, root: RootType::Constants, dword: 3 });
+        let ordinary = s.root_dwords();
+        for (index, slot, dword) in [(1, 3, 2), (2, 1, 5)] {
+            s.user_data.push(UserData { index, slot, root: RootType::Other(USER_INDEXED_SRV), dword });
+        }
+        assert_eq!(s.root_dwords(), ordinary - 1);
+        assert!(s.has_promotions() && s.bundle_range().is_none());
+        assert_eq!(decode(&key, &encode(&key, &s)).as_ref(), Some(&s));
+        for case in 0..5 {
+            let mut broken = s.clone();
+            match case {
+                0 => broken.user_data[2].slot = 3,
+                1 => broken.user_data[2].index = 1,
+                2 => broken.user_data[2].dword = 2,
+                3 => broken.user_data[2].root = RootType::Constants,
+                _ => broken.promoted_table_srvs[1].3 = 0,
+            }
+            assert!(decode(&key, &encode(&key, &broken)).is_none());
+        }
     }
 
     #[test]

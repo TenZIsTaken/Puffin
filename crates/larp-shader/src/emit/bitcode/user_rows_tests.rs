@@ -175,11 +175,14 @@ fn frozen_shader_pairs() {
     reader.read_exact(&mut tag).unwrap();
     assert_eq!(&tag, b"VICPSHD1");
     // Split by content digest before translating or inspecting the result.
-    let prefix = match std::env::var("LARP_TEST_SHADER_SAMPLE").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("development") => 0,
-        Ok("holdout") => 0xa4,
-        _ => panic!("choose development or holdout"),
+    let (prefix, indexed) = match std::env::var("LARP_TEST_SHADER_SAMPLE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("development") => (0, false),
+        Ok("holdout") => (0xa4, false),
+        Ok("indexed") => (0, true),
+        Ok("indexed-holdout") => (0xc2, true),
+        _ => panic!("unknown sample"),
     };
+    let mut converted = [0u64; 5];
     let mut lean = 0;
     let mut groups = [[0u64; 8]; 2];
     let mut sample = blake3::Hasher::new();
@@ -207,7 +210,11 @@ fn frozen_shader_pairs() {
         g[0] += 1;
         let run = |packed| {
             crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(packed), || {
-                emit::translate(&bytes)
+                crate::with_translation_setting(
+                    &emit::lower::TEST_INDEXED_SRVS,
+                    Some(indexed && packed),
+                    || emit::translate(&bytes),
+                )
             })
         };
         let (mut a, mut b) = match (run(false), run(true)) {
@@ -220,6 +227,24 @@ fn frozen_shader_pairs() {
             _ => panic!("translation result changed at record {records}"),
         };
         let (from, to) = (a.user_data_dwords(), b.user_data_dwords());
+        assert!(
+            b.root_dwords() <= a.root_dwords(),
+            "root budget at {records}"
+        );
+        let suffix = b.indexed_srv_inputs().expect("valid descriptor suffix");
+        let moved = suffix.len();
+        if moved != 0 {
+            assert!(indexed && moved == a.promoted_table_srvs.len());
+            assert!(b.table_srv_split().0.is_empty() && b.bundle_range().is_none());
+            let (single, bundle) = a.table_srv_split();
+            converted[0] += 1;
+            converted[1] += single.len() as u64;
+            converted[2] += u64::from(!bundle.is_empty());
+            converted[3] += bundle.len() as u64;
+            converted[4] += a.promoted_table_srvs.iter().filter(|e| e.3 == 11).count() as u64;
+            b.user_data.truncate(b.user_data.len() - moved);
+        }
+        let dense = b.user_data_dwords();
         // Check the unpromoted contract on a fixed subset. Replacements
         // use these same physical indices even when packing is requested.
         if hash.as_bytes()[1] < 32 {
@@ -233,7 +258,7 @@ fn frozen_shader_pairs() {
                 _ => panic!("lean support changed at {records}"),
             }
         }
-        assert!(to <= from);
+        assert!(dense <= from);
         assert_eq!(
             a.user_data.len(),
             b.user_data.len(),
@@ -249,10 +274,12 @@ fn frozen_shader_pairs() {
                 .any(|w| w.root == RootType::Other(USER_ZERO)),
         );
         g[7] += u64::from(to < from && a.stage == crate::HwStage::Cs);
-        if from != to {
+        if from != dense {
             for (i, u) in a.user_data.iter_mut().enumerate() {
                 u.index = i as u32;
             }
+        }
+        if from != dense || moved != 0 {
             assert!(a.dxil != b.dxil);
         } else {
             assert!(
@@ -270,6 +297,10 @@ fn frozen_shader_pairs() {
     }
     for g in groups {
         assert!(g[0] > g[1] && g[2] > 0);
+    }
+    if indexed {
+        assert!(converted[0] > 0 && converted[1] > 0);
+        eprintln!("indexed stages, singles, bundles, bundled members, raw = {converted:?}");
     }
     eprintln!(
         "records={records} prefix={prefix:x} lean={lean} sample={} groups={groups:?}",

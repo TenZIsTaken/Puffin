@@ -151,7 +151,7 @@ pub use shader::{
     PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_INDEXED_SRV, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
@@ -496,6 +496,7 @@ pub struct HostShader {
     /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
     pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
     /// Static read-only table SRVs (dynamic-offset raw buffers and textures/typed buffers)
+    /// resolved into user words for indexed stages, otherwise
     /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
     /// [`PROMOTED_TABLE_SRV_SPACE`]):
     /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
@@ -566,7 +567,7 @@ impl HostShader {
             &self.root_srvs,
             &self.root_uavs,
             promoted_tables_of(
-                self.promoted_table_srvs.len(),
+                if self.indexed_srvs() { 0 } else { self.promoted_table_srvs.len() },
                 self.promoted_bundle,
                 self.promoted_samplers.len(),
                 self.promoted_table_uavs.len(),
@@ -574,9 +575,47 @@ impl HostShader {
         )
     }
 
+    /// An entire stage's table SRVs move together, including any bundle.
+    /// The promoted records remain the source of the shape and lookup plan.
+    pub fn indexed_srvs(&self) -> bool {
+        self.user_data.iter().any(|u| u.root == crate::RootType::Other(USER_INDEXED_SRV))
+    }
+
+    /// Validate the complete one-to-one suffix before creating a PSO or
+    /// accepting a cached shader. Empty means the ordinary table ABI.
+    pub fn indexed_srv_inputs(&self) -> Option<&[UserData]> {
+        let tag = crate::RootType::Other(USER_INDEXED_SRV);
+        let Some(first) = self.user_data.iter().position(|u| u.root == tag) else {
+            return Some(&[]);
+        };
+        let words = &self.user_data[first..];
+        let tables = &self.promoted_table_srvs;
+        if first == 0 || words.len() != tables.len() || usize::from(self.promoted_bundle) > tables.len()
+            || self.user_data.last()?.index >= 64
+            || self.user_data.windows(2).any(|u| u[0].index >= u[1].index)
+            || tables.windows(2).any(|t| t[0].0 >= t[1].0)
+        {
+            return None;
+        }
+        let start = self.user_data[first - 1].index + 1;
+        for (n, (u, &(reg, slot, _, shape))) in words.iter().zip(tables).enumerate() {
+            if u.root != tag || u.index != start + n as u32
+                || u.slot != slot || u.dword != u32::from(reg)
+                || !matches!(shape & 0x7f, 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11)
+                || (shape & 0x7f == 11 && (reg >= 16 || shape != 11))
+            {
+                return None;
+            }
+        }
+        Some(words)
+    }
+
     /// The entries of [`Self::promoted_table_srvs`] that have a root
     /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
     pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
+        if self.indexed_srvs() {
+            return (&[], &[]);
+        }
         let n = self.promoted_table_srvs.len();
         let bundled = bundle_len(n, self.promoted_bundle);
         self.promoted_table_srvs.split_at(n - bundled)

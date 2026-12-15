@@ -351,6 +351,16 @@ pub fn promote_bindings_enabled() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(super) static TEST_DENSE_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_INDEXED_SRVS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn indexed_srvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(wanted) = TEST_INDEXED_SRVS.get() {
+        return wanted;
+    }
+    *ON.get_or_init(|| std::env::var_os("LARP_INDEXED_SRVS").is_some_and(|v| v == "1"))
 }
 
 /// Replacements and the lean fallback have a fixed physical interface.
@@ -4988,6 +4998,28 @@ impl<'a> Lower<'a> {
         {
             self.s.user_data = size;
         }
+        // Preserve the exact set of actually used promotions, including the
+        // original bundle and shift numbering, across the physical rewrite.
+        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter().map(|r| r.0).collect();
+        let mut promoted_table_srvs: Vec<(u8, u8, u32, u8)> = self
+            .promoted_table_srvs
+            .iter()
+            .filter(|&(_, &(t_reg, _, _))| emitted_table_srvs.contains(&t_reg))
+            .map(|(&(slot, entry), &(t_reg, encoded_shape, _))| (t_reg, slot, entry, encoded_shape))
+            .collect();
+        promoted_table_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
+        let promoted_bundle = self.bundle_first.map_or(0, |first| {
+            promoted_table_srvs.iter().filter(|e| e.0 >= first).count().min(255) as u8
+        });
+        if !promoted_table_srvs.is_empty() && dense_user_data() && indexed_srvs() {
+            self.s.index_table_srvs(
+                &mut user_data,
+                &promoted_table_srvs,
+                promoted_bundle,
+                promotion_user_dwords,
+                user_zero_wanted(self.x.native.stage),
+            );
+        }
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
                 self.s.m.coalesce_exchanges(
@@ -5061,17 +5093,6 @@ impl<'a> Lower<'a> {
             .map(|(&(slot, entry), &(t_reg, max_bytes))| (t_reg, slot, entry, max_bytes))
             .collect();
         promoted_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
-        let emitted_table_srvs: HashSet<u8> = self.s.table_srvs.iter().map(|r| r.0).collect();
-        let mut promoted_table_srvs: Vec<(u8, u8, u32, u8)> = self
-            .promoted_table_srvs
-            .iter()
-            .filter(|&(_, &(t_reg, _, _))| emitted_table_srvs.contains(&t_reg))
-            .map(|(&(slot, entry), &(t_reg, encoded_shape, _))| (t_reg, slot, entry, encoded_shape))
-            .collect();
-        promoted_table_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
-        let promoted_bundle = self.bundle_first.map_or(0, |first| {
-            promoted_table_srvs.iter().filter(|e| e.0 >= first).count().min(255) as u8
-        });
         let promoted_samplers: Vec<(u8, u8, u32, u8)> = self
             .promoted_sampler_tables
             .iter()
