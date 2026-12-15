@@ -1,0 +1,153 @@
+# Windows native efficiency study
+
+## Acceptance and scope
+
+The goal remains open. The reference must be independently optimized, run on the same hardware, reproduce the workload and pass separate fidelity checks. A Puffin build provides a regression control only. Track throughput (at least 95% of native), real-frame p95 and p99 (at most 110% of native), added CPU and GPU execution costs (each below 5%), added system memory and VRAM (each at most 10%) and compatibility separately. Require matched scenes, held-out captures, repeated runs, hardware counters, stability and visual review. No summing overlapping timings or shared memory views. No speed credit for lost work, changed settings or generated frames.
+
+## 2026-12-15 • setup
+
+Clean checkout fast-forwarded from e079c48 to c5a200b. Development branch `codex/native-efficiency`. Read the Windows translation, cost, memory, timing and unsent-interval studies plus CPU replay, GPU replay and visual protocols. The laptop's timing and budget constraints are historical observations. Its asynchronous offload trials did not establish an improvement. Preserve the corrected five-second submission denominator and remeasure locally.
+
+The private lab is `$HOME\PuffinLab`. It holds a Git archive at c5a200b, isolated release outputs, a copy of the initial 18 data files and 102,801 cache files, separate cache copies per build and a fresh data copy per run. Use `run.py` there from the repository root. Keep saves, title files, captures and logs out of Git. Installed launcher, packaged runtime, mods, settings and caches stay separate. Pinned Rust 1.98.1, MSVC 14.44.35207, Windows SDK 10.0.26100.0, release locked x86_64-pc-windows-msvc, x86-64-v3, fat LTO, one codegen unit. The local SDK environment script is under `Documents\Codex\2026-12-15\c\work`.
+
+Host Ryzen 7 9800X3D, 16 logical processors, 31.1 GiB visible RAM, RTX 5070 Ti, driver 621.24, Windows. Primary screen at (0,0) is 3840×2160. Use that screen, Series X, 2560×1440 output, DLSS Quality with M requested, hardware RT and Ray Reconstruction, Reflex Boost, full textures, draw scale 125%, crowd and traffic 100%, saved 60 fps cap, eight subrender workers, VSync off. Disable frame generation in the child process. Keep native third-party mods out of controls and candidates. The installed modded and generated-frame experience needs separate compatibility checks.
+
+The operator reports existing CPU and GPU undervolts. Their observed full loads are about 220 W GPU, up to 250 W in very heavy workloads, and about 100 W CPU. Preserve the same voltage and power profiles across controls and references. Treat these numbers as contextual observations. The 300 W reported by NVIDIA is the configured limit. Neither value predicts consumption for this route. NVIDIA defines [GPU and memory utilization](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization) as time-based activity. These counters alone cannot establish ALU utilization, occupancy or achieved bandwidth.
+
+## Benchmark history
+
+Each private run stores the binary and shader hashes, command, environment, input and data hashes, game hash, process memory samples, NVIDIA CSV, window bounds and game log. Timing runs must exclude GPU timestamps, readback, replay capture and builds. The six camera markers define the 110-second route. Check startup drain, availability, measured drops, ordering and scene identity before scoring. A cold manifest is distinct from an empty driver or shader cache. A power or utilization sample alone cannot diagnose a bottleneck.
+
+### Desktop calibration, 21:30–21:48 UTC
+
+The private release control SHA-256 is `c38e6e0870fd71f4a36a5e7774a9ac866c90d461691c1232758e6f232cf42715`. Title build Series X 1.0.2.1. Confirmed 3840×2160 foreground window, 2560×1440 swap chain, first DLSS input 1712×960. The game created Super Resolution M, then Ray Reconstruction F. Check which feature is evaluated in each scene. External desktop monitoring overlay visible. No driver, frequency, fan or power setting changed by the benchmark.
+
+| Run | Findings | Disposition |
+| --- | --- | --- |
+| warm01 | First launch with copied caches but no matching manifest. 90,550 jobs, 79,171 skipped with blobs, zero manifest skips. Startup drained in about 63 s. The six-event route stayed at the player picker. | Menu only. Added a 350 ms A press at frame 700 to later inputs. |
+| warm02 | Manifest skipped 79,167. First marker hit a fade. 3,608 frames in 21 complete GPU windows, 25.398 ms graphics, 4.096 ms between lists including 1.761 ms unsent and 0.797 ms overlapping deferred translation. RR 3.763 ms, acceleration structures 0.817 ms. | Exclude from scores. Capture and build overlap, 109 dropped draws or dispatches across the entire session, indirect skip warning. |
+| visual01 | Delayed all six markers by 20 s for scene settling. Added left-stick neutral markers at foot+20 and +25 s for stationary captures. Reached the waterfront, but the 21:45:00 budget counted 47 drops and an indirect warning occurred during loading. | Reject as a fidelity reference. Build overlap. |
+
+For warm02, 108 one-second samples within the route averaged 92.10% GPU activity, 14.56% memory activity, 127.63 W and 2879 MHz. No sampled SW power cap, SW thermal or HW slowdown. Device-wide memory usage averaged 10,710 MiB. Host private commit peaked at 22,625 MiB versus 11,318 MiB peak resident working set inside the route. These samples cannot explain SM occupancy, cache hit rates, memory throughput or all stalls. The 1.081 ms estimate for timestamp readback overlaps inter-list gaps. The first hold was heavier than the second in this pass, so retain both holds and all pans.
+
+Readback and shared heaps each started at 128 MiB. The opt-in compact first heap passed eight alternating D3D12 roundtrips. Combined capacity was 256 vs 16 MiB at 8 MiB occupied per pool, then 256 vs 272 MiB when both crossed that boundary by one tile. In warm02 the upload pool kept two empty 128 MiB heaps beyond ten seconds. The separate upload spare experiment and read-only alias audit need their own trials. See [memory experiments](windows-compact-heaps.md).
+
+The `probe` binary is from a frozen development snapshot in `probe-src` with replay, first-heap candidate, direct pipeline counters and ordered present intervals. The first build snapshot contained a half-written pool audit. Replaced both affected files in the snapshot with c5a200b originals and rebuilt. The snapshot excludes the alias audit, spare trim, and depth traffic counts. A changed binary requires its own manifest. Synthetic basic and extended GPU queries yielded the expected 64, 1088, 640 and 1664 CS invocations on this adapter.
+
+### Repeating the desktop runs
+
+From a local Windows checkout, use `$lab = "$HOME\PuffinLab"`, `$python = "$lab\venv\Scripts\python.exe"` and new run names. Never put game-derived inputs in the checkout. The desktop runner verifies isolated paths via `puffin.exe config`, uses the private data seed and selects the build-specific cache. Review the saved environment in each run. A score uses the 33 ms hitch threshold. The earlier calibration and visual runs used 18 ms.
+
+```powershell
+& $python -B "$lab\run.py" base Axx score
+& $python -IB scripts/translation_route.py "$lab\runs\Axx"
+& $python -IB scripts/translation_telemetry.py "$lab\runs\Axx" --gpu-utc-offset-minutes 0
+& $python -IB scripts/translation_stats.py --memory "$lab\runs\Axx\launcher.log"
+& $python -IB scripts/translation_gpu.py "$lab\runs\warm02"
+```
+
+The final command requires a GPU profile. Use the actual UTC offset of the NVIDIA timestamps. The local desktop was at UTC+0. `LARP_PRESENT_INTERVALS=1` records a monotonically numbered interval sequence before the meter sorts it and anchors the input events to the last metered return. The route tool reports the measured distribution in microseconds converted to ms, including fast frames. It rejects gaps, repeats, malformed sequences, absent anchors and missing end coverage. Exact covered losses include both boundary windows. The older build provides thresholded estimates only. Keep both workload counters and raw logs. Neither clock tracks display scanout.
+
+## 2026-12-15 • desktop controls and losses
+
+Both c5a200b controls used the same private input and data seed. Window observation confirmed the 4K screen. Timings below are for the 110 s camera path. The older hitch log estimates the tails. Power and activity are device samples.
+
+| Run | Frames | fps | Hold 1 / 2 fps | p95 / p99 ms | >50 ms | GPU activity | GPU W mean / max | MHz | Peak private / working set MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A01 | 4558 | 41.44 | 31.20 / 43.10 | 39.9 / 47.6 | 20 | 89.79% | 136.57 / 147.18 | 2877 | 21697 / 10729 |
+| A02 | 4937 | 44.88 | 36.81 / 41.61 | 39.3 / 44.8 | 6 | 85.88% | 136.75 / 146.92 | 2878 | 21672 / 11544 |
+
+A01 lost 48 draws during loading. A02 lost 53 direct draws in the route at 21:52:32.708 UTC. Exclude A02. Neither certifies fidelity. Hold 1 consumed 128.77 and 128.96 W despite varying throughput. None of the 109 and 108 route samples showed software power cap, software thermal slowdown or hardware slowdown. Check actual work issued and device-wide GPU performance metrics next. Benchmarks with pipeline waits must use the same waits on both sides. The waits change synchronization and may change cost.
+
+The probe SHA-256 is `698addc72f5f19a7be903e98286d7ca6ab7821c955f6a0768e325a901ce63a26`. It forces pending PSOs and quad variants to complete via child environment and emits ordered interval timestamps. The capture-only table01 run adds images, a descriptor trace and a virtual address audit. A debug build overlapped startup, so this run only supplies fixtures and diagnostics.
+
+## 2026-12-15 • isolated fixtures and device activity
+
+The [input](../scripts/translation_waterfront.txt) includes two static capture markers and a 110 s camera path. Two diagnostic captures used the strict probe, without editing the original data. GPU utilization samples below are time-weighted [NVML GPM metrics](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlGpmFunctions.html) on the entire device. They include work from other applications. The power and graphics clock readings were queried at interval ends. CPU and GPU power profiles stayed unchanged.
+
+| Capture | Returned intervals | fps | p50 / p95 / p99 ms | Drops / indirect skips | W | Graphics % | SM active % | Occupancy % | DRAM bandwidth % | PCIe RX MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| table01 | 4836 | 43.963 | 20.624 / 38.520 / 46.424 | 0 / 0 | 135.56 | 82.18 | 57.13 | 13.52 | 11.48 | 3637 |
+| gpu01 | 4905 | 44.589 | 20.415 / 39.074 / 45.249 | 0 / 0 | 136.71 | 82.97 | 57.74 | 13.64 | 11.87 | 4001 |
+
+432 consecutive whole intervals covered 109.70 and 109.74 s. In the first stationary view table01 averaged 127.31 W and 2882 MHz, gpu01 averaged 128.70 W and 2880 MHz. Occupancy was 12.27% and 12.42% there. Consider fixed-function workloads, pending dependencies, work granularity and shader limits. No single causal explanation follows from these averages. PCIe volume merits comparison with software copy bytes and heap access patterns. See [address-space observations](windows-commit-map.md) for the separation between WC charge, working set and device accounting. Do not charge the inferred overlap twice.
+
+To repeat with `nvidia-ml-py` installed, run the following commands during and after an isolated diagnostic session. Both initial recordings used an equivalent local prototype and the same CSV schema. The tracked sampler also records device, units and driver metadata. It requests no configuration changes. End collection with the runner's exit.json or timeout.
+
+```powershell
+& $python -IB scripts/translation_gpm.py $run --collect --index 0 --interval 0.25 --seconds 600
+& $python -IB scripts/translation_gpm.py $run
+```
+
+* [Table replay](cpu-replay.md) skipped 15,500,000 calls then retained 65,536 from table01. All five process comparisons verified the final binding lists. Medians 1.841 ns native vs 10.652 ns Puffin. A/A noise reached 20.76%. Repeat with longer batches, a second capture, and the candidate. Only the binding-list operation was compared.
+* [Sharpen replay](gpu-replay.md) captured 2560×1440 RGBA16F, strength 0.2 after skipping 1,000 dispatches. SHA-256 `c122b80d253c393b49fd4f2a75c1c2ae7d4c94cf31c31575e6df3496029c236c`. Ordered and wave shaders passed synthetic edge cases. Wave failed live bitwise comparison on 4,370 texels starting at (193,0). Excluded it before timing. In `gpu/gpu01-first` three rotating 24-block runs put the direct shader at 60.54–60.64 µs vs the existing tiled implementation at 54.18–54.37 µs, with 10.22–10.51% paired reductions. The independent ordered shader took 57.57–57.71 µs, with one of three rounds inconclusive (119.25% A/A p95). The complete batch is marked failed because wave differed. A second fixture and all compatibility checks remain pending. Even 6 µs saved is a small part of this frame.
+* The adapter reported no PS-specified stencil reference support. Reject a fused restore requiring that capability. Test typed stencil producers separately.
+
+## 2026-12-15 • diagnostic cost and follow-up
+
+The stats01 query run returned 3,523 intervals at 32.022 fps, p50/p95/p99 of 28.974/49.584/60.176 ms. Zero covered losses. GPM over 109.71 s averaged 91.43% graphics activity, 45.94% SM activity, 9.88% occupancy, 8.70% DRAM and 114.59 W at 2884 MHz. Heavy query instrumentation changes the workload. Compare against gpu01 only to gauge the scale of this problem. Neither run is a score.
+
+In 3,432 frames of complete GPU windows, 27.678 ms/frame of marked graphics work included 2.866 ms of Ray Reconstruction, 0.636 ms of RT builds and 0.220 ms of depth twins. The 3.340 ms between lists included 1.515 ms unsent (0.569 ms during translation), 1.020 ms sent (0.729 ms behind a copy wait) and 0.806 ms within a submission. Timestamp readback cost is part of the gaps. GPU timestamps identify associations with copy waits. Directly measure copy completion and vary upload scheduling to test causality. See [pipeline counter cautions](windows-gpu-statistics.md).
+
+The new `LARP_CARD_TIMES=lists` mode retains one opening and one closing timestamp for each marked command list, preserving send attribution. It removes the additional readback probe and per-program queries. One resolve per list remains. Use `LARP_SUBMIT_TIMINGS=1` to add one-second copy counts, bytes, lists, signals, dependencies and waits. Compare with counters disabled. Do not infer shader costs from list-only mode.
+
+table02 captured calls after 24,000,000. It recorded 4,972 intervals at 45.206 fps with 35.584 / 42.028 ms tails, no covered losses. Debug compilation and tests overlapped the launch. The first library suite failed two NGX local-path tests under the Windows 8.3 temporary directory. With process-local TEMP and TMP set to a long absolute path in the lab, the same test executable passed 1,158 tests with 66 ignored. No runtime guard changes. 105 Python tests passed.
+
+## 2026-12-15 • independent controls and compact heaps
+
+The V01, V02 and V03 triplet used the probe, full backbuffer, 4-frame bursts, memory logs and private copies of one save. V03 alone used `LARP_COMPACT_PC_HEAPS=1`. All returned normally with six markers, zero covered direct and indirect losses and zero reported order/dependency violations. These are visual and memory diagnostics. Capture pauses disqualify them for frame-time scoring.
+
+| Run | Mean private MiB | Peak private MiB | Mean working set MiB | End readback / shared MiB |
+|---|---:|---:|---:|---:|
+| V01 | 21600.29 | 21853 | 10824.74 | 128 / 128 |
+| V02 | 21675.08 | 21931 | 10659.55 | 128 / 128 |
+| V03 | 21442.69 | 21708 | 10302.77 | 8 / 8 |
+
+The aligned V02/V03 virtual memory walks corroborate **240 MiB** less charge in two allocation classes, also observed in the host's PC pools. No new readback or shared heap during the route. Other allocations varied. See [ownership checks](windows-commit-map.md). Do not sum device, process and heap savings. Check the 8 MiB boundary, especially when fragmented, in longer runs.
+
+Metadata checks passed on the four stills and the contiguous pre-pan burst. The checks cover 3,842 and 3,817 raw interval frames on V02/V03 stills. The verifier flagged local changes on all four images plus temporal changes during the burst. Review showed a different idle animation in the first control, birds in different locations, different pedestrians and some framing drift. These inputs are unsuitable for pixel attribution. The comparison remains inconclusive. Preserve the reports under `visual/compact/{still,before-pan}/review`. Reproduce with `scripts/translation_shots.py` using the original PNG timestamps, then `scripts/visual_compare.py --require-metadata`. Never declare equivalence from two screenshots selected for close pixel values.
+
+The direct decoder A/B measured a 21.25% and 25.45% reduction in CPU cycles on table01 and table02, with both directions above A/A cycle noise. A/A wall noise exceeded the observed wall gains. Confirm the integrated CLI and isolate gameplay before adopting any variant. See [replay report](cpu-replay.md).
+
+gpu02 captured a new 2560×1440 input during Hold 1 with 2,650 skipped dispatches. SHA-256 `c04858c3abbf58b2cd4dca6cf76d62773b1d370d76550825a4e1664bfbbebef7`. Release compilation overlapped gpu02 and walk01. Use these for independent replay inputs and visual inspection only. The [crowd pilot](../scripts/translation_walk.txt) initiated NPC interaction that altered the scene. Use it for compatibility stress, not matched performance.
+
+The complete walk01 contact sheet and operator observation confirm character death, loading and respawn. Mark this traversal failed even though the input runner recorded all six turns and a normal exit. There were 17 intervals above 100 ms within the route, maximum 1,053.6 ms. Do not use its aggregate rate. The small readback and shared heaps remained at 8 MiB each, with zero reported dependency violations. Preserve this stress trace. A separate [boardwalk pilot](../scripts/translation_boardwalk.txt) stops moving before the timed sweep.
+
+Across walk01, 64 pipeline waits of at least 50 ms hit 34 previously undrawn graphics-depth keys. The private seed had cached blobs for 33. None were drawn in the seed history, and the probe cache now remembers all 34. The sum of worker waits overstates wall cost. Test prediction off the untrained seed with bounded memory, and measure first-use vs subsequent gameplay separately.
+
+## 2026-12-15 • second release and held-out GPU replay
+
+`candidate` build c5a200bb2360-lab-20261215221943, SHA-256 `74d13d56cb1d467480a4652068428240e7e76c9b243b221d746ad3dceaf22d0b`. Its 25-file source overlay is saved in `candidate-changes.json` and verified before play. Runtime source through 28d6cbb and 8c15673. The replay library suite initially had a missing test import in draw.rs. After repair, 1,164 passed with 66 ignored. Default features passed 1,148 with 65 ignored. Both captured traces passed CLI preflight and postflight, default two-worker replay and native eight-pass batches (524,288 calls) with both decoders. Five invalid cases rejected on each.
+
+The held-out gpu02 input rejected wave again, with 3,779 differing pixels starting at (17,0). Tiled matched exactly with paired changes −10.19%, −10.33%, −10.14%. The third control had 124.48% A/A noise and was inconclusive. Ordered matched but every round was inconclusive. Retain the rejected batch and the individual pass reports. The [independent fullscreen binding test](../scripts/native/fullscreen/README.md) verified two synthetic grading paths and negative controls. About 53–56% faster draws on synthetic textures justify testing part of the change in a real replacement shader with live fallback. No corresponding real-game saving has been established.
+
+## 2026-12-15 • copy traffic and queue supply
+
+Both candidate runs enabled strict pipeline waits, list timestamps, submit timings, memory, alias and replay layout audits, and GPM sampling. C01 enabled short gaps with the paired metadata planner and had a cold pipeline manifest. C02 used the original planner on a warm launch. Build and library checks overlapped early startup of C01. Both completed the waterfront route, with no covered direct or indirect losses, shader misses or reported order or dependency violations. These are diagnostic observations. All times below are in ms.
+
+| Run | Presents | FPS | p50 | p95 | p99 | Private MiB | Working set MiB | Layout reuse |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| C01 | 4588 | 41.720 | 21.498 | 43.975 | 54.175 | 22231 | 11130 | 69.253% |
+| C02 | 4613 | 41.933 | 21.459 | 43.982 | 52.036 | 21743 | 10647 | 69.089% |
+
+| Run | GPM intervals | Covered s | W | MHz | Graphics active % | SM active % | SM occupancy % | DRAM bandwidth % | PCIe RX MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C01 | 433 | 109.709 | 131.26 | 2879 | 81.09 | 54.56 | 12.87 | 11.02 | 3581 |
+| C02 | 434 | 109.788 | 131.15 | 2878 | 81.69 | 54.74 | 12.93 | 11.07 | 3480 |
+
+| Run | Frames in complete GPU windows | Marked graphics | Between lists | Unsent | During deferred translation | During rest of execute | Before execute | Unattributed unsent | Sent | Behind copy wait |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C01 | 4460 | 18.624 | 5.249 | 3.567 | 1.530 | 0.868 | 0.431 | 0.739 | 1.037 | 0.796 |
+| C02 | 4481 | 18.522 | 5.248 | 3.481 | 1.432 | 0.883 | 0.486 | 0.680 | 1.060 | 0.805 |
+
+These samples show both a supply gap and low occupancy during the workload. Driver utilization alone masks this distinction. They cannot distinguish register pressure, small grids, latency or competition between engines within a list. The CPU timers overlap each other and GPU work. C02 averaged 6.820 ms in deferred waits including 5.023 ms asleep across busy reports. The queue was only uncovered during part of that time. Identify the late lists before spending effort shortening all waits.
+
+The [upload report](windows-short-gaps.md) measured about 58 decimal MB/frame of actual copy commands. Changes to the block count left queue waits and unsent intervals close across these two instrumented runs. The C01 alias audit found 486 observed objects with 1,531,634,478 guest bytes over 415,600,256 unique bytes, 1,553,399,808 host bytes and 226,951,168 protected bytes. Exact span and descriptor candidates accounted for zero bytes. Overlap alone is insufficient evidence of reclaimable memory. Check last-reader fences and representation lifetimes before allowing reuse.
+
+## Priorities and next measurements
+
+1. Identify the late deferred lists during queue starvation. Test ordering and translation work by list on the same scene. Distinguish on-core work from sleep, blocking and deferred pipeline misses.
+2. Break down the 33 MB/frame heap writes by announcement and the 24 MB/frame of object and GPU-writable uploads by source. Compare emitted traffic, time behind waits and peak capacity against one change at a time. Finish the short-gap ABBA block with query modes disabled. Keep default behavior unchanged.
+3. Capture real grading inputs and draw state for the independent shader. Require a matching original replay, then exact output on held-out captures before any promotion. Extend descriptor replay to bindings and submission.
+4. Check upload pool trimming, mapping and alias lifetimes in longer traversals. Separate process commit, physical residency, per-device usage and logical ownership. Protect the untrained seed for stall prediction tests.
+5. Recheck gameplay, camera alignment, incidental activity, rare stalls and compatibility beyond this route. Construct a held-out frame workload and independently optimized resource plan. All five native comparisons remain open.
