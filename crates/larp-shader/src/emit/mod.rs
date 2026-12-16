@@ -132,6 +132,9 @@ mod rect;
 mod sampler;
 mod table_sibling;
 pub use table_sibling::{ProjectedMesh, project_mesh_tables};
+pub use bitcode::relocate_pixel::{
+    relocate_linked_pixel, relocate_pixel, verified_linked_prefix, verified_packet_prefix,
+};
 mod shader;
 mod threading;
 pub mod validator;

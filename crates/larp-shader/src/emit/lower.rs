@@ -5191,6 +5191,11 @@ impl<'a> Lower<'a> {
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
             }
+            // Check the final input layout even when the stage was relinked.
+            // Only an explicit packet translation can request row changes.
+            if self.s.pixel || self.s.mesh.is_some() || self.s.threads.is_none() {
+                super::bitcode::relocate_pixel::apply(&mut self.s, &user_data);
+            }
             self.s.finish()
         };
         Ok(Lowered {

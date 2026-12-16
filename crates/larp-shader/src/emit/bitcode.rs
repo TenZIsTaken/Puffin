@@ -15,6 +15,7 @@ pub(crate) use link::Kept;
 pub mod loops;
 pub mod opt;
 mod pairs;
+pub(super) mod relocate_pixel;
 mod user_rows;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
