@@ -103,6 +103,9 @@ fn archived_graphics_driver() {
         let mut replacements = 0;
         for stage in &pso.stages {
             let t = stage.translated();
+            if let Some(folder) = env::var_os("LARP_TEST_LAYOUT_DIR") {
+                check_partition(stage, &PathBuf::from(folder));
+            }
             assert_eq!(
                 crate::shader_replace::stage_name(t.host.stage),
                 Some(stage.shader.stage)
@@ -216,6 +219,101 @@ fn archived_graphics_driver() {
     if env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
         assert!(twins > 0, "no compatible grading PSO");
     }
+}
+
+// Match generated code and actual host targets separately. A valid PSO
+// can still be wrong if its runtime input plan uses the old index order.
+fn check_partition(stage: &crate::pipeline::host::Stage, folder: &std::path::Path) {
+    use crate::pipeline::host::SrvTarget;
+    let t = stage.translated();
+    assert!(folder.is_absolute() && !stage.fallback && !stage.lean && !stage.quad && !t.replaced);
+    let name = &stage.shader.hash;
+    let bytes = t.dxil.lock().unwrap().clone().unwrap();
+    let archived = fs::read(folder.join(format!("{name}.base.dxil"))).unwrap();
+    assert_eq!(blake3::hash(&bytes), blake3::hash(&archived), "{name}");
+    let h = &t.host;
+    let words = h.indexed_srv_inputs().unwrap();
+    let logical = &h.promoted_table_srvs;
+    let bundle = stage.promoted_bundle.as_ref().map_or(0, |b| b.entries.len());
+    let direct = stage.promoted_table_srvs.len().checked_sub(words.len()).unwrap();
+    assert_eq!(direct + words.len() + bundle, logical.len());
+    let mut params = HashSet::new();
+    for (i, &(shift, slot, entry, shape, target)) in stage.promoted_table_srvs.iter().enumerate() {
+        let (reg, s, e, k) = logical[i];
+        assert_eq!((slot, entry, shape), (s, e, k));
+        assert_eq!(shift, if shape == 11 { 15 - reg } else { 255 });
+        match target {
+            SrvTarget::Table(p) => assert!(i < direct && params.insert(p)),
+            SrvTarget::Word(w) => {
+                let word = words[i - direct];
+                assert_eq!((word.index, word.slot, word.dword & 255), (w.into(), s, reg.into()));
+                assert_eq!(word.dword >> 9, direct as u32);
+            }
+        }
+    }
+    if let Some(b) = &stage.promoted_bundle {
+        assert!(params.insert(b.param));
+        let tail = &logical[direct + words.len()..];
+        assert_eq!(usize::from(h.promoted_bundle), tail.len());
+        for (&(reg, s, e, k), &(off, shift, slot, entry, shape)) in tail.iter().zip(&b.entries) {
+            assert_eq!((slot, entry, shape), (s, e, k));
+            assert_eq!(u32::from(reg - tail[0].0), u32::from(off));
+            assert_eq!(shift, if shape == 11 { 15 - reg } else { 255 });
+        }
+    }
+    assert!(h.root_dwords() <= larp_shader::emit::stage_root_cap(h.stage));
+    eprintln!("layout {name} fixed={direct} indexed={} bundled={bundle} root={}", words.len(), h.root_dwords());
+}
+
+#[test]
+#[ignore = "trusted compute history, exact exported DXIL and isolated D3D12 host"]
+fn archived_compute_layout() {
+    let dir = PathBuf::from(env::var_os("LARP_TEST_PSO_CACHE").unwrap());
+    let folder = PathBuf::from(env::var_os("LARP_TEST_LAYOUT_DIR").unwrap());
+    let selection = env::var("LARP_TEST_COMPUTE_IDS").unwrap();
+    let ids: Vec<_> = selection.split(',').collect();
+    let needed: HashSet<_> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), needed.len());
+    assert!(ids.iter().all(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+    let replacements = env::var("LARP_TEST_EXPECT_COMPUTE_REPLACEMENTS").unwrap_or_default();
+    let replaced: HashSet<_> = replacements.split(',').filter(|s| !s.is_empty()).collect();
+    assert!(replaced.is_subset(&needed));
+    let bytes = fs::read(dir.join(FILE)).unwrap();
+    let (records, whole) = parse(&bytes);
+    assert_eq!(whole, bytes.len() as u64);
+    let file = fs::File::open(dir.join(SHADERS_FILE)).unwrap();
+    let size = file.metadata().unwrap().len();
+    let (mut stored, read) = parse_shaders(BufReader::with_capacity(IO_BUFFER, file), Some(&needed)).unwrap();
+    assert_eq!(read, size);
+    assert_eq!(stored.len(), needed.len());
+    crate::shader_replace::open().unwrap();
+    crate::shader_cache::prepare_host_for_cache().unwrap();
+    for id in &ids {
+        assert!(records.iter().any(|r| matches!(&r.shaders[..], [("compute", h)] if h == *id)),
+            "no compute pipeline for {id}");
+        let shader = stored.get_mut(*id).unwrap().resolve("compute");
+        let pso = HostPipeline::new(&[shader], None, false).unwrap();
+        assert!(pso.compute && pso.stages.len() == 1);
+        let stage = &pso.stages[0];
+        let t = stage.translated();
+        eprintln!("compute {id} replaced={} fallback={} lean={} quad={}",
+                  t.replaced, stage.fallback, stage.lean, stage.quad);
+        if replaced.contains(id) {
+            // An installed replacement has its own interface. Require the
+            // expected file verbatim and compare interface receipts in both
+            // arms. Never count it as a changed translated layout.
+            assert!(t.replaced && !stage.fallback && !stage.lean && !stage.quad);
+            let pack = PathBuf::from(env::var_os("LARP_SHADER_REPLACE").unwrap());
+            let actual = t.dxil.lock().unwrap().clone().unwrap();
+            let expected = fs::read(pack.join(format!("{id}.compute.dxil"))).unwrap();
+            assert!(actual.as_ref() == &expected[..]);
+            let abi = format!("{:?}", t.host);
+            eprintln!("replacement {id} code={} abi={}", blake3::hash(&actual), blake3::hash(abi.as_bytes()));
+        } else {
+            check_partition(stage, &folder);
+        }
+    }
+    eprintln!("compute layouts accepted={} installed={}", ids.len() - replaced.len(), replaced.len());
 }
 
 fn check_mesh_binding(stage: &crate::pipeline::host::Stage, dir: PathBuf) {
