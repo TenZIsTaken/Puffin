@@ -1083,6 +1083,35 @@ The user requests a comparison against original gameplay. The metered historical
 
 Private historical08 staged from the sealed metering recipe. Added only the ordered source declarations, retained HUD lists and owners, early submission lock and paired presentation logging from 742b91a plus the runtime-only switch allowlist. Cross-checked Host::present, execute_own and the helper modules for exact agreement. No tiled, frame program, compiler or other treatment switches. Guard inventory ff49c181331937de9ed8b5236dd8079a58e9849e79c7bdfb2d9d660a9674f0d2, guard-proof.json 4adf2a8a7ba1abe3f3299174fcaad66145b96d0a5a8e9461e6dc315de152da08, stage_guard08.py 0a1ee1f74ff49ecdf55c937c2afec2422b101cf85cb01b3648d3726da773d392, build_guard08.ps1 4a13ef49907fa744bc736ea75df9e9f670687d368a10131ebe362ae49e5a1db3. Separate verified same 102,800-file seed, no active manifest. Same launcher checks via run_guard08.py e4561f91aef9d3749ca50f572cb0c08d7baae36966659fd7039c0e8b03db704d and live_control_power08.py e57b31509de2a04d846cba41e609fe4cbc03854d0aaf2737c913ef99e69381be. Require a successful full presentation ledger. Preserve failures and stop the comparison if any guard fails.
 
+### 16 December, 18:09 UTC — Guard08 completed, matched waterfront pair
+
+The c5a200b control with ordered presentation and meters built from the historical archive. Build receipt ed0ecab26a83dbad83640517d521251623aad1f79a9e0d1192155736f66952d9, executable 5c5df3bcbe8bfb3687461180bcb2e0d0f5dcd55eff4a7250f33758d774f99d37, distinct seed copy 75dbf8a7089bf6e40970cbcbb1be3a4a8264c762dc5e32029a83dbe73be19441, plan a5171b5e8b409fe43a5a6c2ac86161b7d705d2f8c08a9bf5cc1b2b8f9afc90d8. Foreground confirmed at 11.406 s on the 4K primary. Same settings, hardware and route as Live08. Both exited with status 0 and logged a suspension timeout on shutdown. Do not infer the historical crash was resolved. No manual intervention or change to running services.
+
+Guard08 measured 18:05:26.702–18:07:16.706 UTC. 4,777 successful ordered returns with HUD, peak zero earlier flights, zero recorded drops, skipped indirect draws or queue dependency violations. No observed thermal, hardware or power cap events. Starting from the same seed still gave different first-launch work. Control had 21,659 startup shader misses, 11,379 pipeline blob loads and zero missing blob entries. Candidate had 21,404, 4,987 and 74,999 respectively. About 3 versus 17 minutes from process launch to the startup checkpoint. Neither startup enters FPS. The first-launch time cost is material. Preserve this as a separate cache compatibility problem. No reuse of either trained cache for independent scoring.
+
+| Metric | Guard08 original renderer | Live08 current | Current change |
+| --- | ---: | ---: | ---: |
+| Complete present FPS | 43.423 | 45.348 | +4.43% |
+| p50 frame ms | 20.553 | 20.245 | −1.50% |
+| p95 frame ms | 41.503 | 37.069 | −10.68% |
+| p99 frame ms | 47.661 | 43.022 | −9.73% |
+| Frames over 50 / 100 ms | 30 / 2 | 10 / 0 | −20 / −2 |
+| Whole CPU busy | 98.728% | 98.416% | −0.31 pp |
+| Puffin fraction of CPU | 81.781% | 81.961% | +0.18 pp |
+| Process CPU ms per present | 301.315 | 289.166 | −4.03% |
+| CPU W / °C | 82.20 / 61.42 | 82.58 / 61.31 | +0.38 / −0.11 |
+| GPU active | 83.843% | 86.532% | +2.69 pp |
+| GPU W / °C | 133.58 / 54.15 | 138.62 / 56.83 | +5.04 / +2.68 |
+| Device-wide memory MiB | 10,457 | 10,204 | −2.42% |
+| Process resident MiB | 11,506 | 11,119 | −3.37% |
+| Process private commit MiB | 22,376 | 21,802 | −2.57% |
+
+A second direct interval parser verified all six ranges and percentiles in each run. Pan / hold / pan / hold / pan present FPS were 43.628 / 35.314 / 44.384 / 41.489 / 45.604 on A and 46.765 / 37.057 / 46.534 / 41.506 / 46.793 on B. The second hold had worse p99 on B, 43.920 to 44.624 ms. Both A intervals over 100 ms occurred in the first pan, 217.259 and 302.579 ms, 0.4725% of total A time, included. Both coincide with pipeline waits and deferred recording sleep. Worker durations overlap. A complete budget windows covered 4,444 frames versus 4,831 B. Draws per frame 6,903 vs 7,088, deferred list waits 5.828 vs 4.752 ms, sleep 4.658 vs 3.708 ms, pipeline waits 0.297 vs 0.017 ms. Do not subtract the latter from elapsed frame time. A strict CPU reader rejected CSV rows 11 and 12 during loading. All 347 samples retained, verified by the same integrated method, 29 aggregate windows. Sensors cover 109 CPU samples and 108 GPU samples for A.
+
+This single current-then-original pair includes the full combined changes through 742b91a and identical presentation diagnostics. Scene variation, first-launch cache use, background demand and sample order limit attribution. No image acceptance or native comparison. The direct grading shader and the newly developed scheduler were absent from both. No speedup is credited to them. Preserve the two longer stalls. A fresh independent ABBA comparison is still needed for a performance claim.
+
+Private evidence includes runs/Guard08/live-verified.json 341792cbad00ca68262c7078ea41262843efd5b74a7a2d6b20fd39bf24514e79, tests/Guard08-sensors.csv f9e01901385a1fa9611bc9ac4d6a59478abda49db1df1400b171c075b286da02, perf_guard08.py ef0dd5d059a753cd5f4e27608c0b326c4620c37209d5958b0082984ec249e7ca, perf_guard08_integrated.py 8e4eda383f84c5b5bfdcc5ac2005c7deb3598023cce0c207ef88dc9cbcbc301b, tests/Guard08-verified.json e4bd7bff4668e71521c1b12dae3b6e34d0f3e1e21b9dd929eaa9a34dfbe7de68, verify_waterfront08.py 78f95706acbf85f3eeb130b63e0ca7c3a20c364375032f5c43ba0087a6cc3807 and tests/Waterfront08.html 78f8e811dd3e588500589e9a9a7c910727b824e9b8a2687bf811db24d8488346.
+
 ## Priorities and next measurements
 
 1. Resolve the presentation failure and missing grading inputs before relying on the comparison. Prioritize marked graphics work on the expensive mesh and pixel pairs. The synthetic grading gain needs actual physical resources, unmodified shader and sampler replay, held-out images, and full CPU preparation cost. Keep the [physical shader interface](windows-dense-user-data.md) available as fallback.
