@@ -132,8 +132,25 @@ fn archived_graphics_driver() {
             assert_ne!(alt.pso, pso.pso);
             assert!(alt.record.is_none() && pso.table_sibling.is_none());
             assert_eq!(alt.stages.len(), 2);
-            for (src, dst) in pso.stages.iter().zip(&alt.stages) {
-                assert_eq!(dst.user_data, Some((0, src.user_data.unwrap().1)));
+            let table = pair.raw.as_ref().and_then(|a| a.table.as_deref());
+            for (i, (src, dst)) in pso.stages.iter().zip(&alt.stages).enumerate() {
+                let mut width = src.user_data.unwrap().1;
+                if i == 0
+                    && let Some(t) = table
+                {
+                    assert_eq!(t.first, dst.translated().host.user_data.len());
+                    assert_eq!(
+                        (t.first + t.entries.len()).next_multiple_of(4),
+                        t.width as usize
+                    );
+                    assert!(t.width >= width);
+                    width = t.width;
+                    eprintln!(
+                        "joint record {first}+{ps} first={} width={} entries={:?}",
+                        t.first, width, t.entries
+                    );
+                }
+                assert_eq!(dst.user_data, Some((0, width)));
                 assert!(std::ptr::eq(src.translated(), dst.translated()));
             }
             records_built += 1;

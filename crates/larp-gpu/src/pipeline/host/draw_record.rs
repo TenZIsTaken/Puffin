@@ -40,6 +40,7 @@ enum Mode {
     Common,
     Biased,
     BiasedCommon,
+    Joint,
 }
 
 fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
@@ -52,6 +53,7 @@ fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
         "common" => (Mode::Common, filter),
         "biased" => (Mode::Biased, filter),
         "biased-common" => (Mode::BiasedCommon, filter),
+        "joint" if filter.contains('+') => (Mode::Joint, filter),
         _ if !spec.contains(':') => (Mode::Cbv, spec),
         _ => return None,
     };
@@ -593,13 +595,37 @@ pub(super) fn build(
         },
         _ => return None,
     };
-    let Product::Code(data) = compile(p, code_bytes(&ps), layout.widths[0], link, fixed, None)?
-    else {
+    // The shared CBV need not overlap the end of the mesh data with
+    // the first pixel row. Put the verified table words into that space.
+    // Both pixel binaries start at the same new boundary, even if the
+    // table mirror or a pixel view is unavailable at execution time.
+    let mut widths = layout.widths;
+    let mut stages = vec![layout.stage(m)?, layout.stage(p)?];
+    let projection = if mode == Mode::Joint {
+        if link.is_some() {
+            return None;
+        }
+        let projected = super::table_sibling::compile(m, code_bytes(&ms))?;
+        let table = raw::Table::new(
+            a.host.user_data.len(),
+            widths,
+            projected.width,
+            &projected.entries,
+        )?;
+        widths[0] = projected.width;
+        stages[0].user_data = Some((0, widths[0]));
+        Some((projected, table))
+    } else {
+        None
+    };
+    let Product::Code(data) = compile(p, code_bytes(&ps), widths[0], link, fixed, None)? else {
         return None;
     };
     let mut args = layout.params(params, mode)?;
-    let stages = vec![layout.stage(m)?, layout.stage(p)?];
-    let selection = raw::Selection::new(mode, &stages[1], flags, layout.widths);
+    let selection = raw::Selection::new(mode, &stages[1], flags, widths);
+    if projection.is_some() && selection.is_none() {
+        return None;
+    }
     if let Some(projected) = selection {
         projected.prepare_root(&stages[1], &mut args)?;
     }
@@ -620,37 +646,50 @@ pub(super) fn build(
     let root_unk = Some(root.cast().ok()?);
     crate::host::name(&pso, || format!("draw record {}", base.name));
     let raw = selection.and_then(|selection| {
-        let Product::Code(program) = compile(
-            p,
-            code_bytes(&ps),
-            layout.widths[0],
-            link,
-            false,
-            Some(selection),
-        )?
+        let Product::Code(program) =
+            compile(p, code_bytes(&ps), widths[0], link, false, Some(selection))?
         else {
             return None;
         };
         if program.as_ref() == data.as_ref() || !selection.current() {
             return None;
         }
-        let label = blobs::name("mesh triangles", &key, &[code_bytes(&ms), &program], state);
+        let projected_ms = match &projection {
+            Some((mesh, _)) => D3D12_SHADER_BYTECODE {
+                pShaderBytecode: mesh.dxil.as_ptr().cast(),
+                BytecodeLength: mesh.dxil.len(),
+            },
+            None => ms,
+        };
+        let label = blobs::name(
+            "mesh triangles",
+            &key,
+            &[code_bytes(&projected_ms), &program],
+            state,
+        );
         let pixel = D3D12_SHADER_BYTECODE {
             pShaderBytecode: program.as_ptr().cast(),
             BytecodeLength: program.len(),
         };
         let extra = blobs::record_mesh("raw", &label, || {
-            mesh_pipeline(device, &root, ms, pixel, g, mask, depth, &label)
+            mesh_pipeline(device, &root, projected_ms, pixel, g, mask, depth, &label)
         })
         .inspect_err(|e| tracing::warn!(?e, "raw draw record PSO refused"))
         .ok()?;
         crate::host::name(&extra, || format!("raw draw record {}", base.name));
-        raw::Alternate::new(selection, extra).map(Box::new)
+        raw::Alternate::new(selection, extra, projection.map(|(_, table)| table)).map(Box::new)
     });
+    // A widened shared layout is useful only with its complete projected
+    // pair. Keep any actual cache writer receipt for the preparation audit,
+    // and never publish a partially constructed joint candidate to draws.
+    if mode == Mode::Joint && raw.is_none() {
+        tracing::warn!("joint draw record PSO refused");
+        return None;
+    }
     STATS[1].fetch_add(1, Relaxed);
     Some(Box::new(Pair {
         raw,
-        widths: layout.widths,
+        widths,
         mode,
         pipeline: HostPipeline {
             record: None,
@@ -690,6 +729,13 @@ mod tests {
         let select = |spec: &str, hash: &str| super::select(spec, hash, pixel);
         let pair = format!("biased-common:{hash}+{pixel}");
         assert_eq!(select(&pair, hash), Some(Mode::BiasedCommon));
+        assert_eq!(
+            select(&format!("joint:{hash}+{pixel}"), hash),
+            Some(Mode::Joint)
+        );
+        for bad in ["joint", "joint:1", "joint:fedcba9876543210"] {
+            assert_eq!(select(bad, hash), None);
+        }
         assert_eq!(super::select(&pair, hash, hash), None);
         assert_eq!(select(&format!("{pair},{hash}"), hash), None);
         assert_eq!(select(&format!("{pair},{hash}+a"), hash), None);

@@ -88,7 +88,7 @@ impl Selection {
         flags: D3D12_ROOT_SIGNATURE_FLAGS,
         widths: [u32; 2],
     ) -> Option<Self> {
-        let biased = matches!(mode, Mode::Biased | Mode::BiasedCommon);
+        let biased = matches!(mode, Mode::Biased | Mode::BiasedCommon | Mode::Joint);
         if (!biased && !matches!(mode, Mode::Fed | Mode::SlotZero | Mode::Common))
             || !flags.contains(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
         {
@@ -131,7 +131,9 @@ impl Selection {
         match mode {
             Mode::Fed | Mode::Biased => true,
             Mode::SlotZero => slot == 0,
-            Mode::Common | Mode::BiasedCommon => slot == 0 && matches!(entry, 50 | 55),
+            Mode::Common | Mode::BiasedCommon | Mode::Joint => {
+                slot == 0 && matches!(entry, 50 | 55)
+            }
             _ => false,
         }
     }
@@ -179,24 +181,70 @@ impl Selection {
     }
 }
 
+/// Mesh table data occupies the end of the first block. The pixel
+/// block and its raw suffix follow, each with an independent address.
+pub(crate) struct Table {
+    pub(crate) first: usize,
+    pub(crate) entries: Box<[(u8, u32)]>,
+    pub(crate) width: u32,
+}
+
+impl Table {
+    pub(super) fn new(
+        first: usize,
+        widths: [u32; 2],
+        width: u32,
+        entries: &[(u8, u32)],
+    ) -> Option<Box<Self>> {
+        if first < 3
+            || first > 64
+            || first.next_multiple_of(4) != widths[0] as usize
+            || !(1..=6).contains(&entries.len())
+            || (first + entries.len()).next_multiple_of(4) != width as usize
+            || width > emit::stage_root_cap(larp_shader::HwStage::Ms)
+            || widths[1] == 0
+            || widths[1] % 4 != 0
+            || width.checked_add(widths[1])?.checked_add(2)? > 64
+            || entries
+                .iter()
+                .enumerate()
+                .any(|(i, k)| entries[..i].contains(k))
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            first,
+            entries: entries.into(),
+            width,
+        }))
+    }
+}
+
 pub(crate) struct Alternate {
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) unknown: IUnknown,
     selection: Selection,
+    pub(crate) table: Option<Box<Table>>,
 }
 impl Alternate {
-    pub(super) fn new(selection: Selection, pso: ID3D12PipelineState) -> Option<Self> {
+    pub(super) fn new(
+        selection: Selection,
+        pso: ID3D12PipelineState,
+        table: Option<Box<Table>>,
+    ) -> Option<Self> {
         let unknown = pso.cast().ok()?;
         STATS[0].fetch_add(1, Relaxed);
         Some(Self {
             pso,
             unknown,
             selection,
+            table,
         })
     }
     pub(crate) fn pending(&self) -> Pending<'_> {
         Pending {
             alternate: self,
+            table_ready: self.table.is_none(),
             seen: 0,
             valid: true,
             refusal: 2,
@@ -212,6 +260,7 @@ impl Alternate {
 
 pub(crate) struct Pending<'a> {
     pub(crate) alternate: &'a Alternate,
+    pub(crate) table_ready: bool,
     seen: u16,
     valid: bool,
     refusal: usize,
@@ -255,7 +304,8 @@ impl Pending<'_> {
     pub(crate) fn publish(&self, packet: &mut Write<'_>) -> bool {
         let selection = self.alternate.selection;
         let n = selection.mask.count_ones() as usize;
-        let valid = self.valid
+        let valid = self.table_ready
+            && self.valid
             && self.seen == selection.mask
             && self.views.len() == n
             && selection.current()
@@ -265,7 +315,7 @@ impl Pending<'_> {
             if valid {
                 STATS[3].fetch_add(n as u64, Relaxed);
             } else {
-                REFUSALS[self.refusal].fetch_add(1, Relaxed);
+                REFUSALS[if self.table_ready { self.refusal } else { 2 }].fetch_add(1, Relaxed);
             }
         }
         valid
@@ -337,6 +387,21 @@ mod tests {
         assert!(d.skip(63, 0, 16));
         d.forget(63);
         assert_eq!(d.resume(63, 16, true), 0);
+    }
+
+    #[test]
+    fn joint_table_words_cannot_overwrite_inputs_or_escape_the_record() {
+        let two = [(0, 11), (0, 4)];
+        let table = Table::new(8, [8, 12], 12, &two).unwrap();
+        assert_eq!((table.first, table.width), (8, 12));
+        assert_eq!(table.entries.as_ref(), &two);
+        assert!(Table::new(6, [8, 12], 8, &two).is_some());
+        assert!(Table::new(8, [8, 12], 8, &two).is_none());
+        assert!(Table::new(6, [12, 12], 8, &two).is_none());
+        assert!(Table::new(8, [8, 52], 12, &two).is_none());
+        assert!(Table::new(8, [8, 12], 12, &[two[0]; 2]).is_none());
+        assert!(Table::new(8, [8, 12], 8, &[]).is_none());
+        assert!(Table::new(usize::MAX, [8, 12], 12, &two).is_none());
     }
 
     #[test]

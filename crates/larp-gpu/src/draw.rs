@@ -5506,11 +5506,27 @@ impl State {
             // place. No value or heap address survives this bind.
             let mut stack_values = [0u32; 64];
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let Some(pending) = &mut raw
+                && std::ptr::eq(stage, &p.stages[0])
+                && let Some(table) = pending.alternate.table.as_deref()
+            {
+                // The CPU mirror belongs to this stage's final list placement.
+                // Collect it now, before any pixel stage can reuse the scratch.
+                // The ordinary value patches only touch words before table.first.
+                pending.table_ready = list_view.is_some()
+                    && stage.user_data == Some((0, table.width))
+                    && table.first == t.host.user_data.len()
+                    && list_ctx.is_some_and(|(_, _, heap, _, id, serial)| {
+                        self.table_constants(&table.entries, table.width, table.first, &made,
+                            (heap, id, serial), &mut stack_values).is_some()
+                    });
+            }
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             if deferred && std::ptr::eq(stage, &p.stages[0])
                 && let Some(alternate) = p.table_sibling.as_deref()
             {
                 let projected = list_view.is_some() && list_ctx.is_some_and(|(_, _, heap, _, id, serial)| {
-                    self.table_constants(alternate, t.host.user_data.len(), &made,
+                    self.table_constants(&alternate.entries, alternate.width, t.host.user_data.len(), &made,
                         (heap, id, serial), &mut stack_values).is_some()
                 });
                 crate::pipeline::host::table_sibling::chosen(projected);
@@ -8818,7 +8834,8 @@ impl State {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     fn table_constants(
         &self,
-        alternate: &crate::pipeline::host::table_sibling::Alternate,
+        entries: &[(u8, u32)],
+        width: u32,
         first: usize,
         made: &[(u8, u32)],
         (heap, list, live): (usize, u64, u64),
@@ -8848,8 +8865,8 @@ impl State {
             };
             Some(Mirror { slot: p.slot, len: p.len, chunk: p.chunk, offset: p.offset, words })
         });
-        let values = values.get_mut(..alternate.width as usize)?;
-        publish(&alternate.entries, first, made, target, views, values).then_some(())
+        let values = values.get_mut(..width as usize)?;
+        publish(entries, first, made, target, views, values).then_some(())
     }
 
     #[inline]

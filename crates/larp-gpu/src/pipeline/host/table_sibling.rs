@@ -111,7 +111,7 @@ pub(in crate::pipeline) fn clear() -> u64 {
     old.bytes as u64
 }
 
-fn compile(stage: &Stage, actual: &[u8]) -> Option<Arc<ProjectedMesh>> {
+pub(super) fn compile(stage: &Stage, actual: &[u8]) -> Option<Arc<ProjectedMesh>> {
     let t = stage.translated();
     let source = &stage.shader.container;
     if actual.is_empty()
