@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+pub(in crate::emit) mod guarded_stride;
 pub(in crate::emit) mod mesh_early_counts;
 pub(in crate::emit) mod mesh_schedule;
 pub(in crate::emit) mod mesh_shared_prefix;
@@ -2347,6 +2348,7 @@ impl Module {
                 mesh_early_counts::run(self);
                 repeat_fuse::run(self);
                 select_raw::run(self);
+                guarded_stride::run(self);
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.

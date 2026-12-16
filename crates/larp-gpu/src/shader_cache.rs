@@ -332,6 +332,11 @@ fn hash_host_settings_for(hash: &mut blake3::Hasher, indexed_disabled: bool) {
     {
         hash.update(b"non-native-select-raw\0");
     }
+    if matches!(std::env::var("LARP_GUARDED_STRIDE").as_deref(), Ok("1" | "report"))
+        && (!cfg!(windows) || larp_core::host::on_wine())
+    {
+        hash.update(b"non-native-guarded-stride\0");
+    }
     // D3DMetal needs different DXIL forms even when the reported
     // adapter features match another driver (vodka-macos f1fa732).
     if larp_core::host::on_macos() {
