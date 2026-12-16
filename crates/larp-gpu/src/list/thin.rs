@@ -93,6 +93,8 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod packed;
 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
 mod plans;
 pub(crate) mod prefix;
@@ -204,8 +206,9 @@ struct DrawHint {
 fn pso_hints() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        larp_core::host::on_macos()
-            && std::env::var_os("LARP_MACOS_PSO_HINTS").is_none_or(|v| v != "0")
+        crate::pipeline::record_lookahead()
+            || (larp_core::host::on_macos()
+                && std::env::var_os("LARP_MACOS_PSO_HINTS").is_none_or(|v| v != "0"))
     })
 }
 
@@ -273,6 +276,8 @@ pub(super) struct Front {
     recent_refs: [usize; 4],
     hint: DrawHint,
     work: work::Meter,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    packed: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -340,6 +345,10 @@ impl Front {
         }
         let recording = Arc::new(Recording::new(kind));
         self.work = recording.work.meter();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            self.packed = packed::enabled();
+        }
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.closed = false;
@@ -361,10 +370,20 @@ impl Front {
             // abandonment. Neither can run during this open-list call.
             unsafe { crate::pipeline::hint_recorded(pipeline, mask) };
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if self.packed && packed::write(&mut self.words, &mut self.work, op, args) {
+            // Packed commands are setters. They never trigger a weighted
+            // split, but must retain the exact ordinary word threshold.
+            if self.work.words(self.words.len()) >= chunk() {
+                self.hand_over();
+            }
+            return;
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         // Charge even the last op of an ordinary, full-size chunk.
-        if self.work.early(op, self.words.len()) || self.words.len() >= chunk() {
+        let words = self.work.words(self.words.len());
+        if self.work.early(op, words) || words >= chunk() {
             self.hand_over();
         }
     }
@@ -376,6 +395,16 @@ impl Front {
         }
         let at = self.words.len();
         self.words.push(0);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let op = if self.packed && let Some((code, meta)) = packed::block(op, args) {
+            self.work.saved(1);
+            self.words.push(meta);
+            code
+        } else {
+            self.words.extend_from_slice(args);
+            op
+        };
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
         self.words.extend_from_slice(args);
         for blob in blobs {
             let from = self.words.len();
@@ -387,7 +416,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.work.words(self.words.len()) >= chunk() {
             self.hand_over();
         }
     }
@@ -408,7 +437,7 @@ impl Front {
         } else {
             std::mem::replace(&mut self.words, take_word_buf())
         };
-        let word_count = words.len() as u64;
+        let word_count = self.work.finish_words(words.len());
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
@@ -1340,7 +1369,8 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
-    /// Command words handed over, and translated (finer-grained LPT estimate).
+    /// Command words in the ordinary encoding, even for packed streams.
+    /// Keeps the scheduling estimate independent of transport size.
     handed_words: AtomicU64,
     translated_words: AtomicU64,
     // Scheduling only. Neither progress nor prefix proofs use this estimate.
@@ -1635,7 +1665,7 @@ impl Recording {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
                         t.chunk(sample);
                     }
-                    let done_words = done_chunk.len() as u64;
+                    let done_words = retired.finish_words(done_chunk.len());
                     inner.finish_chunk(done_chunk);
                     self.work.retire(&mut retired);
                     inner.advance_by(&self.translated_words, done_words);
@@ -3080,6 +3110,24 @@ fn translate(mut list: This, words: &[u64], abandoned: &AtomicBool, retired: &mu
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
+        }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if packed::is_setter(op) {
+            // Disabled when recording observed streams. Even if a chunk
+            // has no host or was abandoned, retire the original word cost
+            // of precisely the command(s) that were consumed.
+            let mut saved = packed::saving(op);
+            if !skip {
+                super::with_back_state(back_mut(&mut list), |host, s| {
+                    let start = words.len() - stream.0.len() - w.len() - 1;
+                    saved = packed::run(s, &words[start..], &mut stream, &mut calls);
+                    if direct && let Some(command) = terminal::take(&mut stream, &mut calls, retired) {
+                        command.issue(host, s, &mut counts);
+                    }
+                });
+            }
+            retired.saved(saved);
+            continue;
         }
         // An observed span contains setters only. Direct issue of a final
         // draw or dispatch is restricted to unobserved chunks above.
@@ -4711,6 +4759,12 @@ mod chunk_tests {
     fn state_batches_preserve_order_and_stop_at_commands_and_abandonment_checks() {
         let mut f = Front::default();
         f.begin(0, std::ptr::null());
+        // This fixture feeds the ordinary setter parser directly. The
+        // packed differential exercises both formats in the same process.
+        #[cfg(all(windows, feature = "replay"))]
+        {
+            f.packed = false;
+        }
         // Payload words may look like opcodes. A run cannot include any
         // part of the next non-binding command, even a zero-length one.
         f.put(TABLE, &[2, 100, 4]);

@@ -44,12 +44,41 @@ pub(super) const fn costly(op: u64) -> bool {
 /// stack. Commands in this class are always plain, never state_bind runs.
 /// Even 384 / 4 of the shortest such calls fit in a byte.
 #[derive(Default)]
-pub(super) struct Meter(Option<u8>);
+pub(super) struct Meter {
+    costly: Option<u8>,
+    // Local only. The logical width of the chunk cannot reach CHUNK
+    // without flushing, except for its single last (possibly wide) op.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    saved: u16,
+}
 
 impl Meter {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[inline(always)]
+    pub(super) fn saved(&mut self, words: u16) {
+        self.saved += words;
+    }
+
+    #[inline(always)]
+    pub(super) fn words(&self, physical: usize) -> usize {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let physical = physical + usize::from(self.saved);
+        physical
+    }
+
+    #[inline]
+    pub(super) fn finish_words(&mut self, physical: usize) -> u64 {
+        let words = self.words(physical);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            self.saved = 0;
+        }
+        words as u64
+    }
+
     #[inline(always)]
     pub(super) fn note(&mut self, op: u64) -> u8 {
-        if costly(op) && let Some(n) = &mut self.0 {
+        if costly(op) && let Some(n) = &mut self.costly {
             *n = n.saturating_add(1);
             return *n;
         }
@@ -84,7 +113,11 @@ impl Pending {
 
     #[inline]
     pub(super) fn meter(&self) -> Meter {
-        Meter(self.0.as_ref().map(|_| 0))
+        Meter {
+            costly: self.0.as_ref().map(|_| 0),
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            saved: 0,
+        }
     }
 
     #[inline]
@@ -110,7 +143,7 @@ impl Pending {
 
     #[inline]
     fn update(&self, meter: &mut Meter, apply: fn(u32, u32) -> Option<u32>) {
-        if let (Some(value), Some(n)) = (&self.0, &mut meter.0)
+        if let (Some(value), Some(n)) = (&self.0, &mut meter.costly)
             && *n != 0
         {
             let delta = u32::from(std::mem::take(n));

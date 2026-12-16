@@ -71,7 +71,7 @@ impl Op {
 }
 
 /// Monomorphized to State in production and a typed event log in tests.
-trait Setters {
+pub(super) trait Setters {
     fn original(&mut self, op: u64, args: &[u64]);
     fn view(&mut self, compute: bool, slot: u32, address: u64, size: u64);
     fn table(&mut self, compute: bool, slot: u32, handle: u64, layout: Option<u64>);
@@ -374,6 +374,9 @@ pub(super) fn frame() {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(super) use tests::Log;
+
 #[cfg(test)]
 mod tests {
     use super::super::{BARRIER, CLOSE, HEAPS, RESET, UPLOAD};
@@ -391,8 +394,8 @@ mod tests {
         Skip(u64),
     }
 
-    #[derive(Default)]
-    struct Log(Vec<Event>);
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(in crate::list::thin) struct Log(Vec<Event>);
 
     impl Setters for Log {
         fn original(&mut self, op: u64, w: &[u64]) {

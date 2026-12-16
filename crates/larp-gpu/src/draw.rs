@@ -43,6 +43,7 @@ type Lookup<T> = Result<Option<T>, UploadUnavailable>;
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 enum Root {
     #[default]
     None,
@@ -5244,6 +5245,22 @@ impl State {
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
+    }
+
+    /// Compare logical arguments, including the difference between a bare
+    /// table and a transient refill. Ignore unused capacity of pooled lists.
+    #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) fn assert_recorded_arguments(&self, expected: &Self, stencil: u32) {
+        assert_eq!(self.graphics, expected.graphics);
+        assert_eq!(self.compute, expected.compute);
+        assert_eq!(self.stencil, Some(stencil));
+        for (actual, wanted) in self.table_slots.iter().zip(&expected.table_slots) {
+            let used = |slots: &[SlotTable]| {
+                slots.iter().enumerate().filter(|(_, slot)| slot.used)
+                    .map(|(i, slot)| (i, slot.table, slot.described)).collect::<Vec<_>>()
+            };
+            assert_eq!(used(actual), used(wanted));
+        }
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
