@@ -17,6 +17,17 @@
 #include <string_view>
 #include "oracle.hpp"
 #include "fragments.hpp"
+#ifdef GRID_GROUPED
+#ifdef GRID_ATTRIBUTES
+#error GRID_GROUPED requires the additive coverage PS
+#endif
+#include "grouped.hpp"
+using GridInput = grid::GroupCase;
+constexpr grid::U rootWords = 32;
+#else
+using GridInput = grid::Sample;
+constexpr grid::U rootWords = 8;
+#endif
 #ifdef GRID_ATTRIBUTES
 #include "attribute0.hpp"
 #include "attribute1.hpp"
@@ -42,7 +53,11 @@ static const D3D12_SHADER_BYTECODE probes[] = {
 constexpr bool attributes = false;
 constexpr const char* digests[] = {
     "a8c7ee53a30bfda6b5b0d163c225360e743418b1c46d3e22ecc921eafddf562e",
+#ifdef GRID_GROUPED
+    groupedDigest
+#else
     "176c29840a7188561c76231f355597cee6d210bf811eb98175a196de4e9afd8c"
+#endif
 };
 static const D3D12_SHADER_BYTECODE probes[] = {
     {count_pixel, sizeof(count_pixel)}, {count_pixel, sizeof(count_pixel)}
@@ -195,7 +210,7 @@ class Device {
         D3D12_ROOT_PARAMETER1 params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
-        params[0].Constants = {0, 0, 8};
+        params[0].Constants = {0, 0, rootWords};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
         params[1].DescriptorTable = {3, ranges};
@@ -336,7 +351,7 @@ class Device {
         device->CreateShaderResourceView(nullptr, &unused, handle);
     }
 
-    void record(U arm) {
+    void record(U arm, [[maybe_unused]] const GridInput& sample) {
         const auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
         const float clear[4]{};
         list->ClearRenderTargetView(rtv, clear, 0, nullptr);
@@ -348,7 +363,11 @@ class Device {
             list->SetGraphicsRootUnorderedAccessView(2, fragments->GetGPUVirtualAddress());
         }
         list->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, arm);
+#ifdef GRID_GROUPED
+        groupedDispatch(list.Get(), arm, sample);
+#else
         list->DispatchMesh(groups, 1, 1);
+#endif
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, arm);
         if constexpr (attributes) {
             transition(fragments.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -395,7 +414,12 @@ class Device {
         }
     }
 
-    void check(const Sample& sample) {
+    void check(const GridInput& sample) {
+#ifdef GRID_GROUPED
+        const U launched = sample.rows * groups;
+#else
+        constexpr U launched = groups;
+#endif
         const D3D12_RANGE span{0, statsBase + sizeof(Stats) * arms}, empty{};
         void* map = nullptr;
         ok(readback->Map(0, &span, &map), "readback map");
@@ -410,7 +434,7 @@ class Device {
                       << " ms_invocations=" << countsNow.MSInvocations
                       << " ms_primitives=" << countsNow.MSPrimitives
                       << " ps_invocations=" << countsNow.PSInvocations << "\n";
-            require(countsNow.MSInvocations == groups * 128 &&
+            require(countsNow.MSInvocations == launched * 128 &&
                     countsNow.MSPrimitives == sample.triangles && countsNow.PSInvocations > 0,
                     "unexpected pipeline statistics");
             for (U i = 0; i < pixels; ++i) {
@@ -465,7 +489,7 @@ public:
         }
     }
 
-    void run(const Sample& sample) {
+    void run(const GridInput& sample) {
         ok(allocator->Reset(), "allocator reset");
         ok(list->Reset(allocator.Get(), nullptr), "list reset");
         Inputs keep;
@@ -473,7 +497,9 @@ public:
         ID3D12DescriptorHeap* heaps[] = {visible.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootSignature(root.Get());
+#ifndef GRID_GROUPED
         list->SetGraphicsRoot32BitConstants(0, 8, sample.b0.data(), 0);
+#endif
         auto table = visible->GetGPUDescriptorHandleForHeapStart();
         table.ptr += UINT64(step) * rootView;
         list->SetGraphicsRootDescriptorTable(1, table);
@@ -481,7 +507,7 @@ public:
         const D3D12_RECT scissor{0, 0, LONG(side), LONG(side)};
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &scissor);
-        for (U arm = 0; arm < arms; ++arm) record(arm ^ (sample.index & 1));
+        for (U arm = 0; arm < arms; ++arm) record(arm ^ (sample.index & 1), sample);
         list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
                                0, arms, readback.Get(), statsBase);
         ok(list->Close(), "close");
@@ -518,6 +544,17 @@ int wmain(int argc, wchar_t** argv) try {
     for (const auto& probe : probes)
         std::cout << "pixel_sha256=" << sha(static_cast<const unsigned char*>(probe.pShaderBytecode),
             ULONG(probe.BytecodeLength)) << "\n";
+#ifdef GRID_GROUPED
+    const auto trials = groupedCases(samples, sha);
+    if (gpu) {
+        Device runner(modules);
+        for (const auto& sample : trials) runner.run(sample);
+    }
+    std::cout << "pass grouped mode=" << (gpu ? "device" : "cpu") << " cases=" << trials.size()
+              << " groups_per_arm=672 triangles_per_arm=43587 nondegenerate_per_arm=43533"
+              << " gpu_arms=" << (gpu ? arms : 0) << " pixels_checked="
+              << (gpu ? arms * trials.size() * pixels : 0) << "\n";
+#else
     if (gpu) {
         Device runner(modules);
         for (const auto& sample : samples) runner.run(sample);
@@ -526,6 +563,7 @@ int wmain(int argc, wchar_t** argv) try {
               << " groups_per_arm=" << cases * groups << " triangles_per_arm=" << total
               << " nondegenerate_per_arm=" << active << " gpu_arms=" << (gpu ? arms : 0)
               << " pixels_checked=" << (gpu ? arms * cases * pixels : 0) << "\n";
+#endif
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "mesh grid failed: " << error.what() << "\n";
