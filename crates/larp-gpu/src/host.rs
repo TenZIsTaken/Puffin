@@ -2713,6 +2713,8 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) texture_marks: crate::draw::texture_reads::Writes,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
@@ -8421,6 +8423,8 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                texture_marks: Default::default(),
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
                 pipelines: Mutex::default(),
@@ -13413,6 +13417,10 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if write {
+            self.texture_marks.touch(copy.texture.as_raw() as usize);
+        }
         if write && twin_versioning() {
             // Preserve synchronized depth/twin pairs of unrelated resources;
             // only invalidate pairs that reference the written texture itself.
@@ -13529,6 +13537,10 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if written {
+            self.texture_marks.touch(copy.texture.as_raw() as usize);
+        }
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());

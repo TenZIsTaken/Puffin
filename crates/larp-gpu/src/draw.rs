@@ -456,6 +456,10 @@ pub(crate) fn promoted_srv_report(frames: f64) {
         promoted_program::report(take(frames, |shard| &shard.projection));
     }
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if texture_reads::enabled() {
+        texture_reads::report(take(frames, |shard| &shard.texture_reads));
+    }
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     if crate::descriptor::stage::shared_srv::enabled() {
         shared_srv::report();
     }
@@ -2413,6 +2417,8 @@ struct Seen {
     read: Bits,
     write: Bits,
     texture: Bits,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    readers: texture_reads::Readers,
     /// Buffer views of a copy whose card buffer is the layer's, held by the
     /// list: ready for a read, for any use (the fed heap's, whose shader
     /// writes stay in it).
@@ -2467,6 +2473,8 @@ impl Seen {
 
     /// Every made-readable bit, at another host list or serial.
     fn empty_list_bits(&mut self) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.readers.clear();
         self.read.clear();
         self.write.clear();
         self.texture.clear();
@@ -2491,15 +2499,27 @@ impl Seen {
             self.refresh = list.refresh_key().1;
             self.textures = list.texture_writes();
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if texture_reads::enabled() {
+            self.readers.begin(crate::frame::current());
+        }
     }
 
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
-    fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+    fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool, _read: bool) -> Option<Lasts> {
         if texture {
             (kind == ResourceType::Srv && {
                 self.textures_now(list);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                // Unread entries must not advance GPU work, flush a barrier
+                // or settle a read still owed on a later use.
+                if self.readers.active() && _read && !self.texture.test(n)
+                    && self.named.test(n) && self.readers.restore(list, n)
+                {
+                    self.texture.set(n);
+                }
                 self.texture.test(n)
             })
             .then_some(Lasts::Textures)
@@ -2522,7 +2542,7 @@ impl Seen {
     }
 
     /// Slot `n`'s view was made readable in `list`, `steady` so.
-    fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady) {
+    fn made_ready(&mut self, list: &HostList, n: usize, steady: Steady, _taken: &crate::descriptor::stage::Taken) {
         match steady {
             Steady::Held { writes } => {
                 self.owned_read.set(n);
@@ -2544,6 +2564,8 @@ impl Seen {
             Steady::Texture => {
                 self.textures_now(list);
                 self.texture.set(n);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                self.readers.remember(list, n, _taken);
             }
         }
     }
@@ -2889,6 +2911,8 @@ struct DrawCounterShard {
     more: [AtomicU64; 16],
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     projection: [AtomicU64; 8],
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    texture_reads: [AtomicU64; 4],
     #[cfg(feature = "diagnostics")]
     failures: [[AtomicU64; 4]; 2],
 }
@@ -2903,6 +2927,8 @@ impl DrawCounterShard {
             more: [const { AtomicU64::new(0) }; 16],
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             projection: [const { AtomicU64::new(0) }; 8],
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            texture_reads: [const { AtomicU64::new(0) }; 4],
             #[cfg(feature = "diagnostics")]
             failures: [const { [const { AtomicU64::new(0) }; 4] }; 2],
         }
@@ -4037,6 +4063,8 @@ macro_rules! once {
 pub(crate) mod bind_program;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod promoted_program;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod texture_reads;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod shared_srv;
 
@@ -8860,7 +8888,7 @@ impl State {
             && let Some(q) = stage::quick(&r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
-            && self.seen.ready(list, n, kind, q.texture).is_some()
+            && self.seen.ready(list, n, kind, q.texture, true).is_some()
         {
             let actual = host.slot_shape(q.index);
             if actual == base_shape {
@@ -8895,12 +8923,12 @@ impl State {
                     let why = taken.why();
                     #[cfg(not(feature = "diagnostics"))]
                     let why = 0u8;
-                    if n.and_then(|n| self.seen.ready(list, n, kind, texture)).is_none()
+                    if n.and_then(|n| self.seen.ready(list, n, kind, texture, true)).is_none()
                         && let Some(steady) = readable(list, kind, taken.view(), Some(&taken)).ok()?
                         && let Some(n) = n
                         && why == 0
                     {
-                        self.seen.made_ready(list, n, steady);
+                        self.seen.made_ready(list, n, steady, &taken);
                     }
                     let actual = host.slot_shape(index);
                     if actual == base_shape {
@@ -10063,7 +10091,7 @@ impl State {
             && let Some(n) = stage::numbered(word)
         {
             if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture, true)
             {
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, &r, !q.texture);
@@ -10075,7 +10103,7 @@ impl State {
             {
                 return Ok(match readable(list, kind, taken.view(), Some(&taken))? {
                     Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
+                        self.seen.made_ready(list, n, steady, &taken);
                         Some(steady.lasts())
                     }
                     _ => None,
@@ -10321,7 +10349,7 @@ impl State {
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
+            let ready = self.seen.ready(list, n, kind, q.texture, read);
             if ready.is_some() || !read {
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
@@ -10381,14 +10409,14 @@ impl State {
                     debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture, read));
                     if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken)).ok()?
                         && let Some(n) = n
                         && why == 0
                     {
-                        self.seen.made_ready(list, n, steady);
-                        ready = self.seen.ready(list, n, kind, texture);
+                        self.seen.made_ready(list, n, steady, &taken);
+                        ready = self.seen.ready(list, n, kind, texture, read);
                     }
                     count(staged_kind);
                     as_constants();
