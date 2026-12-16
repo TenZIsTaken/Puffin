@@ -27,6 +27,11 @@ fn until(label: &str, seconds: u64, mut done: impl FnMut() -> bool) {
 #[test]
 #[ignore = "run alone with --exact, D3D12, private LARP_TEST_PSO_CACHE and a new LARP_TEST_PSO_OUTPUT"]
 fn exact_in_world_compilation() {
+    let out = setup();
+    run_known(out);
+}
+
+fn setup() -> PathBuf {
     assert!(
         env::args_os().any(|a| a == "--exact"),
         "run this test by exact name in a fresh process"
@@ -65,7 +70,10 @@ fn exact_in_world_compilation() {
     crate::shader_replace::open().unwrap();
     crate::shader_cache::prepare_host_for_cache().unwrap();
     assert!(!crate::shader_cache::offline_warp());
+    out
+}
 
+fn run_known(out: PathBuf) {
     let drawn = created::drawn();
     let mut ids = HashSet::new();
     let mut stages = HashSet::new();
@@ -204,4 +212,79 @@ fn exact_in_world_compilation() {
     blobs::end();
     assert_eq!(make::BUSY.load(Ordering::Relaxed), 0);
     assert!(make::QUEUE.lock().unwrap().hint_budget.is_some());
+}
+
+#[test]
+#[ignore = "isolated D3D12, fresh private PSO output, Optimized flags and LARP_TEST_PSO_TIGHT=1"]
+fn cold_mask_does_not_require_speculative_residency() {
+    let _out = setup();
+    assert!(make::companions::enabled() && super::early());
+    assert_eq!(env::var("LARP_TEST_PSO_TIGHT").as_deref(), Ok("1"));
+    assert_eq!(make::hints::sample(), make::hints::Grant::Tight);
+    let drawn = created::drawn();
+    let r = created::list()
+        .into_iter()
+        .find(|r| {
+            r.shaders.len() == 2
+                && r.shaders.iter().any(|(s, _)| *s == "pixel")
+                && r.shaders
+                    .iter()
+                    .any(|(s, _)| matches!(*s, "vertex" | "mesh"))
+                && r.graphics().is_some_and(|g| g.is_depth_tested_geometry())
+                && !drawn.contains(&r.key())
+                && !drawn.contains(&make::quad_key(&r.key()))
+                && !make::prior_quads().contains(&r.key())
+        })
+        .expect("need one genuinely undrawn depth base");
+    let mut containers =
+        created::selected_containers(&r.shaders.iter().map(|(_, h)| h.as_str()).collect());
+    let shaders = r
+        .shaders
+        .iter()
+        .map(|(stage, hash)| containers.get_mut(hash).unwrap().resolve(stage))
+        .collect();
+    let p = make::shared(make::Pending::new(shaders, r.graphics()));
+    assert_eq!(p.key(), r.key());
+    static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+    make::feed_watchdog_at(std::ptr::addr_of!(HEARTBEAT) as usize);
+    assert!(make::waits_for_all() && make::workers());
+    until("early bind admitted", 5, || {
+        super::bind(&p);
+        p.hint.get().is_some()
+    });
+    assert_eq!(p.hint.get().unwrap().source, "bind");
+    assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    until("base publication", 90, || make::peek(&p).is_some());
+    assert!(make::ready(&p).is_some());
+    let key = make::quad_key(p.key());
+    let pending = || {
+        make::SHARED
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get(&key)
+            .cloned()
+    };
+    until("disk warm completed", 90, || {
+        pending().is_some_and(|q| q.warmed.load(Ordering::Relaxed)) && make::waiting() == 0
+    });
+    let q = pending().unwrap();
+    assert_eq!(q.preload_tier(), make::TIER_PRIME);
+    assert!(q.made.get().is_none() && q.hint.get().is_none());
+    assert_eq!(q.asked.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(q.queue_state.load(Ordering::Relaxed), make::NOT_QUEUED);
+    assert_eq!(super::SEEN.lock().unwrap().events.len(), 1);
+    blobs::drain_history(2).unwrap();
+    assert_eq!(blobs::LOADED.load(Ordering::Relaxed), 0);
+    let slot = std::sync::OnceLock::new();
+    let demanded = make::quad(&p, &slot, false).unwrap();
+    assert!(Arc::ptr_eq(demanded, &q));
+    let a = make::ready(demanded).expect("expected strict mask PSO");
+    assert!(std::ptr::eq(a, make::ready(demanded).unwrap()));
+    assert_eq!(super::SEEN.lock().unwrap().events.len(), 2);
+    until("drain", 30, || make::waiting() == 0);
+    blobs::drain_history(3).unwrap();
+    assert_eq!(blobs::LOADED.load(Ordering::Relaxed), 1);
+    blobs::end();
 }

@@ -57,7 +57,10 @@ pub(super) fn trace_hints() -> bool {
     hints::trace()
 }
 mod hints;
+mod mask_preload;
 pub(super) mod lookahead;
+pub(super) mod lead;
+mod companions;
 pub(super) use hints::hint;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -72,6 +75,8 @@ const TIER_NO_DEPTH_OTHER: u8 = 3;
 const TIER_PREDICTED: u8 = 4;
 /// Bounded Mac follow-up batch, including quad variants in drawn-only mode.
 const TIER_METAL_PREDICTED: u8 = 5;
+// Live cache warming never grants speculative residency.
+const TIER_PRIME: u8 = 6;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -383,7 +388,7 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     owner: AtomicU64,
-    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_METAL_PREDICTED`]).
+    /// Preload tier ([`TIER_NONE`]..=[`TIER_PRIME`]).
     preload_tier: AtomicU8,
     /// Most permutations warm the disk cache without ever being bound.
     /// Allocate the full host state only when publishing a retained PSO.
@@ -397,6 +402,8 @@ pub(crate) struct Pending {
     /// actual use in `asked` or in the disk histories. Rare, so keep timing
     /// details out of the tens of thousands of unrequested permutations.
     hint: OnceLock<Box<hints::Hint>>,
+    // One compact slot index. Only active, cold pipelines allocate timing data.
+    lead: lead::Track,
     make_us: AtomicU32,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
@@ -453,6 +460,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             hint: OnceLock::new(),
+            lead: Default::default(),
             make_us: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -477,6 +485,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             hint: OnceLock::new(),
+            lead: Default::default(),
             make_us: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -502,6 +511,9 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
+        if tier == TIER_PRIME {
+            return false;
+        }
         if tier == TIER_PREDICTED {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
@@ -544,7 +556,9 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let began = hints::trace().then(Instant::now);
+        let prime = companions::running(self);
+        let timing = lead::measure(self);
+        let began = (timing.is_some() || hints::trace()).then(Instant::now);
         let host = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
                 tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
@@ -630,6 +644,9 @@ impl Pending {
                 made
             },
         );
+        if let Some(charge) = &prime {
+            charge.completed(warmed.as_ref().map(Option::is_some));
+        }
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
@@ -641,6 +658,10 @@ impl Pending {
             notify_done();
             return;
         };
+        if made.is_none() && self.abandon_failed_prediction() {
+            notify_done();
+            return;
+        }
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || !self.release_if_unasked();
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -661,6 +682,9 @@ impl Pending {
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if let Some(began) = began {
                 self.make_us.store(u32::try_from(began.elapsed().as_micros()).unwrap_or(u32::MAX), Ordering::Relaxed);
+            }
+            if let Some(timing) = timing {
+                timing.publish(self);
             }
             let _ = self.made.set(made.map(Box::new));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
@@ -713,7 +737,9 @@ impl Pending {
         // OnceLock leaves an interrupted translation uninitialized. Publish
         // a terminal result for this PSO only. Preserve any existing answer.
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
-            let _ = self.made.set(None);
+            if !self.abandon_failed_prediction() {
+                let _ = self.made.set(None);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
             notify_done();
             #[cfg(feature = "diagnostics")]
@@ -730,7 +756,7 @@ impl Pending {
                 key = %self.key,
                 shaders = ?self.shaders,
                 panic = message,
-                "host pipeline: compilation panicked, marking this pipeline failed"
+                "host pipeline: compilation panicked"
             );
         }
     }
@@ -745,6 +771,25 @@ impl Pending {
     /// see NOT_QUEUED and requeue it under this same lock.
     fn release_if_unasked(&self) -> bool {
         self.release_unasked(true)
+    }
+
+    // A transient failure during speculation must not poison the real
+    // request. The queue lock orders this reset against start(REQUESTED).
+    fn abandon_failed_prediction(&self) -> bool {
+        let speculative = (self.hint.get().is_some() && (hints::adaptive() || lookahead::early()))
+            || (self.base.is_some() && matches!(self.preload_tier(), TIER_PRIME | TIER_PREDICTED));
+        if !speculative || self.made.get().is_some() {
+            return false;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
+        if let Some(h) = self.hint.get() {
+            h.failed.store(true, Ordering::Relaxed);
+        }
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
     }
 
     fn release_unasked(&self, warmed: bool) -> bool {
@@ -1003,7 +1048,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     metal_preload::hit(p.base.is_some());
                 }
                 if made.is_some() {
+                    lead::demand(p, frame, None);
                     lookahead::first_use(p, frame, None);
+                    companions::used(p);
                 }
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
@@ -1019,6 +1066,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     let first = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    let arrival = (first && lead::enabled()).then(Instant::now);
     if first {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
@@ -1030,7 +1078,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    let started = (first && (hints::trace() || lookahead::tracking())).then(Instant::now);
+    let started = (first && (arrival.is_some() || hints::trace() || lookahead::tracking()
+        || companions::enabled())).then(Instant::now);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -1051,7 +1100,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let result = p.made.get();
     if let Some(started) = started {
         if matches!(result, Some(Some(_))) {
-            lookahead::first_use(p, frame, Some(started.elapsed()));
+            let elapsed = started.elapsed();
+            lead::demand(p, frame, Some((arrival.unwrap_or(started), elapsed)));
+            lookahead::first_use(p, frame, Some(elapsed));
+            companions::used(p);
         }
         if hints::trace() {
             hints::report(p, frame, started, false);
@@ -1819,6 +1871,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if lookahead::enabled() {
+        lead::created(&p);
         lookahead::streamed(&p);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
@@ -1860,16 +1913,29 @@ fn select_lazy(
     history: Option<(&HashSet<String>, &HashSet<String>)>,
     siblings: &HashSet<String>,
     predict_cuts: bool,
-) {
+    predict_masks: bool,
+) -> mask_preload::Plan {
     let mut cuts = 0;
     let mut scan = super::created::KeyScan::default();
+    let mut masks = mask_preload::Scan::default();
+    let mut ordinal = 0;
     list.retain(|record| {
+        let index = ordinal;
+        ordinal += 1;
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
             return false;
         }
         if history.is_some() || !siblings.is_empty() {
             let key = scan.key(record);
-            if siblings.contains(&key) || history.is_some_and(|(drawn, quads)| drawn_history(&key, drawn, quads).0) {
+            if let Some((drawn, quads)) = history
+                && let (true, masked) = drawn_history(&key, drawn, quads)
+            {
+                if predict_masks && let Some(g) = record.graphics() {
+                    masks.observe(index, key, masked, g.describe());
+                }
+                return true;
+            }
+            if siblings.contains(&key) {
                 return true;
             }
         }
@@ -1882,6 +1948,7 @@ fn select_lazy(
         }
         false
     });
+    masks.finish()
 }
 
 /// Queues the pipelines the list of earlier runs names
@@ -1899,8 +1966,8 @@ fn select_lazy(
 /// which pipelines fade is said only at the draw, but a creation
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do. Lazy replay uses exact mask history. Optional predictions
-/// add only bounded base keys before loading any shader containers.
+/// creations do. Lazy replay uses exact mask history. Optional mask
+/// predictions reuse only the bases that exact history already selected.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
@@ -1937,6 +2004,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         // Filter before resolving shaders so unused permutations retain
         // neither a container nor a shared Pending for the entire session.
         let mut extra = metal_preload::Plan::default();
+        let mut masks = mask_preload::Plan::default();
         let mut containers = if lazy {
             // The Mac ranker admits a separate bounded batch. Preserve the
             // explicit cut and sibling experiments without double admission.
@@ -1944,7 +2012,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 extra = metal_preload::filter(&mut list, drawn_keys, with_variant);
             } else {
                 let history = replay_drawn.then_some((drawn_keys, with_variant));
-                select_lazy(&mut list, history, &siblings, predict && plan.cuts);
+                let predict_masks = replay_drawn && mask_preload::enabled(drawn_keys, with_variant);
+                masks = select_lazy(&mut list, history, &siblings, predict && plan.cuts, predict_masks);
             }
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
@@ -2029,12 +2098,16 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         if lazy {
             for p in resolved {
                 let (known, variant) = drawn_history(p.key(), drawn_keys, with_variant);
+                if known && !variant {
+                    masks.resolved(&p);
+                }
                 if known || predict {
                     enqueue(p, variant);
                 }
             }
             drop(containers);
             extra.run();
+            masks.run();
         } else if with_variant.is_empty() {
             resolved.for_each(|p| enqueue(p, false));
         } else {
@@ -3151,12 +3224,14 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
             queue.done(worker);
             drop(queue);
             let now = Instant::now();
-            let grant = hints::Grant::for_sample(
-                avail_memory_headroom(), crate::cardmem::fresh_figures(), crate::cardmem::pressure_level(),
-            );
+            let grant = hints::sample();
+            let prime = companions::next(now, grant);
             queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(budget) = &mut queue.hint_budget {
                 budget.finish_sample(now, grant);
+            }
+            if let Some(p) = prime {
+                companions::admit(&mut queue, &p, Instant::now());
             }
             continue;
         }
@@ -4494,7 +4569,7 @@ mod tests {
         let uncached = start.elapsed();
         assert!(!expected.is_empty());
         let start = Instant::now();
-        select_lazy(&mut list, Some((&drawn, &quads)), &HashSet::new(), false);
+        select_lazy(&mut list, Some((&drawn, &quads)), &HashSet::new(), false, false);
         let scanned = start.elapsed();
         assert!(list.iter().map(created::Listed::key).eq(expected.iter().cloned()));
         let masks = expected.iter().filter(|key| drawn_history(key, &drawn, &quads).1).count();
@@ -4513,16 +4588,16 @@ mod tests {
         let records = || vec![replay_record(&material), replay_record(&base)];
         let empty = HashSet::new();
         let mut list = records();
-        select_lazy(&mut list, None, &empty, false);
+        select_lazy(&mut list, None, &empty, false, false);
         assert!(list.is_empty());
         let mut list = records();
-        select_lazy(&mut list, None, &empty, true);
+        select_lazy(&mut list, None, &empty, true, false);
         assert_eq!(list.len(), 1);
         let live = Pending::new(vec![mesh.clone()], Some(Arc::new(GraphicsState::default())));
         assert_eq!(list[0].key(), live.key());
         let mut list = records();
         let drawn = HashSet::from([list[0].key()]);
-        select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
+        select_lazy(&mut list, Some((&drawn, &empty)), &empty, true, false);
         assert_eq!(list.len(), 2);
     }
 

@@ -3,6 +3,9 @@
 
 use super::{Arc, Duration, HINTED, Instant, Mutex, OnceLock, Ordering, Pending, QUEUE, Queue, REQUESTED, WORKER_POOL, Work};
 
+mod adaptive;
+pub(super) use adaptive::{Outcome, adaptive, sample, samples};
+
 // An abandoned recording or a zero-count indirect command might never
 // reach ready(). Bound additional retention across all hint sources.
 // Reclaim credits only at admission, keeping the hot draw path unchanged.
@@ -13,15 +16,27 @@ const RECORDED_ONLY: usize = 4;
 const RECORDED_MARGIN: u64 = 128 << 20;
 const MIN_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_AGE: Duration = Duration::from_millis(250);
+const TIGHT_QUAD_TICKETS: u8 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Grant {
     Closed,
+    Denied(Outcome),
+    Tight,
     Recorded,
     Full,
 }
 
 impl Grant {
+    fn credits(self) -> usize {
+        match self {
+            Self::Closed | Self::Denied(_) => 0,
+            Self::Tight => 1,
+            Self::Recorded => RECORDED_ONLY,
+            Self::Full => PER_SAMPLE,
+        }
+    }
+
     pub(super) fn for_sample(
         memory: Option<(u64, u64)>,
         card: Option<crate::cardmem::Figures>,
@@ -52,6 +67,8 @@ impl Grant {
 /// phase transition: WAITING must never depend on a future memory sample.
 pub(super) struct Budget {
     slots: usize,
+    adaptive: bool,
+    tight_quads_left: u8,
     sample: Option<Instant>,
     grant: Grant,
     remaining: usize,
@@ -61,11 +78,17 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn install(queue: &mut Queue, slots: usize) {
+        Self::install_mode(queue, slots, adaptive());
+    }
+
+    fn install_mode(queue: &mut Queue, slots: usize, adaptive: bool) {
         let provisioned = slots > 1
             && queue.hinted.try_reserve_exact(UNCONFIRMED_LIMIT).is_ok()
             && queue.unconfirmed.try_reserve_exact(UNCONFIRMED_LIMIT).is_ok();
         queue.hint_budget = Some(Self {
             slots: if provisioned { slots } else { 0 },
+            adaptive,
+            tight_quads_left: TIGHT_QUAD_TICKETS,
             sample: None,
             grant: Grant::Closed,
             remaining: 0,
@@ -88,6 +111,10 @@ impl Budget {
         self.refresh && !self.sampling
     }
 
+    fn max_age(&self) -> Duration {
+        if self.adaptive { adaptive::MAX_AGE } else { MAX_AGE }
+    }
+
     // A quiet interval is often followed by the first draw in a new area.
     // Refresh ahead of expiry on one idle worker, otherwise the first hint
     // after every such interval would only wake a sampler and be lost.
@@ -96,10 +123,10 @@ impl Budget {
             return None;
         }
         if self.sampling {
-            return Some(MAX_AGE);
+            return Some(if self.adaptive { MIN_INTERVAL } else { MAX_AGE });
         }
         let at = self.sample?;
-        let interval = if self.remaining == 0 && self.grant != Grant::Closed {
+        let interval = if self.adaptive || (self.remaining == 0 && self.grant.credits() != 0) {
             MIN_INTERVAL
         } else {
             MAX_AGE - MIN_INTERVAL
@@ -125,72 +152,162 @@ impl Budget {
         if !self.refresh {
             self.sample = Some(at);
             self.grant = grant;
-            self.remaining = match grant {
-                Grant::Full => PER_SAMPLE,
-                Grant::Recorded => RECORDED_ONLY,
-                Grant::Closed => 0,
-            };
+            self.remaining = grant.credits();
         }
     }
 
-    fn take(&mut self, source: &str, now: Instant, wake: impl FnOnce()) -> bool {
-        let Some(at) = self.sample else { return false };
+    fn check(&mut self, source: &str, now: Instant, pressure: u32, wake: impl FnOnce()) -> Result<Grant, Outcome> {
+        if self.slots <= 1 {
+            return Err(Outcome::NoWorker);
+        }
+        let Some(at) = self.sample else { return Err(Outcome::Stale) };
         let age = now.saturating_duration_since(at);
-        let depleted = self.grant != Grant::Closed && self.remaining == 0;
-        if age >= MAX_AGE || (depleted && age >= MIN_INTERVAL) {
+        let depleted = self.grant.credits() != 0 && self.remaining == 0;
+        if age >= self.max_age() || (depleted && age >= MIN_INTERVAL) {
             self.invalidate();
             wake();
-            return false;
+            return Err(Outcome::Stale);
         }
-        if self.remaining == 0 || (self.grant == Grant::Recorded && source != "record") {
-            return false;
+        if pressure != 0 && (!self.adaptive || pressure > adaptive::SOFT_PRESSURE) {
+            return Err(Outcome::Pressure);
         }
+        if let Grant::Denied(why) = self.grant {
+            return Err(why);
+        }
+        if self.grant == Grant::Closed {
+            return Err(Outcome::Unavailable);
+        }
+        // If pressure rose after a healthy sample, never use the old
+        // larger quota. The next worker sample will set the new tier.
+        if pressure != 0 && self.grant != Grant::Tight {
+            return Err(Outcome::Pressure);
+        }
+        if self.remaining == 0 {
+            return Err(Outcome::Quota);
+        }
+        match (self.grant, source) {
+            (Grant::Recorded, "bind") if self.adaptive => Ok(Grant::Tight),
+            (Grant::Tight, "bind") | (_, "record") | (Grant::Full, _) => Ok(self.grant),
+            _ => Err(Outcome::Forecast),
+        }
+    }
+
+    fn consume(&mut self, now: Instant, wake: impl FnOnce()) {
         self.remaining -= 1;
-        if self.remaining == 0 && age >= MIN_INTERVAL {
+        if self.remaining == 0 && self.sample.is_some_and(|at| now.saturating_duration_since(at) >= MIN_INTERVAL) {
             self.invalidate();
             wake();
         }
+    }
+
+    // A disk warmup pays the same fresh memory credit as an imminent
+    // recording. Only the idle worker may spend one, with no retention.
+    pub(super) fn prime(&mut self, now: Instant, pressure: u32) -> bool {
+        if !self.adaptive || self.check("record", now, pressure, refresh).is_err() {
+            return false;
+        }
+        self.consume(now, refresh);
+        true
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, source: &str, now: Instant, mut wake: impl FnMut()) -> bool {
+        if self.check(source, now, 0, &mut wake).is_err() {
+            return false;
+        }
+        self.consume(now, wake);
         true
     }
 }
 
 fn forecast(source: &str) -> bool {
-    matches!(source, "stream" | "history")
+    matches!(source, "stream" | "history" | "related" | "bind")
 }
 
-pub(super) fn can_predict_quad() -> bool {
-    if super::recovering_preloads() || crate::cardmem::pressure_level() != 0 {
-        return false;
+pub(super) fn can_predict_quad() -> Result<(), Outcome> {
+    if super::recovering_preloads() {
+        return Err(Outcome::Startup);
     }
-    let Ok(mut queue) = QUEUE.try_lock() else { return false };
-    queue.hint_budget.as_ref().is_some_and(|b| {
-        b.remaining != 0 && b.sample.is_some_and(|at| at.elapsed() < MAX_AGE)
-    }) && room(&mut queue, "record")
+    let Ok(mut queue) = QUEUE.try_lock() else { return Err(Outcome::Busy) };
+    quad_ticket(&mut queue, Instant::now(), crate::cardmem::pressure_level(), super::waiting())
 }
 
-fn room(queue: &mut Queue, source: &'static str) -> bool {
-    let limited = queue.hint_budget.is_some() && forecast(source);
+// A new quad can outlive a failed admission because interning it is a
+// separate try-lock operation. Bound even races and failed attempts over
+// the lifetime of the pool. The real request still checks every guard.
+fn quad_ticket(queue: &mut Queue, now: Instant, pressure: u32, waiting: u64) -> Result<(), Outcome> {
+    let tight = allowance(queue, "record", super::NOT_QUEUED, now, pressure, waiting)?;
+    if tight {
+        let budget = queue.hint_budget.as_mut().unwrap();
+        if budget.tight_quads_left == 0 {
+            return Err(Outcome::Quad);
+        }
+        budget.tight_quads_left -= 1;
+    }
+    Ok(())
+}
+
+fn allowance(
+    queue: &mut Queue,
+    source: &'static str,
+    state: u8,
+    now: Instant,
+    pressure: u32,
+    waiting: u64,
+) -> Result<bool, Outcome> {
+    let budget = queue.hint_budget.as_mut().ok_or(Outcome::NoWorker)?;
+    let tight = budget.check(source, now, pressure, refresh)? == Grant::Tight;
+    if budget.adaptive && !queue.requested.is_empty() {
+        return Err(Outcome::Demand);
+    }
+    // WAITING includes work in the driver and inline claims. Under
+    // pressure only admit an idle start or retain this same warm-up.
+    // Enqueues share this lock. Real requests never take this path.
+    if tight && !alone(state, waiting) {
+        return Err(Outcome::Demand);
+    }
+    if !room(queue, source, tight) {
+        return Err(Outcome::Limit);
+    }
+    Ok(tight)
+}
+
+fn room(queue: &mut Queue, source: &'static str, tight: bool) -> bool {
+    // A live bind on a tight grant has its own one-item cap. Existing
+    // lower-confidence forecasts must not consume that opportunity.
+    let limited = !tight && queue.hint_budget.is_some() && forecast(source);
     let mut forecasts = 0;
+    let mut retained_tight = 0;
+    let mut bound = false;
     let threshold = if limited { FORECAST_LIMIT } else { UNCONFIRMED_LIMIT };
-    if queue.unconfirmed.len() >= threshold {
+    if tight || queue.unconfirmed.len() >= threshold {
         queue.unconfirmed.retain(|w| {
             let Some(p) = w.upgrade() else { return false };
             if p.asked.load(Ordering::Relaxed) != u64::MAX {
                 return false;
             }
-            if limited && p.hint.get().is_some_and(|h| forecast(h.source)) {
-                forecasts += 1;
+            if let Some(h) = p.hint.get() {
+                if h.failed.load(Ordering::Relaxed) {
+                    return false;
+                }
+                forecasts += usize::from(limited && forecast(h.source));
+                retained_tight += usize::from(h.tight);
+                bound |= h.source == "bind";
             }
             true
         });
     }
-    forecasts < FORECAST_LIMIT && queue.unconfirmed.len() < UNCONFIRMED_LIMIT
+    forecasts < FORECAST_LIMIT
+        && queue.unconfirmed.len() < UNCONFIRMED_LIMIT
+        && (!tight || (retained_tight < adaptive::TIGHT_LIMIT && (source != "bind" || !bound)))
 }
 
 pub(super) struct Hint {
+    pub(super) failed: std::sync::atomic::AtomicBool,
     pub(super) source: &'static str,
+    tight: bool,
     prior: u8,
-    at: Option<Instant>,
+    pub(super) at: Option<Instant>,
 }
 
 #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
@@ -209,15 +326,34 @@ pub(super) fn trace() -> bool {
 /// One caller can promote a preload or keep a warm-up in progress. Queue accounting is shared with real demand.
 #[inline]
 pub(in crate::pipeline) fn hint(p: &Arc<Pending>, source: &'static str) -> bool {
-    if p.made.get().is_some() || p.requested_or_hinted() {
-        return false;
-    }
-    if p.shaders.is_empty() || super::super::skipped_shader(&p.shaders).is_some() {
-        return false;
-    }
-    admit(p, source, &WORKER_POOL, &QUEUE, super::enqueue)
+    attempt(p, source).accepted()
 }
 
+#[inline]
+fn existing(p: &Pending) -> Option<Outcome> {
+    if let Some(result) = p.made.get() {
+        Some(if result.is_some() { Outcome::Ready } else { Outcome::Unsupported })
+    } else if p.asked.load(Ordering::Relaxed) != u64::MAX {
+        Some(Outcome::Requested)
+    } else if p.hint.get().is_some() {
+        Some(Outcome::Duplicate)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(super) fn attempt(p: &Arc<Pending>, source: &'static str) -> Outcome {
+    if let Some(reason) = existing(p) {
+        return reason;
+    }
+    if p.shaders.is_empty() || super::super::skipped_shader(&p.shaders).is_some() {
+        return Outcome::Unsupported;
+    }
+    request(p, source, &WORKER_POOL, &QUEUE, super::enqueue)
+}
+
+#[cfg(test)]
 fn admit(
     p: &Arc<Pending>,
     source: &'static str,
@@ -225,37 +361,72 @@ fn admit(
     queue: &Mutex<Queue>,
     enqueue: impl FnOnce(&mut Queue, &Arc<Pending>, u8),
 ) -> bool {
+    request(p, source, pool, queue, enqueue).accepted()
+}
+
+fn refresh() {
+    Work::Any.signal().notify_one();
+}
+
+fn request(
+    p: &Arc<Pending>,
+    source: &'static str,
+    pool: &OnceLock<bool>,
+    queue: &Mutex<Queue>,
+    enqueue: impl FnOnce(&mut Queue, &Arc<Pending>, u8),
+) -> Outcome {
     if pool.get() != Some(&true) {
-        return false;
+        return Outcome::NoPool;
     }
-    let tracing = trace();
-    let Ok(mut queue) = queue.try_lock() else { return false };
-    if p.made.get().is_some() || p.requested_or_hinted() || !room(&mut queue, source) {
-        return false;
+    let tracing = trace() || adaptive() || super::lead::enabled();
+    let Ok(mut queue) = queue.try_lock() else { return Outcome::Busy };
+    if let Some(reason) = existing(p) {
+        return reason;
     }
-    let priority = if let Some(budget) = &mut queue.hint_budget {
-        if super::recovering_preloads() || crate::cardmem::pressure_level() != 0
-            || !budget.take(source, Instant::now(), || Work::Any.signal().notify_one())
-        {
-            return false;
+    let now = (tracing || queue.hint_budget.is_some()).then(Instant::now);
+    let state = p.queue_state.load(Ordering::Relaxed);
+    let tight = if queue.hint_budget.is_some() {
+        if super::recovering_preloads() {
+            return Outcome::Startup;
         }
-        HINTED
+        match allowance(&mut queue, source, state, now.unwrap(), crate::cardmem::pressure_level(), super::waiting()) {
+            Ok(tight) => tight,
+            Err(reason) => return reason,
+        }
+    } else if room(&mut queue, source, false) {
+        false
     } else {
-        REQUESTED
+        return Outcome::Limit;
     };
     // This lock also guards release_if_unasked. Even an already running
     // warm-up must observe our intent to keep its result before releasing.
     let hint = Hint {
+        failed: Default::default(),
         source,
-        prior: p.queue_state.load(Ordering::Relaxed),
-        at: tracing.then(Instant::now),
+        tight,
+        prior: state,
+        at: if tracing { now } else { None },
     };
     if p.hint.set(Box::new(hint)).is_err() {
-        return false;
+        return Outcome::Duplicate;
     }
+    let priority = if let Some(budget) = &mut queue.hint_budget {
+        budget.consume(now.unwrap(), refresh);
+        HINTED
+    } else {
+        REQUESTED
+    };
     queue.unconfirmed.push(Arc::downgrade(p));
     enqueue(&mut queue, p, priority);
-    true
+    if tight { Outcome::AcceptedTight } else { Outcome::Accepted }
+}
+
+fn alone(state: u8, waiting: u64) -> bool {
+    match state {
+        super::NOT_QUEUED => waiting == 0,
+        super::QUEUED | super::MAKING => waiting == 1,
+        _ => false,
+    }
 }
 
 /// Exactly one line per hinted first use or unhinted first miss. A miss
@@ -263,7 +434,7 @@ fn admit(
 /// Producer time can overlap lead and wait, and is zero if still pending.
 pub(super) fn report(p: &Pending, frame: u64, started: Instant, ready: bool) {
     let wait_us = if ready { 0 } else { started.elapsed().as_micros() as u64 };
-    let hint = p.hint.get();
+    let hint = p.hint.get().filter(|h| !h.failed.load(Ordering::Relaxed));
     let lead_us = hint
         .and_then(|h| h.at)
         .map_or(0, |at| started.saturating_duration_since(at).as_micros() as u64);
@@ -294,7 +465,7 @@ mod tests {
 
     fn sampled(slots: usize) -> Queue {
         let mut q = Queue::new();
-        Budget::install(&mut q, slots);
+        Budget::install_mode(&mut q, slots, false);
         let budget = q.hint_budget.as_mut().unwrap();
         if budget.begin_sample() {
             budget.finish_sample(Instant::now(), Grant::Full);

@@ -1151,6 +1151,20 @@ pub(crate) fn record_lookahead() -> bool {
     make::lookahead::enabled()
 }
 
+/// # Safety
+/// The producer must retain a live interface through this call.
+pub(crate) unsafe fn hint_binding(this: This) {
+    if !make::lookahead::early() || this.is_null()
+        || unsafe { object::interface_table(this) } != FUNCTIONS.0.as_ptr()
+    {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.builder {
+        make::lookahead::bind(&p.host);
+    }
+}
+
 /// Best-effort preparation from the title's retained list arguments. This
 /// never binds a PSO, reports a draw or waits for compilation.
 ///
@@ -1171,9 +1185,12 @@ pub(crate) unsafe fn hint_recorded(this: This, mask: Option<u64>) {
     if let Some(mask) = mask
         && p.host.graphics.as_deref().is_some_and(|g| g.hint_quad_variant(mask))
         && make::lookahead::consider_quad(&p.host, p.quad.get().is_some())
-        && let Some(q) = make::quad(&p.host, &p.quad, true)
     {
-        make::lookahead::record(q);
+        if let Some(q) = make::quad(&p.host, &p.quad, true) {
+            make::lookahead::record(q);
+        } else {
+            make::lookahead::quad_busy(&p.host);
+        }
     }
 }
 

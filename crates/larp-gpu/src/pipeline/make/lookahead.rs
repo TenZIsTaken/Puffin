@@ -48,7 +48,20 @@ pub(in crate::pipeline) fn record(p: &Arc<Pending>) {
     if p.made.get().is_some() || (enabled() && !blocking(p)) {
         return;
     }
-    super::hint(p, "record");
+    super::lead::offer(p, "record");
+}
+
+pub(in crate::pipeline) fn early() -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    *EARLY.get_or_init(|| enabled() && windows_profile("LARP_PSO_EARLY"))
+}
+
+/// A retained title bind is earlier than the first nonempty draw. Never
+/// count a bind as a draw, and allow a rejected bind to retry on record.
+pub(in crate::pipeline) fn bind(p: &Arc<Pending>) {
+    if p.made.get().is_none() && !p.computes() && blocking(p) && !p.requested_or_hinted() {
+        super::lead::offer(p, "bind");
+    }
 }
 
 fn blocking_as(p: &Pending, variant: bool) -> bool {
@@ -65,7 +78,21 @@ fn blocking(p: &Pending) -> bool {
 // manufacture variants when their first-use path won't wait, or while
 // speculation is closed. Admission is rechecked under the actual queue lock.
 pub(in crate::pipeline) fn consider_quad(p: &Pending, existing: bool) -> bool {
-    !enabled() || (blocking_as(p, true) && (existing || super::hints::can_predict_quad()))
+    if !enabled() {
+        return true;
+    }
+    if !blocking_as(p, true) {
+        return false;
+    }
+    if !existing && let Err(reason) = super::hints::can_predict_quad() {
+        super::lead::quad_denied(p, reason);
+        return false;
+    }
+    true
+}
+
+pub(in crate::pipeline) fn quad_busy(p: &Pending) {
+    super::lead::quad_denied(p, super::hints::Outcome::Busy);
 }
 
 /// A title-created graphics state arriving outside creation batches is a
@@ -78,7 +105,7 @@ pub(super) fn streamed(p: &Arc<Pending>) {
         && p.preload_tier() != super::TIER_DRAWN
         && blocking(p)
     {
-        super::hint(p, "stream");
+        super::lead::offer(p, "stream");
     }
 }
 
@@ -261,6 +288,7 @@ struct Session {
     priority: usize,
     priority_ready: usize,
     record: usize,
+    bind: usize,
     stream: usize,
     history: usize,
     hinted_ready: usize,
@@ -332,9 +360,10 @@ pub(super) fn first_use(p: &Pending, frame: u64, wait: Option<Duration>) {
             seen.priority += 1;
             seen.priority_ready += ready;
         }
-        if let Some(hint) = p.hint.get() {
+        if let Some(hint) = p.hint.get().filter(|h| !h.failed.load(Ordering::Relaxed)) {
             match hint.source {
                 "record" => seen.record += 1,
+                "bind" => seen.bind += 1,
                 "stream" => seen.stream += 1,
                 "history" => seen.history += 1,
                 _ => {}
@@ -372,7 +401,7 @@ pub(super) fn first_use(p: &Pending, frame: u64, wait: Option<Duration>) {
             && p.made.get().is_none()
             && blocking(&p)
         {
-            super::hint(&p, "history");
+            super::lead::offer(&p, "history");
         }
     }
 }
@@ -395,12 +424,14 @@ pub(in crate::pipeline) fn flush() {
     let observed = SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let count = observed.events.len();
     let rows = plan.learn(observed.events);
+    super::lead::summary();
     tracing::info!(
         observed = count,
         ready = observed.ready,
         priority = observed.priority,
         priority_ready = observed.priority_ready,
         record = observed.record,
+        bind = observed.bind,
         stream = observed.stream,
         history = observed.history,
         hinted_ready = observed.hinted_ready,

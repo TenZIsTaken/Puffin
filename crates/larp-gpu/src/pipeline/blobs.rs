@@ -846,13 +846,17 @@ pub(super) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    use super::make::lead::{Part, time};
+    let found = read(name);
+    time(Part::Read, began);
+    let (found, replace) = match found {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Attempt { name, cached: Some(&blob) })
             };
+            time(Part::Load, created);
             match made {
                 Ok(pso) => {
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -905,7 +909,9 @@ pub(super) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(Attempt { name, cached: None })?
+        let result = create(Attempt { name, cached: None });
+        time(Part::Compile, created);
+        result?
     };
     let took = created.elapsed();
     COUNTS.without[kind].add(took);
@@ -1394,6 +1400,7 @@ pub(crate) fn end() {
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
+    super::make::lead::summary();
 }
 
 // The offline command must distinguish failure to start a writer from
