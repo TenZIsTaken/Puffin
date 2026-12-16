@@ -37,6 +37,7 @@ enum Mode {
     Cbv,
     Inline,
     Packed,
+    Relative,
     Fixed,
     Fed,
     SlotZero,
@@ -52,6 +53,7 @@ fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
     let (mode, filter) = match head {
         "inline" => (Mode::Inline, filter),
         "packed" if filter.contains('+') => (Mode::Packed, filter),
+        "relative" if filter.contains('+') => (Mode::Relative, filter),
         "fixed" => (Mode::Fixed, filter),
         "fed" => (Mode::Fed, filter),
         "fed0" => (Mode::SlotZero, filter),
@@ -333,7 +335,8 @@ impl Pair {
     pub(crate) fn single_indirect(&self) -> bool {
         self.pipeline.table_sibling.is_none()
             && ((self.mode == Mode::Pages && self.raw.is_some())
-                || (self.mode == Mode::Packed && self.packing.is_some() && self.raw.is_none()))
+                || (matches!(self.mode, Mode::Packed | Mode::Relative)
+                    && self.packing.is_some() && self.raw.is_none()))
     }
 
     pub(crate) fn reserve<'a>(
@@ -341,7 +344,7 @@ impl Pair {
         list: &'a HostList,
         inline: &'a mut std::mem::MaybeUninit<[u32; 64]>,
     ) -> Option<Write<'a>> {
-        let (gpu, target) = if matches!(self.mode, Mode::Inline | Mode::Packed) {
+        let (gpu, target) = if matches!(self.mode, Mode::Inline | Mode::Packed | Mode::Relative) {
             (0, inline.as_mut_ptr().cast())
         } else if let Some(cut) = list
             .record_cut()
@@ -647,11 +650,11 @@ pub(super) fn build(
     }
     STATS[0].fetch_add(1, Relaxed);
     let fixed = mode == Mode::Fixed;
-    let packed = if mode == Mode::Packed {
+    let packed = if matches!(mode, Mode::Packed | Mode::Relative) {
         if link.is_some() {
             return None;
         }
-        let pair = packed::compile([m, p], [code_bytes(&ms), code_bytes(&ps)], layout.widths)?;
+        let pair = packed::compile([m, p], [code_bytes(&ms), code_bytes(&ps)], layout.widths, mode == Mode::Relative)?;
         #[cfg(test)]
         if let Some(dir) = std::env::var_os("LARP_TEST_INLINE_DIR") {
             let stem = format!("{}.{}", m.shader.hash, p.shader.hash);
@@ -856,6 +859,8 @@ mod tests {
         );
         assert_eq!(select(&format!("pages:{hash}+{pixel}"), hash), Some(Mode::Pages));
         assert_eq!(select(&format!("packed:{hash}+{pixel}"), hash), Some(Mode::Packed));
+        assert_eq!(select(&format!("relative:{hash}+{pixel}"), hash), Some(Mode::Relative));
+        assert_eq!(select("relative:1", hash), None);
         for bad in ["packed", "packed:1", "packed:fedcba9876543210", "packed:+abababababababab"] {
             assert_eq!(select(bad, hash), None);
         }

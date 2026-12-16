@@ -101,7 +101,8 @@ class Load:
 class Program:
     """Decode every consumer of the unique b0, including sunk extracts."""
 
-    def __init__(self, text, image):
+    def __init__(self, text, image, bias=0):
+        require(type(bias) is int and 0 <= bias < image.width // 4, "invalid bootstrap bias")
         self.image = image
         self.lines = [line.strip() for line in text.splitlines()]
         self.start = single((i for i, line in enumerate(self.lines)
@@ -178,6 +179,7 @@ class Program:
                     require(add and self.entry(ident) and self.users[ident] == [ld]
                             and self.bootstrap < ident < ld, "shared or unknown b0 row arithmetic")
                     row = int(add[1])
+                row += bias
                 helpers.append(helper if helper is not None else ld)
             fields = []
             require(row < image.width // 4, "b0 row outside image")
@@ -198,7 +200,7 @@ class Program:
     def entry(self, ident):
         return ident in self.pos and self.pos[ident][1] == 0
 
-    def prediction(self, moves, width):
+    def prediction(self, moves, width, bias=0):
         """Change only b0, plus a private row add if old row 0 moves."""
         require(set(moves) == self.words and len(set(moves.values())) == len(moves)
                 and all(0 <= n < width for n in moves.values()), "invalid stage copies")
@@ -214,9 +216,11 @@ class Program:
             if ld.fixed:
                 patches[ld.result] = read(self.cb, row)
             elif ld.helper is not None:
-                patches[ld.helper] = f"add i32 {row}, %{self.bootstrap}"
-            elif row:
-                inserts[ld.result] = row
+                require(row >= bias, "negative row displacement")
+                patches[ld.helper] = f"add i32 {row-bias}, %{self.bootstrap}"
+            elif row != bias:
+                require(row > bias, "bootstrap after a dynamic row")
+                inserts[ld.result] = row - bias
                 patches[ld.result] = read(self.cb, "$address")
         for v, op in patches.items():
             i, _ = self.pos[v]
@@ -267,10 +271,29 @@ def derive(images, demands):
     return width, moves
 
 
-def compare(base, listing, moves, width):
-    expected, adds = base.prediction(moves, width)
+def relative_layout(images, moves, width):
+    """Reconstruct row permutations solely from the original SDK reads."""
+    targets, anchors = [], []
+    for img, stage in zip(images, moves, strict=True):
+        rows = {src // 4: dst // 4 for src, dst in stage.items() if src != img.zero}
+        require(all(rows[src // 4] == dst // 4 for src, dst in stage.items() if src != img.zero),
+                "split relative row")
+        anchors.append(rows.get(0))
+        targets.append(set(rows.values()))
+    for order in (anchors, anchors[::-1]):
+        bins = list(dict.fromkeys([a for a in order if a is not None] + list(range(width // 4))))
+        offsets = [bins.index(a) if a is not None else 0 for a in anchors]
+        if all(all(bins.index(row) >= offset for row in group)
+               for group, offset in zip(targets, offsets, strict=True)):
+            return [{k: bins.index(v // 4)*4 + v % 4 for k, v in stage.items()}
+                    for stage in moves], offsets
+    raise ValueError("incompatible relative rows")
+
+
+def compare(base, listing, moves, width, bias=0):
+    expected, adds = base.prediction(moves, width, bias)
     image = Image(width, moves[base.image.zero], sum(1 << v for v in moves.values()))
-    actual = Program(listing, image)
+    actual = Program(listing, image, bias)
     require(len(expected) == len(actual.lines), "unexpected decoded instruction or declaration count")
     for n, (want, got) in enumerate(zip(expected, actual.lines), 1):
         require(want == got, f"unexpected SDK listing change at line {n}")
@@ -325,7 +348,7 @@ def dump(dxc, path, blob):
     return r.stdout.decode("ascii")
 
 
-def pair_audit(pair, sources, observed, folder, dxc):
+def pair_audit(pair, sources, observed, folder, dxc, relative=False):
     from blake3 import blake3
 
     base, packed, hashes = [], [], {}
@@ -354,21 +377,30 @@ def pair_audit(pair, sources, observed, folder, dxc):
         require(parts[0] == parts[1], "signature, feature or PSV change")
     images = [s.image for s in base]
     width, moves = derive(images, [s.words for s in base])
+    offsets = [0, 0]
+    if relative:
+        moves, offsets = relative_layout(images, moves, width)
     mw, pw = [s.width for s in images]
     expected = [f"inline-pair {pair} widths={mw},{pw} packed={width}"]
     stages = {}
     for i, tag in enumerate(TAGS):
         image = images[i]
-        stages[tag] = compare(base[i], packed[i], moves[i], width)
+        bias = offsets[i]
+        stages[tag] = compare(base[i], packed[i], moves[i], width, bias)
+        if relative:
+            require(stages[tag]["added_row_adds"] == 0, "relative root inserted arithmetic")
         copy = ",".join(f"{k}:{v}" for k, v in stages[tag]["moves"])
         expected.append(f"inline-stage {pair} {tag} mask={image.populated:016x} "
                         f"zero={image.zero} moves={copy}")
-    return dict(pair=pair, widths=[mw, pw], packed=width, shrinks=width < mw + pw,
+        if relative:
+            expected[-1] += f" bias={moves[i][image.zero]}:{bias}" if bias else " bias=none"
+    return dict(**({"row_offsets": offsets} if relative else {}),
+                pair=pair, widths=[mw, pw], packed=width, shrinks=width < mw + pw,
                 ordinary_root=charge, proposed_root=charge-mw-pw+width,
                 stages=stages, sha256=hashes), expected
 
 
-def audit(folder, observed, dxc):
+def audit(folder, observed, dxc, relative=False):
     require(dxc.name.lower() == "dxc.exe", "SDK dxc.exe required")
     for name, digest in seen.SDK.items():
         seen.checked(dxc.parent/name, digest)
@@ -381,7 +413,7 @@ def audit(folder, observed, dxc):
     results, claims = [], []
     for pair in pairs:
         try:
-            item, expected = pair_audit(pair, sources, observed, folder, dxc)
+            item, expected = pair_audit(pair, sources, observed, folder, dxc, relative)
         except ValueError as e:
             raise ValueError(f"{pair}: {e}") from e
         results.append(item)
@@ -410,11 +442,12 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("observed", type=Path, help="pinned observed-01/loops-01 directory")
     parser.add_argument("--dxc", type=Path, default=shutil.which("dxc"))
+    parser.add_argument("--relative", action="store_true", help="require exact per-stage row biases and no extra adds")
     parser.add_argument("--out", type=Path, help="fresh private JSON path")
     args = parser.parse_args()
     if not args.dxc:
         parser.error("SDK dxc not found")
-    report = audit(args.archive.resolve(), args.observed.resolve(), args.dxc.resolve())
+    report = audit(args.archive.resolve(), args.observed.resolve(), args.dxc.resolve(), args.relative)
     if args.out:
         with args.out.open("x", encoding="utf-8") as out:
             json.dump(report, out, sort_keys=True, indent=2)

@@ -67,6 +67,9 @@ pub struct InlinePlan {
     inputs: [InlineUsage; 2],
     moves: [Vec<(u8, u8)>; 2],
     width: u32,
+    // None preserves ordinary absolute rows and both original zeroes.
+    // Some, even with two zeroes, forbids introducing any address add.
+    relative: Option<[u8; 2]>,
 }
 
 impl InlinePlan {
@@ -85,9 +88,25 @@ impl InlinePlan {
     /// (Local source DWORD, packed destination DWORD) for MS (0) or PS (1).
     /// Begin with a zeroed joint image. Run these copies after all original
     /// patches, including physical SRV indices and packed shifts. Both
-    /// distinct USER_ZERO words are copied. Unassigned padding stays zero.
+    /// distinct USER_ZERO words are copied. Apply any [Self::bias] after
+    /// this copy. Unassigned padding stays zero.
     pub fn moves(&self, stage: usize) -> &[(u8, u8)] {
         &self.moves[stage]
+    }
+
+    /// If present, overwrite this packed DWORD with the given row index
+    /// after copying the original zero word. This applies to this stage's
+    /// relative sibling only. Never change the ordinary local binder.
+    pub fn bias(&self, stage: usize) -> Option<(u8, u8)> {
+        let value = self.relative?[stage];
+        if value == 0 {
+            return None;
+        }
+        let zero = self.inputs[stage].image.zero;
+        let &(_, dst) = self.moves[stage]
+            .iter()
+            .find(|&&(src, _)| u32::from(src) == zero)?;
+        Some((dst, value))
     }
 }
 
@@ -138,7 +157,57 @@ pub fn pack_inline(mesh: &InlineUsage, pixel: &InlineUsage) -> Option<InlinePlan
         inputs: [mesh.clone(), pixel.clone()],
         moves,
         width,
+        relative: None,
     })
+}
+
+/// Preserve the ordinary instruction sequence, including a folded row-zero
+/// address. The only code edits are literal addresses, lane numbers and the
+/// b0 extent. Each bootstrap now contains that stage's first addressed row.
+/// Bind both siblings and their exact [InlinePlan::bias] patches together.
+pub fn pack_inline_relative(mesh: &InlineUsage, pixel: &InlineUsage) -> Option<InlinePlan> {
+    let mut plan = pack_inline(mesh, pixel)?;
+    let mut anchors = [None; 2];
+    for (stage, anchor) in anchors.iter_mut().enumerate() {
+        let first = plan.inputs[stage].image.dynamic & 15;
+        if first != 0 {
+            let &(_, dst) = plan.moves[stage]
+                .iter()
+                .find(|&&(src, _)| u32::from(src) == first.trailing_zeros())?;
+            *anchor = Some(dst / 4);
+        }
+    }
+    // Permute complete packed rows, preserving every lane. A stage with
+    // no dynamic old row 0 needs no anchor. If each anchor row contains a
+    // different dynamic group of the opposite stage, neither order can
+    // avoid a negative delta. Decline that layout.
+    for order in [anchors, [anchors[1], anchors[0]]] {
+        let mut rows = [u8::MAX; 16];
+        let mut next = 0;
+        for old in order.into_iter().flatten().chain(0..(plan.width / 4) as u8) {
+            if rows[old as usize] == u8::MAX {
+                rows[old as usize] = next;
+                next += 1;
+            }
+        }
+        let bias = anchors.map(|v| v.map_or(0, |old| rows[old as usize]));
+        if (0..2).any(|stage| {
+            let zero = plan.inputs[stage].image.zero;
+            plan.moves[stage].iter().any(|&(src, dst)| {
+                u32::from(src) != zero && rows[usize::from(dst / 4)] < bias[stage]
+            })
+        }) {
+            continue;
+        }
+        for copies in &mut plan.moves {
+            for (_, dst) in copies {
+                *dst = 4 * rows[usize::from(*dst / 4)] + *dst % 4;
+            }
+        }
+        plan.relative = Some(bias);
+        return Some(plan);
+    }
+    None
 }
 
 /// Call under this stage's actual translation mode. Supply only ordinary
@@ -177,6 +246,7 @@ pub fn packed_inline_stage(
         image: input.image,
         moves: plan.moves[stage].clone(),
         width: plan.width,
+        relative: plan.relative.map(|rows| rows[stage]),
     };
     let (image, bytes) = translate(source, base, selected, Some(target))?;
     (image == input.image && !bytes.is_empty()).then_some(bytes)
@@ -186,6 +256,7 @@ struct Target {
     image: Image,
     moves: Vec<(u8, u8)>,
     width: u32,
+    relative: Option<u8>,
 }
 
 struct Request {
@@ -275,7 +346,7 @@ pub(in crate::emit) fn observe(mut s: Shader, original: &[u8]) {
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Address {
     Fixed,
     Zero,
@@ -296,8 +367,15 @@ struct Trace {
 }
 
 fn trace(s: &Shader, stage: HwStage) -> Option<Trace> {
+    trace_at(s, stage, 0)
+}
+
+// The bootstrap location is always absolute. Only its extracted scalar
+// contributes a bias to subsequent dynamic address calculations.
+fn trace_at(s: &Shader, stage: HwStage, bias: u32) -> Option<Trace> {
     let m = &s.m;
     if !(1..=64).contains(&s.user_data)
+        || bias >= s.user_data.div_ceil(4)
         || s.quad_mask
         || s.geometry.is_some()
         || s.entry != 0
@@ -354,7 +432,7 @@ fn trace(s: &Shader, stage: HwStage) -> Option<Trace> {
             }
             (row, Address::Fixed)
         } else if at == V::Inst(zero?) {
-            (0, Address::Zero)
+            (bias, Address::Zero)
         } else {
             let V::Inst(add) = at else { return None };
             let Op::Bin(Bin::Add, base, V::Inst(z)) = m.insts[add as usize].op else {
@@ -363,7 +441,7 @@ fn trace(s: &Shader, stage: HwStage) -> Option<Trace> {
             if z != zero? || uses[add as usize] != 1 || !body[..pos].contains(&add) {
                 return None;
             }
-            (literal(m, base)?, Address::Add(add))
+            (literal(m, base)?.checked_add(bias)?, Address::Add(add))
         };
         if row >= s.user_data.div_ceil(4) {
             return None;
@@ -457,6 +535,19 @@ fn rewrite(s: &mut Shader, stage: HwStage, proof: &Trace, target: &Target) -> Op
         zero,
         dynamic: assigned & !(1u64 << zero),
     };
+    let before = s.m.insts.len();
+    let bias = u32::from(target.relative.unwrap_or(0));
+    if target.relative.is_some() {
+        let first = proof.image.dynamic & 15;
+        if (first == 0 && bias != 0)
+            || target
+                .moves
+                .iter()
+                .any(|&(src, dst)| first & (1u64 << src) != 0 && u32::from(dst / 4) != bias)
+        {
+            return None;
+        }
+    }
     for read in &proof.reads {
         let row = map[read.fields.first()?.1 as usize]? / 4;
         for &(id, src) in &read.fields {
@@ -466,10 +557,16 @@ fn rewrite(s: &mut Shader, stage: HwStage, proof: &Trace, target: &Target) -> Op
             }
             s.m.insts[id as usize].op = Op::Extract(V::Inst(read.id), dst % 4);
         }
-        let at = s.m.i32(row);
+        let relative = if matches!(read.address, Address::Fixed) {
+            row
+        } else {
+            row.checked_sub(bias)?
+        };
+        let at = s.m.i32(relative);
         let operand = match read.address {
             Address::Fixed => at,
-            Address::Zero if row == 0 => continue,
+            Address::Zero if relative == 0 => continue,
+            Address::Zero if target.relative.is_some() => return None,
             Address::Zero => {
                 // add(0, zero) was folded on the old first row. Restore a
                 // private dynamic address immediately before that same load.
@@ -505,6 +602,27 @@ fn rewrite(s: &mut Shader, stage: HwStage, proof: &Trace, target: &Target) -> Op
     };
     args[2] = props;
     s.user_data = target.width;
-    let check = trace(s, stage)?;
-    (check.image == expected && check.reads.len() == proof.reads.len()).then_some(())
+    let check = trace_at(s, stage, bias)?;
+    if check.image != expected || check.reads.len() != proof.reads.len() {
+        return None;
+    }
+    if target.relative.is_some() {
+        if before != s.m.insts.len() {
+            return None;
+        }
+        for (old, new) in proof.reads.iter().zip(&check.reads) {
+            if old.id != new.id
+                || old.address != new.address
+                || old.fields.len() != new.fields.len()
+                || old
+                    .fields
+                    .iter()
+                    .zip(&new.fields)
+                    .any(|(&(id, src), &(ex, dst))| id != ex || map[src as usize] != Some(dst))
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
 }

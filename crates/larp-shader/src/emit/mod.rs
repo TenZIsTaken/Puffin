@@ -137,7 +137,7 @@ pub use bitcode::relocate_pixel::{
 };
 pub use bitcode::packet_static::fixed_packet_stage;
 pub use bitcode::packet_inline::{
-    InlinePlan, InlineUsage, inspect_inline, pack_inline, packed_inline_stage,
+    InlinePlan, InlineUsage, inspect_inline, pack_inline, pack_inline_relative, packed_inline_stage,
 };
 pub use bitcode::opt::table_projection::fed::{project_biased_pixel, project_fed_pixel, project_page_pixel};
 mod shader;

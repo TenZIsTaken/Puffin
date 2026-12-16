@@ -183,6 +183,7 @@ fn target() -> Target {
         image: p.image,
         moves: plan.moves(1).to_vec(),
         width: plan.width(),
+        relative: None,
     }
 }
 
@@ -308,5 +309,156 @@ fn bad_mapping_never_emits_a_sibling() {
             rewrite(&mut s, HwStage::Ps, &p, &t).is_none(),
             "case {case}"
         );
+    }
+}
+
+#[test]
+fn relative_moves_complete_rows_and_preserves_ordinary_plan() {
+    let [m, _] = sample();
+    let p = usage(HwStage::Ps, 9, 2, 0x1fa);
+    let ordinary = pack_inline(&m, &p).unwrap();
+    let shifted = pack_inline_relative(&m, &p).unwrap();
+    assert_eq!(ordinary.width(), shifted.width());
+    assert_eq!(ordinary.bias(0), None);
+    assert_eq!(ordinary.bias(1), None);
+    assert_eq!(shifted.bias(0), None);
+    assert_eq!(shifted.bias(1), Some((13, 1)));
+    assert_eq!(
+        shifted.moves(1),
+        &[
+            (1, 4),
+            (2, 13),
+            (3, 5),
+            (4, 8),
+            (5, 9),
+            (6, 10),
+            (7, 11),
+            (8, 12),
+        ]
+    );
+    for stage in 0..2 {
+        for (&(src, old), &(same, new)) in ordinary.moves(stage).iter().zip(shifted.moves(stage)) {
+            assert_eq!(src, same);
+            assert_eq!(old % 4, new % 4);
+            assert_eq!(new / 4, [0, 2, 1, 3][usize::from(old / 4)]);
+        }
+    }
+    assert_eq!(pack_inline(&m, &p).unwrap(), ordinary);
+    assert_eq!(pack_inline_relative(&m, &p).unwrap(), shifted);
+}
+
+#[test]
+fn relative_shared_absent_reversed_and_cyclic_anchors() {
+    let m = usage(HwStage::Ms, 2, 1, 1);
+    let p = usage(HwStage::Ps, 2, 1, 1);
+    let shared = pack_inline_relative(&m, &p).unwrap();
+    assert_eq!(shared.width(), 4);
+    assert_eq!(shared.relative, Some([0, 0]));
+
+    let m = usage(HwStage::Ms, 5, 1, 0x10);
+    let missing = pack_inline_relative(&m, &p).unwrap();
+    assert_eq!(missing.relative, Some([0, 0]));
+    assert!(
+        missing
+            .moves(0)
+            .iter()
+            .all(|&(src, _)| src == 1 || src == 4)
+    );
+
+    // MS row 0 and PS row 1 fill one row. The other row contains the
+    // PS anchor and both bootstraps. Only PS-first is legal.
+    let m = usage(HwStage::Ms, 3, 2, 3);
+    let p = usage(HwStage::Ps, 6, 1, 0x31);
+    let reversed = pack_inline_relative(&m, &p).unwrap();
+    assert_eq!(reversed.bias(0), Some((0, 1)));
+    assert_eq!(reversed.bias(1), None);
+    assert_eq!(reversed.moves(0), &[(0, 4), (1, 5), (2, 0)]);
+
+    // Each anchor shares its row with the other stage's non-anchor
+    // dynamic data. Neither permutation permits nonnegative literals.
+    let m = usage(HwStage::Ms, 5, 2, 0x13);
+    let p = usage(HwStage::Ps, 6, 3, 0x37);
+    assert!(pack_inline(&m, &p).is_some());
+    assert!(pack_inline_relative(&m, &p).is_none());
+}
+
+#[test]
+fn relative_preserves_every_load_and_add_including_zero_delta() {
+    let [m, p] = sample();
+    for m in [m, usage(HwStage::Ms, 5, 4, 0xf)] {
+        let plan = pack_inline_relative(&m, &p).unwrap();
+        let (slot, bias) = plan.bias(1).unwrap();
+        assert_eq!(bias, 1);
+        let t = Target {
+            image: p.image,
+            moves: plan.moves(1).to_vec(),
+            width: plan.width(),
+            relative: Some(bias),
+        };
+        let (mut s, [_, z, a, add, b]) = fixture();
+        let proof = trace(&s, HwStage::Ps).unwrap();
+        let old =
+            s.m.blocks
+                .iter()
+                .map(|block| block.body.clone())
+                .collect::<Vec<_>>();
+        let insts = s.m.insts.len();
+        rewrite(&mut s, HwStage::Ps, &proof, &t).unwrap();
+        assert_eq!(insts, s.m.insts.len());
+        assert!(s.m.blocks.iter().map(|block| &block.body).eq(&old));
+        let check = trace_at(&s, HwStage::Ps, u32::from(bias)).unwrap();
+        assert_eq!(check.image.zero, u32::from(slot));
+        let V::Inst(add) = add else { panic!() };
+        let Op::Bin(Bin::Add, literal_row, source) = s.m.insts[add as usize].op else {
+            panic!()
+        };
+        assert_eq!(source, z);
+        let delta = literal(&s.m, literal_row).unwrap();
+        assert_eq!(delta, if m.image.size == 5 { 0 } else { 1 });
+        for frame in 0..24u32 {
+            let local = [
+                !frame,
+                frame + 10,
+                0,
+                frame << 24,
+                frame.wrapping_mul(0xdeadbeef),
+            ];
+            let mut packed = [0xfedcba98u32; 64];
+            for &(src, dst) in plan.moves(1) {
+                packed[dst as usize] = local[src as usize];
+            }
+            assert_eq!(packed[slot as usize], 0);
+            packed[slot as usize] = u32::from(bias);
+            let bootstrap = packed[check.image.zero as usize];
+            for (read, original) in check.reads.iter().zip(&proof.reads) {
+                if matches!(read.address, Address::Fixed) {
+                    continue;
+                }
+                let row = if V::Inst(read.id) == a {
+                    bootstrap
+                } else {
+                    assert_eq!(V::Inst(read.id), b);
+                    bootstrap + delta
+                };
+                assert_eq!(read.row, row);
+                for (&(_, dst), &(_, src)) in read.fields.iter().zip(&original.fields) {
+                    assert_eq!(packed[(4 * row + dst % 4) as usize], local[src as usize]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn relative_rejects_wrong_bias_and_underflow() {
+    for case in 0..4 {
+        let (mut s, _) = fixture();
+        let proof = trace(&s, HwStage::Ps).unwrap();
+        let mut t = target();
+        t.relative = Some([0, 2, 255, 1][case]);
+        if case == 3 {
+            t.moves[3].1 = 3; // row 0 would require -1 relative to row 1
+        }
+        assert!(rewrite(&mut s, HwStage::Ps, &proof, &t).is_none());
     }
 }

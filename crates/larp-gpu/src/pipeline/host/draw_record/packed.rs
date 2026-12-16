@@ -13,6 +13,7 @@ struct Run {
 pub(super) struct Packing {
     pub(super) width: u32,
     runs: [Box<[Run]>; 2],
+    bias: [Option<(u8, u8)>; 2],
 }
 
 impl Packing {
@@ -47,13 +48,30 @@ impl Packing {
             }
         }
         if used >> (width - 4) == 0 { return None; }
-        Some(Self { width, runs: result.map(Vec::into_boxed_slice) })
+        Some(Self { width, runs: result.map(Vec::into_boxed_slice), bias: [None; 2] })
+    }
+
+    fn install(&mut self, stage: usize, zero: u32, dst: u8, row: u8) -> Option<()> {
+        // The shader reader proves that this exact field occurs only as
+        // the dynamic row origin. Never patch a sibling stage or padding.
+        let maps = self.runs.get(stage)?.iter().any(|r| {
+            let Some(i) = dst.checked_sub(r.target) else { return false };
+            i < r.len && u32::from(r.source + i) == zero
+        });
+        if !maps || row == 0 || u32::from(row) >= self.width / 4 || self.bias[stage].is_some() {
+            return None;
+        }
+        self.bias[stage] = Some((dst, row));
+        Some(())
     }
 
     pub(super) fn fill(&self, stage: usize, src: &[u32], target: &mut [u32]) {
         for run in &self.runs[stage] {
             let (i, j, n) = (run.source as usize, run.target as usize, run.len as usize);
             target[j..j+n].copy_from_slice(&src[i..i+n]);
+        }
+        if let Some((dst, row)) = self.bias[stage] {
+            target[usize::from(dst)] = u32::from(row);
         }
     }
 
@@ -78,6 +96,7 @@ pub(super) struct Siblings {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) struct Identity {
+    relative: bool,
     mode: TranslationMode,
     container: [u8; 32],
     original: [u8; 32],
@@ -88,8 +107,11 @@ pub(super) struct Slot {
     compiled: OnceLock<Option<Siblings>>,
 }
 
-pub(super) fn compile(stages: [&Stage; 2], selected: [&[u8]; 2], widths: [u32; 2]) -> Option<Siblings> {
+pub(super) fn compile(
+    stages: [&Stage; 2], selected: [&[u8]; 2], widths: [u32; 2], relative: bool,
+) -> Option<Siblings> {
     let identity = std::array::from_fn(|i| Identity {
+        relative,
         mode: stages[i].translated().mode,
         container: *blake3::hash(&stages[i].shader.container).as_bytes(),
         original: *blake3::hash(selected[i]).as_bytes(),
@@ -100,9 +122,22 @@ pub(super) fn compile(stages: [&Stage; 2], selected: [&[u8]; 2], widths: [u32; 2
             let t = stage.translated();
             t.mode.scoped(|| emit::inspect_inline(&stage.shader.container, &t.host, selected[i]))
         };
-        let layout = emit::pack_inline(&inspect(0)?, &inspect(1)?)?;
+        let choose = if relative { emit::pack_inline_relative } else { emit::pack_inline };
+        let layout = choose(&inspect(0)?, &inspect(1)?)?;
         if layout.widths() != widths { return None; }
-        let plan = Arc::new(Packing::new(widths, layout.width(), [layout.moves(0), layout.moves(1)])?);
+        let mut plan = Packing::new(widths, layout.width(), [layout.moves(0), layout.moves(1)])?;
+        for (i, stage) in stages.iter().enumerate() {
+            if let Some((dst, row)) = layout.bias(i) {
+                if !relative { return None; }
+                let mut roots = stage.translated().host.user_data.iter().filter(|w| {
+                    w.root == larp_shader::RootType::Other(emit::USER_ZERO) && w.slot == 0 && w.dword == 0
+                });
+                let zero = roots.next()?.index;
+                if roots.next().is_some() { return None; }
+                plan.install(i, zero, dst, row)?;
+            }
+        }
+        let plan = Arc::new(plan);
         let sibling = |i: usize| -> Option<Dxil> {
             let stage = stages[i];
             let t = stage.translated();
@@ -169,6 +204,21 @@ mod tests {
         assert_eq!(w.finish(), Some(Publication::Inline(&[14,15,21,0,10,11,0,0])));
         assert_eq!(tmp[0], u32::MAX);
         assert!(tmp[9..].iter().all(|&v| v == u32::MAX));
+    }
+
+    #[test]
+    fn relative_origin_can_only_replace_the_proven_local_bootstrap() {
+        let mut p = Packing::new([8, 4], 8,
+            [&[(0, 4), (1, 5), (7, 7)], &[(1, 2), (3, 6)]]).unwrap();
+        for (i, src, dst, bias) in [(0, 7, 6, 1), (0, 7, 5, 1), (0, 7, 7, 2), (0, 7, 7, 0), (1, 3, 7, 1)] {
+            assert_eq!(p.install(i, src, dst, bias), None);
+        }
+        p.install(1, 3, 6, 1).unwrap();
+        assert_eq!(p.install(1, 3, 6, 1), None);
+        let mut out = [0; 8];
+        p.fill(0, &[3,4,5,6,7,8,9,0], &mut out);
+        p.fill(1, &[21,22,23,0], &mut out);
+        assert_eq!(out, [0,0,22,0,3,4,1,0]);
     }
 
     #[test]

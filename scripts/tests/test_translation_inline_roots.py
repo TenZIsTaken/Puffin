@@ -86,6 +86,29 @@ define void @main() {
 
 
 class InlineAudit(unittest.TestCase):
+    def test_relative_address_preserves_the_exact_original_instruction_count(self):
+        ps = inline.Program(BEFORE, PS)
+        width, moves = inline.derive([MS, PS], [set(range(6)), ps.words])
+        relative, bias = inline.relative_layout([MS, PS], moves, width)
+        self.assertEqual(bias, [0, 1])
+        self.assertEqual(relative[1], MOVES)
+        listing = BEFORE.replace("[32 x i8]", "[48 x i8]").replace(
+            "%UserData = type { [8 x i32]", "%UserData = type { [12 x i32]").replace(
+            "i32 32", "i32 48").replace("%2, i32 0)", "%2, i32 2)").replace(
+            "%3, 2", "%3, 1").replace("%8, 3", "%8, 1").replace("%8, 1\n  br label", "%8, 0\n  br label")
+        totals = inline.compare(ps, listing, MOVES, 12, 1)
+        self.assertEqual(totals["added_row_adds"], 0)
+        self.assertEqual(totals["before_ssa"], totals["after_ssa"])
+        for bad in (0, 2, 3, -1):
+            with self.assertRaises(ValueError):
+                inline.compare(ps, listing, MOVES, 12, bad)
+        with self.assertRaises(ValueError):
+            inline.compare(ps, listing.replace("add i32 1", "add i32 2"), MOVES, 12, 1)
+
+    def test_relative_cycle_cannot_use_an_unsigned_displacement(self):
+        with self.assertRaises(ValueError):
+            inline.relative_layout([MS, PS], [{0: 0, 5: 4}, {1: 5, 4: 1}], 12)
+
     def test_derive_without_log(self):
         ps = inline.Program(BEFORE, PS)
         self.assertEqual(ps.words, {1, 2, 3, 4})

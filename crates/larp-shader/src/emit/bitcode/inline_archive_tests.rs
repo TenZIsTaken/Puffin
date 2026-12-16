@@ -7,6 +7,16 @@ use std::io::Write;
 #[test]
 #[ignore = "archived unlinked MS+PS pairs, fresh output, isolated process and Windows SDK"]
 fn archived_inline_pairs() {
+    let relative = match std::env::var_os("LARP_TEST_INLINE_RELATIVE") {
+        None => false,
+        Some(v) if v == "1" => true,
+        _ => panic!("LARP_TEST_INLINE_RELATIVE must be 1 or unset"),
+    };
+    let choose = if relative {
+        emit::pack_inline_relative
+    } else {
+        emit::pack_inline
+    };
     let mut sdk = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
     emit::set_host_nvidia(true);
     emit::set_host_max_wave(32);
@@ -48,7 +58,7 @@ fn archived_inline_pairs() {
         let plan = usage[0]
             .as_ref()
             .zip(usage[1].as_ref())
-            .and_then(|(m, p)| emit::pack_inline(m, p));
+            .and_then(|(m, p)| choose(m, p));
         let Some(plan) = plan else {
             eprintln!("inline-declined {pair}");
             continue;
@@ -92,7 +102,21 @@ fn archived_inline_pairs() {
                 .map(|(s, d)| format!("{s}:{d}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            eprintln!("inline-stage {pair} {tag} mask={mask:016x} zero={zero} moves={moves}");
+            let suffix = if relative {
+                match plan.bias(i) {
+                    Some((dst, value)) => {
+                        assert!(value > 0 && plan.moves(i).contains(&(zero as u8, dst)));
+                        format!(" bias={dst}:{value}")
+                    }
+                    None => " bias=none".to_owned(),
+                }
+            } else {
+                assert!(plan.bias(i).is_none());
+                String::new()
+            };
+            eprintln!(
+                "inline-stage {pair} {tag} mask={mask:016x} zero={zero} moves={moves}{suffix}"
+            );
             for (label, bytes) in [("base", selected), ("packed", &packed)] {
                 let name = format!("{ms}.{ps}.{tag}.{label}.dxil");
                 std::fs::File::create_new(dir.join(name))
