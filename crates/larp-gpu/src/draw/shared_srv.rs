@@ -334,3 +334,6 @@ pub(super) fn bind(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod device;
