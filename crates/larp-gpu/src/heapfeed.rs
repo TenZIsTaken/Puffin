@@ -2175,17 +2175,19 @@ impl WriterWaiters {
     }
 }
 
+fn writers_busy(generation: usize) -> bool {
+    let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
+    WRITING[generation].load(Ordering::Acquire) != 0
+        || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
+}
+
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
     let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
     let mut since = None;
-    while busy() {
+    while writers_busy(generation) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
@@ -3831,9 +3833,49 @@ fn send_packed(
     send(&copies);
 }
 
+/// The copy queue may only observe a drain after every registered writer
+/// has finished. Even an abandoned recording must join before dropping
+/// the queued resources. The writer check preceding this guard is only a
+/// hint about whether recording might overlap work.
+struct WriterJoin<W: FnOnce()>(Option<W>);
+
+impl<W: FnOnce()> WriterJoin<W> {
+    fn new(overlap: bool, wait: W) -> Self {
+        if overlap {
+            Self(Some(wait))
+        } else {
+            wait();
+            Self(None)
+        }
+    }
+
+    /// The result, including a failed Close, cannot reach the caller's
+    /// submit path until the barrier. No worker retains these borrows.
+    fn prepare<T>(self, record: impl FnOnce() -> Option<T>) -> Option<T> {
+        let result = if self.0.is_some() { record() } else { None };
+        drop(self);
+        result
+    }
+}
+
+impl<W: FnOnce()> Drop for WriterJoin<W> {
+    fn drop(&mut self) {
+        if let Some(wait) = self.0.take() {
+            wait();
+        }
+    }
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
-/// remain alive until that submission finishes on its own queue.
-pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+/// remain alive until that submission finishes on its own queue. Only the
+/// metadata-only COPY list recorder may run ahead of the writer join. It
+/// must not read staging bytes, touch queues, signal or advance retirement.
+pub(crate) fn send<T>(
+    number: u64,
+    early: bool,
+    record: impl FnOnce(&[CopyUp<&ID3D12Resource>]) -> Option<T>,
+    send: impl FnOnce(&[CopyUp<&ID3D12Resource>], Option<T>),
+) {
     use crate::submitzones::{Drain, HeapTiming};
     if !QUEUED.load(Ordering::Acquire) {
         return;
@@ -4011,17 +4053,27 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     drop(sc);
     drop(made);
     timing.finish(Drain::Stage);
-    writers_done(generation);
-    timing.finish(Drain::Writers);
+    let overlap = early && !queued.is_empty() && writers_busy(generation);
+    let join = WriterJoin::new(overlap, || {
+        if overlap {
+            // Same Send counter, now split across the writer wait. Never
+            // include the recording twice or charge it as writer time.
+            timing.finish(Drain::Send);
+        }
+        writers_done(generation);
+        timing.finish(Drain::Writers);
+    });
     if queued.is_empty() {
+        drop(join);
         SPARE.set(queued);
         return;
     }
     let send = |copies: &[CopyUp<&ID3D12Resource>]| {
+        let recorded = join.prepare(|| record(copies));
         if crate::cardzones::times() {
             lie(copies);
         }
-        send(copies);
+        send(copies, recorded);
     };
     const STACK_COPIES: usize = 128;
     if let Some(rows) = tails.as_deref().filter(|rows| !rows.is_empty()) {
@@ -4072,6 +4124,72 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         }
     }
     SPARE.set(queued);
+}
+
+#[cfg(test)]
+mod early_copy_tests {
+    use super::WriterJoin;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn record_copy_early_joins_before_every_outcome() {
+        for early in [false, true] {
+            for candidate in [None, Some(Ok(())), Some(Err("no list")), Some(Err("close"))] {
+                let log = RefCell::new(Vec::new());
+                let join = WriterJoin::new(early, || log.borrow_mut().push("join"));
+                let recording = join.prepare(|| {
+                    log.borrow_mut().push("record");
+                    candidate
+                });
+                assert_eq!(recording, if early { candidate } else { None });
+                let mut expected = if early { vec!["record", "join"] } else { vec!["join"] };
+                let next = match recording {
+                    None => "ordinary",
+                    Some(Ok(())) => "execute",
+                    Some(Err(_)) => "fail",
+                };
+                log.borrow_mut().push(next);
+                expected.push(next);
+                assert_eq!(log.into_inner(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn record_copy_early_abandon_and_unwind_join_once() {
+        let n = Cell::new(0);
+        drop(WriterJoin::new(true, || n.set(n.get() + 1)));
+        assert_eq!(n.get(), 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let join = WriterJoin::new(true, || n.set(n.get() + 1));
+            join.prepare::<()>(|| panic!("abandon recording"));
+        }));
+        assert!(result.is_err());
+        assert_eq!(n.get(), 2);
+    }
+
+    #[test]
+    fn record_copy_early_final_writer_can_finish_after_close() {
+        let (closed, ready) = std::sync::mpsc::channel();
+        let source = Cell::new([0u8; 8]);
+        let mut output = [0xff; 10];
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                [1, 2, 3, 4, 5, 6, 7, 8]
+            });
+            let join = WriterJoin::new(true, || source.set(writer.join().unwrap()));
+            let commands = join.prepare(|| {
+                let commands = [(0, 1, 3), (3, 4, 5)];
+                closed.send(()).unwrap();
+                Some(commands)
+            }).unwrap();
+            for (offset, at, len) in commands {
+                output[at..at + len].copy_from_slice(&source.get()[offset..offset + len]);
+            }
+        });
+        assert_eq!(output, [0xff, 1, 2, 3, 4, 5, 6, 7, 8, 0xff]);
+    }
 }
 
 #[cfg(test)]

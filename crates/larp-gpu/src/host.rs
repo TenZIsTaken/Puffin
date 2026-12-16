@@ -315,6 +315,19 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 
+/// A command list recorded but never submitted. Its allocator lease and
+/// list stay together even if Close failed. The caller keeps both ends of
+/// each copy alive until the usual submission retirement.
+enum CopyRecording {
+    Empty,
+    NoList,
+    Recorded {
+        commands: Small,
+        result: windows::core::Result<()>,
+        counts: [u64; 2 * COPY_CLASSES],
+    },
+}
+
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
 /// texture events' uploads; title lists' waits
@@ -486,6 +499,27 @@ fn copy_reclaim() -> Option<&'static Mutex<copy_frontier::Tracker>> {
             && !crate::heapfeed::direct_wanted() && !crate::bufobj::direct_wanted())
             .then(|| Mutex::new(copy_frontier::Tracker::new()))
     }).as_ref()
+}
+
+/// The writer join stays ahead of *all* queue work. Restrict overlap to
+/// ordinary native COPY lists without alternate consumers or a trace whose
+/// capture point would otherwise move across recording.
+fn record_copy_early() -> bool {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("LARP_RECORD_COPY_EARLY").is_some_and(|v| v == "1")
+                && !on_wine()
+                && !heap_scatter_on()
+                && !crate::heapfeed::direct_wanted()
+                && !crate::bufobj::direct_wanted()
+                && std::env::var_os("LARP_OBJECT_MIRROR").is_none()
+                && std::env::var_os("LARP_COPY_REPLAY_CAPTURE").is_none()
+        })
+    }
+    #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+    false
 }
 
 /// Only the last two independent upload batches of one submission. The
@@ -8685,9 +8719,20 @@ impl Host {
                 drop(_zone);
                 zones.to(crate::submitzones::Place::HeapSend);
                 drained = true;
-                crate::heapfeed::send(number, |heap| {
-                    if pairable_uploads(&copies, heap, |resource| resource.as_raw() as usize) {
-                        self.copy_batches(number, [copies.as_slice(), heap]);
+                let pairable = |heap: &[CopyUp<&ID3D12Resource>]| {
+                    pairable_uploads(&copies, heap, |resource| resource.as_raw() as usize)
+                };
+                crate::heapfeed::send(number, record_copy_early(), |heap| {
+                    // The two-list path must send the owned list before
+                    // recording the heap list. Only prepare a single pair.
+                    pairable(heap).then(|| self.record_copy_batches([copies.as_slice(), heap]))
+                }, |heap, recorded| {
+                    if recorded.is_some() || pairable(heap) {
+                        if let Some(list) = recorded {
+                            self.execute_recorded_copies(number, list);
+                        } else {
+                            self.copy_batches(number, [copies.as_slice(), heap]);
+                        }
                         #[cfg(feature = "replay")]
                         {
                             paired_rows = heap.len();
@@ -8808,7 +8853,16 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
-        crate::heapfeed::send(number, |copies| {
+        let early = record_copy_early()
+            && !prelude.as_ref().is_some_and(|batch| batch.heap_scatter.is_some())
+            && HEAP_SCATTER.get().and_then(Option::as_ref).is_none();
+        crate::heapfeed::send(number, early, |copies| {
+            Some(self.record_copy_batches([copies]))
+        }, |copies, recorded| {
+            if let Some(list) = recorded {
+                self.execute_recorded_copies(number, list);
+                return;
+            }
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
@@ -9013,17 +9067,28 @@ impl Host {
         let _zone = larp_tracy::zone!("copy_send");
         #[cfg(feature = "replay")]
         copy_stream::record(&batches);
+        let recording = self.record_copy_batches(batches);
+        self.execute_recorded_copies(number, recording);
+    }
+
+    /// Purely command recording. Source stores by a drained generation may
+    /// still be in progress. Neither the planner nor CopyBufferRegion/Close
+    /// reads the mapped bytes. Never send or retire an upload from here.
+    fn record_copy_batches<R: std::borrow::Borrow<ID3D12Resource>, const N: usize>(
+        &self,
+        batches: [&[CopyUp<R>]; N],
+    ) -> CopyRecording {
         let plans = batches.map(|copies| copy_stream::prepare(copies.len(), |i| copies[i].upload()));
         if plans.iter().all(copy_stream::Plan::is_empty) {
-            return;
+            return CopyRecording::Empty;
         }
         let Some((lease, list)) = self.copy_list() else {
-            fail(format_args!("no list for the copy queue"));
+            return CopyRecording::NoList;
         };
         let mut counts = [0; 2 * COPY_CLASSES];
-        // SAFETY: the list's last submission finished; the caller keeps the
-        // source and destination buffers alive until this one finishes.
-        let sent = unsafe {
+        // SAFETY: exclusively owned open list on a leased allocator. Every
+        // resource and byte range has been fixed by the original drain.
+        let result = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 for (copies, plan) in batches.into_iter().zip(&plans) {
                     plan.emit(|i| copies[i].upload(), |index, at, offset, len| {
@@ -9033,13 +9098,29 @@ impl Host {
                         counts[2 * copy.class as usize + 1] += len;
                     });
                 }
-                list.Close()?;
-                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
-                Ok(())
+                list.Close()
             })
         };
-        if let Err(e) = sent {
+        CopyRecording::Recorded { commands: (lease, list), result, counts }
+    }
+
+    /// All staging writers have joined. The original submission lock and
+    /// upload retention obligations cover this list, as for copy_send.
+    fn execute_recorded_copies(&self, number: u64, recording: CopyRecording) {
+        let ((lease, list), result, counts) = match recording {
+            CopyRecording::Empty => return,
+            CopyRecording::NoList => fail(format_args!("no list for the copy queue")),
+            CopyRecording::Recorded { commands, result, counts } => (commands, result, counts),
+        };
+        if let Err(e) = result {
             fail(format_args!("copies could not be sent on the copy queue ({e})"));
+        }
+        // SAFETY: closed with all source stores complete and each buffer
+        // retained until its original copy or full completion frontier.
+        unsafe {
+            crate::submitzones::host(|| {
+                crate::residency::execute(&self.copy_queue, &[Some((*list).clone())]);
+            });
         }
         keep_copy(number, (lease, list));
         for (counter, count) in COPY_COUNTS.iter().zip(counts) {
