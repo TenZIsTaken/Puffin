@@ -232,6 +232,52 @@ fn recordings(keys: &str) -> (Vec<(&str, &str)>, HashMap<String, Vec<u8>>) {
 }
 
 #[test]
+#[ignore = "trusted archived mesh bindings, SDK and a new private output directory"]
+fn archived_mesh_bindings() {
+    use std::fmt::Write;
+    let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    // The actual 1M heap reserves the last slot and the title/null
+    // boundary below the 131072 singles and 262144 staged views.
+    // Default compiler globals omit the driver's heap clamps.
+    emit::set_view_heap_limit(999_999);
+    emit::set_view_title_limit(606_782);
+    assert_eq!(emit::heap_view_slot(), 606_783);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (_, data) = recordings(&keys);
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_MESH_BIND_DIR").unwrap());
+    assert!(dir.is_absolute());
+    std::fs::create_dir(&dir).unwrap();
+    let mut ids: Vec<_> = data.keys().collect();
+    ids.sort();
+    for id in ids {
+        let source = &data[id];
+        let t = emit::translate(source).unwrap();
+        verify(&mut check, &t);
+        let indexed = t.indexed_srv_inputs().unwrap().len();
+        let mut report = format!(
+            "source={}\nmodule={}\nroot={}\nwidth={}\nindexed={indexed}\nbundle={}\npacked={}\ntable={:?}\nroots={:?}\npromoted={:?}\n",
+            blake3::hash(source), blake3::hash(&t.dxil), t.root_dwords(), t.user_data_dwords(),
+            t.promoted_bundle, t.packed_shifts, t.promoted_table_srvs, t.root_srvs, t.promoted_srvs,
+        );
+        for row in &t.user_data {
+            writeln!(report, "row={},{},{:?},{}", row.index, row.slot, row.root, row.dword).unwrap();
+        }
+        for key in crate::SWITCHES {
+            if let Ok(value) = std::env::var(key) {
+                assert!(!value.contains(['\r', '\n']));
+                writeln!(report, "{key}={value}").unwrap();
+            }
+        }
+        eprintln!("mesh-bind {id} {:?} root={} width={} indexed={indexed} bundle={}",
+            t.stage, t.root_dwords(), t.user_data_dwords(), t.promoted_bundle);
+        std::fs::write(dir.join(format!("{id}.base.dxil")), &t.dxil).unwrap();
+        std::fs::write(dir.join(format!("{id}.bind.txt")), report).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "trusted archived mesh inputs, SDK and fresh private sibling output"]
 fn archived_table_siblings() {
     let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();

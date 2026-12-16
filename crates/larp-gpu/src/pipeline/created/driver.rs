@@ -94,6 +94,11 @@ fn archived_graphics_driver() {
             assert!(names.len() < 2 || names[0].1 != names[1].1);
         }
         assert!(!pso.compute && pso.stages.len() == 2);
+        if first == "4d13d75c51c8ffca"
+            && let Some(dir) = env::var_os("LARP_TEST_MESH_BIND_DIR")
+        {
+            check_mesh_binding(&pso.stages[0], PathBuf::from(dir));
+        }
         let mut words = 0;
         let mut replacements = 0;
         for stage in &pso.stages {
@@ -211,4 +216,51 @@ fn archived_graphics_driver() {
     if env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
         assert!(twins > 0, "no compatible grading PSO");
     }
+}
+
+fn check_mesh_binding(stage: &crate::pipeline::host::Stage, dir: PathBuf) {
+    use crate::pipeline::host::SrvTarget;
+    assert!(dir.is_absolute() && !stage.fallback && !stage.lean && !stage.quad);
+    let t = stage.translated();
+    assert!(!t.replaced && t.host.packed_shifts);
+    let bytes = t.dxil.lock().unwrap().clone().unwrap();
+    let expected = fs::read(dir.join("4d13d75c51c8ffca.base.dxil")).unwrap();
+    if expected != &*bytes {
+        let difference = expected.iter().zip(bytes.iter()).position(|(a, b)| a != b);
+        eprintln!("actual/expected {} / {} bytes, first delta {:?}, root={} tables={:?}",
+            bytes.len(), expected.len(), difference, t.host.root_dwords(), t.host.promoted_table_srvs);
+        let dst = PathBuf::from(env::var_os("LARP_DATA_DIR").unwrap());
+        fs::create_dir_all(&dst).unwrap();
+        let mut copy = fs::File::create_new(dst.join("4d13.driver.dxil")).unwrap();
+        std::io::Write::write_all(&mut copy, &bytes).unwrap();
+    }
+    assert_eq!(blake3::hash(&bytes), blake3::hash(&expected));
+    let mode = env::var("LARP_MESH_BIND").unwrap_or_default();
+    let (root, width) = match mode.as_str() {
+        "" => (17, 12),
+        "singles" => (16, 8),
+        "bundle" => (14, 8),
+        _ => panic!("unexpected layout"),
+    };
+    assert_eq!(stage.user_data.unwrap().1, width);
+    assert_eq!(t.host.root_dwords(), root);
+    let entries = [40, 43, 60];
+    if mode == "bundle" {
+        let plan = stage.promoted_bundle.as_ref().unwrap();
+        assert!(stage.promoted_table_srvs.is_empty());
+        assert_eq!(plan.count, 3);
+        assert_eq!(plan.entries, [(0,15,0,40,11), (1,14,0,43,11), (2,13,0,60,11)]);
+    } else {
+        assert!(stage.promoted_bundle.is_none());
+        assert_eq!(stage.promoted_table_srvs.len(), 3);
+        let mut distinct = HashSet::new();
+        for (i, &(shift, slot, entry, shape, target)) in stage.promoted_table_srvs.iter().enumerate() {
+            assert_eq!((shift, slot, entry, shape), (15 - i as u8, 0, entries[i], 11));
+            match target {
+                SrvTarget::Table(p) => assert!(mode == "singles" && distinct.insert(p)),
+                SrvTarget::Word(w) => assert!(mode.is_empty() && usize::from(w) == i + 6),
+            }
+        }
+    }
+    eprintln!("raw mesh checked width={width} root={root} mode={mode:?}");
 }
