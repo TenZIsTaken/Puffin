@@ -93,6 +93,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod balance;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod packed;
 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
@@ -121,6 +122,7 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    balance::frame();
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     work_trace::frame();
     #[cfg(feature = "replay")]
@@ -356,6 +358,10 @@ impl Front {
         self.retain(pipeline);
         self.hint.enabled = pso_hints();
         self.hint.bind(pipeline as usize);
+        if self.hint.enabled && !pipeline.is_null() {
+            // SAFETY: retained until close or abandonment above.
+            unsafe { crate::pipeline::hint_binding(pipeline) };
+        }
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -363,6 +369,10 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if self.hint.enabled && op == Plain::SET_PIPELINE as u64 {
+            // SAFETY: SET_PIPELINE retained its interface before put.
+            unsafe { crate::pipeline::hint_binding(args[0] as This) };
         }
         if self.hint.enabled && let Some((pipeline, mask)) = self.hint.observe(op, args) {
             // SAFETY: begin and SET_PIPELINE retain their argument before
@@ -465,6 +475,11 @@ impl Front {
             self.refs = Vec::new();
         }
         if !schedule {
+            // A queued recording may just have crossed the backlog limit
+            // without adding another entry or notifying another worker.
+            if !self.closed && balance::elastic() && recording.owner.load(Relaxed) == 0 {
+                balance::grew(recording);
+            }
             // A thread (of ours, or the title's) is on it and takes this
             // chunk too, in order.
             return;
@@ -479,12 +494,13 @@ impl Front {
         }
         let wake = {
             let mut ready = held(&READY);
-            if recording.required.load(Acquire) {
+            let required = recording.required.load(Acquire);
+            if required {
                 ready.queue.push_front(recording.clone());
             } else {
                 ready.queue.push_back(recording.clone());
             }
-            ready.idle != 0
+            ready.idle != 0 && (required || balance::wake_background())
         };
         if wake {
             WORK.notify_one();
@@ -620,11 +636,12 @@ struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
     oldest_next: bool,
+    admissions: balance::Admissions,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0, oldest_next: false }
+        Self { queue: VecDeque::new(), idle: 0, oldest_next: false, admissions: balance::Admissions::EMPTY }
     }
 }
 
@@ -772,14 +789,14 @@ impl StreamPressure {
 
     #[inline]
     fn pressure(&self) -> Pressure {
-        if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
+        if !stream_enabled() || (self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8) {
             return Pressure::Calm;
         }
         // Gate all three consumers together: admission, chunk yields and
         // boost limits. Check the placement hint even if it arrived late.
         let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
         let shed = can_shed(frame_threads(), physical, background);
-        self.sample(stream_ms(std::time::Instant::now()), stream_enabled(), shed)
+        self.sample(stream_ms(std::time::Instant::now()), true, shed)
     }
 }
 
@@ -793,17 +810,21 @@ fn stream_pressure() -> Pressure {
 /// Returns the same feature switch for the reader's urgent boost.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
     let enabled = stream_enabled();
-    if enabled {
+    if enabled || balance::elastic() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
-        bus.pressure();
+        if enabled {
+            bus.pressure();
+        }
     }
     enabled
 }
 
-/// A zero-sized queue entry marker. Dequeue and queue destruction both
-/// release the count. Failed or inline submissions never acquire it.
+/// Dequeue and queue destruction both release the count. Keep the acquisition
+/// decision across late startup of the deferred worker pool.
 pub(crate) struct DetileQueued {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    tracked: bool,
     #[cfg(test)]
     bus: Arc<StreamPressure>,
 }
@@ -811,10 +832,13 @@ pub(crate) struct DetileQueued {
 impl DetileQueued {
     pub(crate) fn new() -> Self {
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 23) {
+        let tracked = stream_enabled() || balance::elastic();
+        if tracked && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 23) {
             bus.pressure();
         }
         Self {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            tracked,
             #[cfg(test)]
             bus,
         }
@@ -827,7 +851,11 @@ impl Drop for DetileQueued {
         let bus = &self.bus;
         #[cfg(not(test))]
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 24) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let tracked = self.tracked;
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+        let tracked = stream_enabled();
+        if tracked && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 24) {
             bus.pressure();
         }
     }
@@ -851,7 +879,11 @@ impl Submission {
 
 impl Drop for Submission {
     fn drop(&mut self) {
-        SUBMITTING.fetch_sub(1, Release);
+        if let Some(pool) = balance::pool().filter(|p| p.background > p.steady) {
+            balance::RESUME.finish(&SUBMITTING, &READY, &ACTIVE_WORKERS, pool).notify();
+        } else {
+            SUBMITTING.fetch_sub(1, Release);
+        }
     }
 }
 
@@ -1228,8 +1260,11 @@ struct ActiveWorker {
 }
 
 impl ActiveWorker {
-    fn admit(slot: usize) -> Self {
-        ACTIVE_WORKERS.fetch_add(1, AcqRel);
+    fn admit(slot: usize, ready: &mut ReadyQueue, pool: Option<balance::Pool>, r: &Recording) -> Self {
+        let active = ACTIVE_WORKERS.fetch_add(1, AcqRel) + 1;
+        if let Some(p) = pool {
+            ready.admissions.observe(active, ready.queue.len() + 1, p, r);
+        }
         Self { slot, counted: true }
     }
 
@@ -1267,6 +1302,9 @@ fn frame_threads() -> usize {
 
 fn boost_limit(pressure: Pressure, blocked: bool) -> usize {
     if pressure == Pressure::Calm {
+        if let Some(pool) = balance::pool() {
+            return pool.boosts(blocked);
+        }
         return threads();
     }
     let logical = frame_threads();
@@ -1916,6 +1954,9 @@ fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usiz
 fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
+        if let Some(pool) = balance::configure() {
+            return pool.maximum;
+        }
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
         threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit)
     })
@@ -1935,6 +1976,11 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    let pool = balance::pool();
+    if let Some(p) = pool {
+        tracing::info!(steady = p.steady, background = p.background, maximum = p.maximum,
+            "deferred lists: backlog and submission admission (LARP_THIN_BALANCE)");
+    }
     if work::enabled() {
         tracing::info!(words = CHUNK, minimum = work::MIN, bonus = work::BONUS, "weighted deferred list scheduling");
     }
@@ -1963,7 +2009,8 @@ fn start() {
                         if !tried_restore && prio_mode == PriorityMode::Demand && WORKER_SLOTS[slot].is_boosted() {
                             if submitting && let Some(r) = take_required(&mut ready.queue, by_size) {
                                 r.reserve(slot);
-                                break (r, ActiveWorker::admit(slot));
+                                let active = ActiveWorker::admit(slot, &mut ready, pool, &r);
+                                break (r, active);
                             }
                             drop(ready);
                             WORKER_SLOTS[slot].ensure_normal();
@@ -1971,20 +2018,38 @@ fn start() {
                             ready = held(&READY);
                             continue;
                         }
+                        let active = ACTIVE_WORKERS.load(Acquire);
                         let capped = !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready, submitting, by_size) {
+                            && (active >= background_limit(n, stream_pressure())
+                                || balance::storage_capped(pool, active));
+                        let next = if capped {
+                            None
+                        } else if let Some(p) = pool {
+                            balance::take(&mut ready, p, active, submitting)
+                        } else {
+                            take_ready(&mut ready, submitting, by_size)
+                        };
+                        if let Some(r) = next {
                             // Account for admitted workers even in calm frames.
                             // Publish the reservation while READY is locked so
                             // blocked callers can recover a descheduled job.
                             r.reserve(slot);
-                            break (r, ActiveWorker::admit(slot));
+                            let active = ActiveWorker::admit(slot, &mut ready, pool, &r);
+                            break (r, active);
                         }
                         if !tried_restore && prio_mode.peak_priority() > 0 && WORKER_SLOTS[slot].is_boosted() {
                             drop(ready);
                             WORKER_SLOTS[slot].ensure_normal();
                             tried_restore = true;
                             ready = held(&READY);
+                            continue;
+                        }
+                        if submitting && !ready.queue.is_empty()
+                            && pool.is_some_and(|p| p.background > p.steady)
+                            && !balance::RESUME.park(&SUBMITTING)
+                        {
+                            // The last submitter just left. Recheck the
+                            // backlog with background helpers permitted.
                             continue;
                         }
                         ready.idle += 1;
@@ -2159,6 +2224,7 @@ fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut pre
     let threshold = trace_us();
     let prioritize = early_priority();
     let by_size = largest_first();
+    let balanced = balance::pool().is_some();
     let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut priority = None;
     let mut inline = std::time::Duration::ZERO;
@@ -2181,6 +2247,9 @@ fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut pre
                 priority.get_or_insert_with(Submission::begin);
                 r.required.store(true, Release);
             }
+        }
+        if balanced && priority.is_some() {
+            balance::wake_required();
         }
     }
     for &l in lists {
@@ -2226,16 +2295,20 @@ fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut pre
             inline += start.elapsed();
             inline_lists += 1;
         };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake, mut queued) = promote_pending(&mut pending, &READY, by_size);
+        // Claim the first runnable recording and wake eligible workers.
+        // Balanced workers choose directly from the required set.
+        let mut cursor = 0;
+        let (first, wake, mut queued) = if balanced {
+            balance::claim_first(&mut pending, &READY, &mut cursor)
+        } else {
+            promote_pending(&mut pending, &READY, by_size)
+        };
         wake.notify();
         if let Some(rec) = first {
             run_inline(rec);
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
-        let mut cursor = 0;
         loop {
             if queued != 0 {
                 let claimed = steal_next(&pending, &mut cursor, &mut held(&READY).queue);
@@ -2314,6 +2387,9 @@ fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut pre
     let total_us = thin_t0.elapsed().as_micros() as u64;
     let inline_us = inline.as_micros() as u64;
     let sleep_us = sleeping.as_micros() as u64;
+    if (balanced || cfg!(test)) && incomplete != 0 {
+        balance::record(incomplete, inline_lists, reclaimed, total_us, inline_us, sleep_us);
+    }
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
