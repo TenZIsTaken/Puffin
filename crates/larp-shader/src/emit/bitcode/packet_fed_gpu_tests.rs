@@ -4,7 +4,7 @@
 //! byte offsets in the suffix. All data and resources are synthetic.
 
 use super::*;
-use crate::emit::bitcode::opt::table_projection::fed::test_finish;
+use crate::emit::bitcode::opt::table_projection::fed::{test_finish, test_finish_biased};
 
 // Mesh and PS payloads in DWORDs, followed by the selected register count.
 const SHAPES: [(usize, usize, usize); 3] = [(8, 8, 2), (4, 12, 3), (12, 8, 4)];
@@ -12,6 +12,7 @@ const SLOT: u32 = 5;
 const VIEWS: u32 = 8;
 const SOURCE_ROWS: usize = 1 + TURNS * 8;
 const PER_TURN: usize = 13;
+const BIASED_PER_TURN: usize = PER_TURN + 3;
 type Shape = (usize, usize, usize);
 
 /// Match the ordinary promoted constant-offset path, including its raw
@@ -171,9 +172,14 @@ fn shader((m, p, n): Shape) -> Shader {
     s
 }
 
-fn project(shape: Shape, regs: &[(u8, u32)]) -> Option<Vec<u8>> {
+fn project(shape: Shape, regs: &[(u8, u32)], biased: bool) -> Option<Vec<u8>> {
     let (m, p, _) = shape;
-    test_finish(
+    let finish = if biased {
+        test_finish_biased
+    } else {
+        test_finish
+    };
+    finish(
         shader(shape),
         regs,
         emit::heap_view_slot(),
@@ -212,7 +218,7 @@ impl Drop for Settings {
     }
 }
 
-fn programs() -> Vec<[Vec<u8>; 3]> {
+fn programs(biased: bool) -> Vec<[Vec<u8>; 3]> {
     let sdk = emit::validator::Validator::default_path().expect("Windows SDK dxil.dll");
     let mut validator = emit::validator::Validator::load(Some(&sdk)).unwrap();
     SHAPES
@@ -223,12 +229,15 @@ fn programs() -> Vec<[Vec<u8>; 3]> {
                 .collect();
             let ms = mesh(m, true);
             let ordinary = shader(shape).finish();
-            let fed = project(shape, &regs)
+            let fed = project(shape, &regs, biased)
                 .unwrap_or_else(|| panic!("declined complete shape {shape:?}"));
             assert!(ordinary != fed && ordinary == shader(shape).finish());
+            if biased {
+                assert!(fed != project(shape, &regs, false).unwrap());
+            }
             // The last branch touches the final DWORD of its proved range.
             regs[n - 1].1 -= 4;
-            assert!(project(shape, &regs).is_none());
+            assert!(project(shape, &regs, biased).is_none());
             let mut modules = [ms, ordinary, fed];
             for (i, code) in modules.iter_mut().enumerate() {
                 validator
@@ -283,7 +292,19 @@ fn diff(a: &Row, b: &Row) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count()
 }
 
-fn inputs() -> Inputs {
+// The CPU reads the existing packed word once and changes only the suffix.
+// The independent oracle above uses the intended source DWORDs directly.
+fn prebias(packet: &mut Row, suffix: usize, n: usize) {
+    let packed = packet[suffix - 1];
+    for k in 0..n {
+        let at = &mut packet[suffix + k];
+        assert_eq!(*at % 16, 0);
+        *at = at.checked_add(4 * ((packed >> (2 * k)) & 3)).unwrap();
+        assert!(*at as usize + 144 + 8 * k <= SOURCE_ROWS * PITCH);
+    }
+}
+
+fn inputs(biased: bool) -> Inputs {
     assert_eq!(std::mem::size_of::<Row>(), PITCH);
     assert_eq!(TURNS, 8);
     let mut raw = Vec::new();
@@ -349,7 +370,13 @@ fn inputs() -> Inputs {
             assert_eq!(diff(&earlier, &original), 1);
             assert_eq!(diff(&other, &original), 1 + 4 * n);
             let start = cbv.len();
-            cbv.extend([packet, moved, changed, front, branch]);
+            let mut records = [packet, moved, changed, front, branch];
+            if biased {
+                for record in &mut records {
+                    prebias(record, suffix, n);
+                }
+            }
+            cbv.extend(records);
             let mut push = |projected, delta: usize, roots, expected| {
                 strips.push(Strip {
                     shape,
@@ -370,15 +397,39 @@ fn inputs() -> Inputs {
                 push(true, d, roots, expected);
                 push(false, d, roots, expected);
             }
+            if biased {
+                // Flip bit zero in t128's packed field and republish its
+                // byte address. The two source vectors move by one DWORD.
+                let mut low = packet;
+                low[suffix - 1] ^= 1;
+                let mut fields = bias;
+                fields[0] ^= 1;
+                let changed = oracle(dims, &low, &raw, roots, fields);
+                prebias(&mut low, suffix, n);
+                assert_eq!(diff(&low, &records[0]), 2);
+                assert_eq!(diff(&changed, &original), 9);
+                // Negative control: alter just the packed word after
+                // publication. Its output must change, but the projected
+                // loads must still use the unmodified in-range addresses.
+                let mut packed_only = records[0];
+                packed_only[suffix - 1] ^= 1;
+                let mut expected = original;
+                expected[suffix - 1] ^= 1;
+                cbv.extend([low, packed_only]);
+                push(false, 5, roots, changed);
+                push(true, 5, roots, changed);
+                push(true, 6, roots, expected);
+            }
         }
     }
-    assert_eq!(strips.len(), TURNS * SHAPES.len() * PER_TURN);
+    let per_turn = if biased { BIASED_PER_TURN } else { PER_TURN };
+    assert_eq!(strips.len(), TURNS * SHAPES.len() * per_turn);
     Inputs { raw, cbv, strips }
 }
 
 #[test]
 fn source_and_packet_mutations_are_observable() {
-    let probe = inputs();
+    let probe = inputs(false);
     for group in probe.strips.chunks_exact(PER_TURN) {
         let (m, p, n) = SHAPES[group[0].shape];
         let original = &group[0].expected;
@@ -398,13 +449,56 @@ fn source_and_packet_mutations_are_observable() {
 }
 
 #[test]
+fn cpu_bias_changes_only_suffix_and_preserves_aligned_oracles() {
+    let aligned = inputs(false);
+    let biased = inputs(true);
+    assert!(aligned.raw == biased.raw);
+    let mut coverage = [0u8; 4];
+    for (a, b) in aligned
+        .strips
+        .chunks_exact(PER_TURN)
+        .zip(biased.strips.chunks_exact(BIASED_PER_TURN))
+    {
+        let (m, p, n) = SHAPES[a[0].shape];
+        let suffix = m + p;
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(x.expected, y.expected);
+            assert_eq!(x.roots, y.roots);
+            assert_eq!(x.projected, y.projected);
+            let before = &aligned.cbv[x.record];
+            let after = &biased.cbv[y.record];
+            assert_eq!(before[..suffix], after[..suffix]);
+            assert_eq!(before[suffix + n..], after[suffix + n..]);
+            for k in 0..n {
+                let delta = after[suffix + k] - before[suffix + k];
+                assert!(matches!(delta, 0 | 4 | 8 | 12));
+                coverage[k] |= 1 << (delta / 4);
+            }
+        }
+        assert_eq!(diff(&b[0].expected, &b[15].expected), 1);
+        assert_eq!(diff(&b[14].expected, &b[15].expected), 8);
+    }
+    assert_eq!(coverage, [15; 4]);
+}
+
+#[test]
 #[ignore = "isolated Windows SDK DXIL validation only, --exact"]
 fn fed_packet_preflight() {
+    preflight(false);
+}
+
+#[test]
+#[ignore = "isolated Windows SDK CPU-biased DXIL validation, --exact"]
+fn biased_fed_packet_preflight() {
+    preflight(true);
+}
+
+fn preflight(biased: bool) {
     let _settings = Settings::isolate();
-    let modules = programs();
-    let probe = inputs();
+    let modules = programs(biased);
+    let probe = inputs(biased);
     eprintln!(
-        "fed packet programs={} strips={} bounds_rejections={}",
+        "fed packet cpu_bias={biased} programs={} strips={} bounds_rejections={}",
         3 * modules.len(),
         probe.strips.len(),
         modules.len()
@@ -525,6 +619,16 @@ fn run(device: &ID3D12Device, list: &ID3D12GraphicsCommandList6) {
 #[test]
 #[ignore = "isolated native Windows D3D12 mesh and projected pixel readback, --exact"]
 fn fed_packet_readback() {
+    readback(false);
+}
+
+#[test]
+#[ignore = "isolated native Windows D3D12 mesh and CPU-biased pixel readback, --exact"]
+fn biased_fed_packet_readback() {
+    readback(true);
+}
+
+fn readback(biased: bool) {
     assert!(!larp_core::host::on_wine() && std::env::var_os("LARP_WARP").is_none());
     let _settings = Settings::isolate();
     let host = Host::new().unwrap();
@@ -547,7 +651,7 @@ fn fed_packet_readback() {
         eprintln!("fed packet NVIDIA device={:x} wave=32", desc.DeviceId);
     }
 
-    let modules = programs();
+    let modules = programs(biased);
     let mut states = Vec::new();
     for (shape, &(m, p, n)) in SHAPES.iter().enumerate() {
         let [ms, ps, fed] = &modules[shape];
@@ -557,7 +661,7 @@ fn fed_packet_readback() {
         let indexed = host.mesh_pipeline_with(&joint, ms, fed).unwrap();
         states.push([(ordinary, direct), (joint, indexed)]);
     }
-    let Inputs { raw, cbv, strips } = inputs();
+    let Inputs { raw, cbv, strips } = inputs(biased);
     let rows = strips.len() + 2;
     let image = allocation(device, D3D12_HEAP_TYPE_DEFAULT, rows);
     let back = allocation(device, D3D12_HEAP_TYPE_READBACK, rows);
@@ -702,9 +806,10 @@ fn fed_packet_readback() {
             );
         }
     }
+    let per_turn = if biased { BIASED_PER_TURN } else { PER_TURN };
     for (group, shape) in actual[1..rows - 1]
-        .chunks_exact(PER_TURN)
-        .zip(strips.chunks_exact(PER_TURN))
+        .chunks_exact(per_turn)
+        .zip(strips.chunks_exact(per_turn))
     {
         for j in [1, 2, 11, 12] {
             assert_eq!(diff(&group[0], &group[j]), 0);
@@ -718,12 +823,19 @@ fn fed_packet_readback() {
             assert_eq!(diff(&group[0], &group[j]), changed);
             assert_eq!(diff(&group[j], &group[j + 1]), 0);
         }
+        if biased {
+            assert_eq!(diff(&group[0], &group[13]), 9);
+            assert_eq!(diff(&group[13], &group[14]), 0);
+            assert_eq!(diff(&group[0], &group[15]), 1);
+            assert_eq!(diff(&group[14], &group[15]), 8);
+        }
     }
     eprintln!(
-        "fed packet shapes={} turns={TURNS} strips={} guard_rows=2 dwords={} slot={SLOT} mutation_pairs={}",
+        "fed packet cpu_bias={biased} shapes={} turns={TURNS} strips={} guard_rows=2 dwords={} slot={SLOT} mutation_pairs={} packed_only={}",
         SHAPES.len(),
         strips.len(),
         rows * 64,
-        4 * TURNS * SHAPES.len()
+        (4 + biased as usize) * TURNS * SHAPES.len(),
+        biased as usize * TURNS * SHAPES.len()
     );
 }

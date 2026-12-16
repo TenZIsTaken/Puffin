@@ -8,6 +8,7 @@ use super::{
 use crate::emit::{self, HostShader, PROMOTED_SRV_BASE, USER_PROMOTED_SRV_SHIFTS, USER_ZERO};
 use crate::{HwStage, RootType};
 use std::cell::RefCell;
+mod biased;
 
 struct Request {
     regs: Vec<(u8, u32)>,
@@ -19,7 +20,7 @@ struct Request {
 }
 
 thread_local! {
-    static REQUEST: RefCell<Option<Request>> = const { RefCell::new(None) };
+    static REQUEST: RefCell<Option<(Request,bool)>> = const { RefCell::new(None) };
 }
 
 struct Reset;
@@ -38,18 +39,46 @@ pub(in crate::emit) fn test_finish(
     zero: u32,
     shifts: u32,
 ) -> Option<Vec<u8>> {
+    test_variant(s, regs, heap, suffix, zero, shifts, false)
+}
+
+#[cfg(all(test, windows, feature = "host"))]
+pub(in crate::emit) fn test_finish_biased(
+    s: Shader,
+    regs: &[(u8, u32)],
+    heap: u32,
+    suffix: u32,
+    zero: u32,
+    shifts: u32,
+) -> Option<Vec<u8>> {
+    test_variant(s, regs, heap, suffix, zero, shifts, true)
+}
+
+#[cfg(all(test, windows, feature = "host"))]
+fn test_variant(
+    s: Shader,
+    regs: &[(u8, u32)],
+    heap: u32,
+    suffix: u32,
+    zero: u32,
+    shifts: u32,
+    biased: bool,
+) -> Option<Vec<u8>> {
     assert!(REQUEST.with_borrow(Option::is_none));
-    REQUEST.set(Some(Request {
-        regs: regs.to_vec(),
-        heap,
-        suffix,
-        zero,
-        shifts,
-        accepted: None,
-    }));
+    REQUEST.set(Some((
+        Request {
+            regs: regs.to_vec(),
+            heap,
+            suffix,
+            zero,
+            shifts,
+            accepted: None,
+        },
+        biased,
+    )));
     let _reset = Reset;
     let result = s.finish();
-    (REQUEST.take()?.accepted == Some(true)).then_some(result)
+    (REQUEST.take()?.0.accepted == Some(true)).then_some(result)
 }
 
 /// Re-emit the selected shifted PS. The caller must match the unmodified
@@ -63,6 +92,31 @@ pub fn project_fed_pixel(
     linked: bool,
     registers: &[u8],
     heap: u32,
+) -> Option<Vec<u8>> {
+    projected(source, base, prefix, linked, registers, heap, false)
+}
+
+/// The same proof as project_fed_pixel. The suffix words must include
+/// their original two-bit shifts in bytes. Other packed fields stay live.
+pub fn project_biased_pixel(
+    source: &[u8],
+    base: &HostShader,
+    prefix: u32,
+    linked: bool,
+    registers: &[u8],
+    heap: u32,
+) -> Option<Vec<u8>> {
+    projected(source, base, prefix, linked, registers, heap, true)
+}
+
+fn projected(
+    source: &[u8],
+    base: &HostShader,
+    prefix: u32,
+    linked: bool,
+    registers: &[u8],
+    heap: u32,
+    biased: bool,
 ) -> Option<Vec<u8>> {
     let suffix = prefix.checked_add(base.user_data_dwords())?;
     let word = |code| {
@@ -107,26 +161,34 @@ pub fn project_fed_pixel(
         shifts: word(USER_PROMOTED_SRV_SHIFTS)?,
         accepted: None,
     };
-    REQUEST.set(Some(request));
+    REQUEST.set(Some((request, biased)));
     let _reset = Reset;
     let dxil = if linked {
         emit::relocate_linked_pixel(source, base, prefix)
     } else {
         emit::relocate_pixel(source, base, prefix)
     }?;
-    (REQUEST.take()?.accepted == Some(true)).then_some(dxil)
+    (REQUEST.take()?.0.accepted == Some(true)).then_some(dxil)
 }
 
 pub(in crate::emit) fn apply(s: &mut Shader) -> bool {
     REQUEST.with_borrow_mut(|request| {
-        let Some(r) = request else { return false };
+        let Some((r, biased)) = request else {
+            return false;
+        };
         if r.accepted.replace(false).is_some() {
             return false;
         }
         let Some(plan) = inspect(s, r) else {
             return false;
         };
-        rewrite(s, r, plan);
+        if *biased {
+            if !biased::rewrite(s, r, plan) {
+                return false;
+            }
+        } else {
+            rewrite(s, r, plan);
+        }
         r.accepted = Some(true);
         true
     })
@@ -300,7 +362,7 @@ fn inspect(s: &Shader, r: &Request) -> Option<Plan> {
     Some(plan)
 }
 
-fn update_metadata(s: &mut Shader, r: &Request, cb:u32) {
+fn update_metadata(s: &mut Shader, r: &Request, cb: u32) {
     s.root_srvs
         .retain(|v| !r.regs.iter().any(|&(reg, _)| v.0 == reg));
     // Only static declarations require this flag. As in indexed_srvs,
@@ -322,8 +384,13 @@ fn update_metadata(s: &mut Shader, r: &Request, cb:u32) {
 }
 
 fn rewrite(s: &mut Shader, r: &Request, plan: Plan) {
-    let Plan {cb,zero,remove,sites}=plan;
-    update_metadata(s,r,cb);
+    let Plan {
+        cb,
+        zero,
+        remove,
+        sites,
+    } = plan;
+    update_metadata(s, r, cb);
     let mut offsets = Vec::new();
     let mut heap = None;
     for b in 0..s.m.blocks.len() {

@@ -411,6 +411,21 @@ fn archived_relocate_pixel() {
 #[test]
 #[ignore = "private archived pairs and Windows SDK, no device"]
 fn archived_fed_packets() {
+    let (project, ext, action) = if std::env::var_os("LARP_TEST_BIASED").is_some() {
+        (
+            emit::project_biased_pixel
+                as fn(&[u8], &HostShader, u32, bool, &[u8], u32) -> Option<Vec<u8>>,
+            "biased",
+            "biased",
+        )
+    } else {
+        (
+            emit::project_fed_pixel
+                as fn(&[u8], &HostShader, u32, bool, &[u8], u32) -> Option<Vec<u8>>,
+            "fed",
+            "projected",
+        )
+    };
     use emit::validator::Validator;
     let mut sdk = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
     emit::set_host_nvidia(true);
@@ -464,9 +479,9 @@ fn archived_fed_packets() {
             .map(|v| format!("{}:{}", v.0, v.3))
             .collect::<Vec<_>>()
             .join(",");
-        assert!(emit::project_fed_pixel(source, &ps, offset, linked, &[], heap).is_none());
-        assert!(emit::project_fed_pixel(source, &ps, offset, linked, &regs, heap + 1).is_none());
-        let Some(result) = emit::project_fed_pixel(source, &ps, offset, linked, &regs, heap) else {
+        assert!(project(source, &ps, offset, linked, &[], heap).is_none());
+        assert!(project(source, &ps, offset, linked, &regs, heap + 1).is_none());
+        let Some(result) = project(source, &ps, offset, linked, &regs, heap) else {
             eprintln!("declined {first}+{pixel}");
             continue;
         };
@@ -475,12 +490,10 @@ fn archived_fed_packets() {
         assert!(dynamic(source, &ps, offset).unwrap() == baseline);
         let stem = format!("{first}.{pixel}.{offset}");
         std::fs::write(dir.join(format!("{stem}.dynamic.dxil")), baseline).unwrap();
-        std::fs::write(dir.join(format!("{stem}.fed.dxil")), result).unwrap();
-        eprintln!(
-            "projected {first}+{pixel} offset={offset} suffix={suffix} heap={heap} raw={raw}"
-        );
+        std::fs::write(dir.join(format!("{stem}.{ext}.dxil")), result).unwrap();
+        eprintln!("{action} {first}+{pixel} offset={offset} suffix={suffix} heap={heap} raw={raw}");
         accepted += 1;
     }
-    eprintln!("fed projection pairs={} accepted={accepted}", pairs.len());
+    eprintln!("{ext} projection pairs={} accepted={accepted}", pairs.len());
     assert!(accepted > 0);
 }
