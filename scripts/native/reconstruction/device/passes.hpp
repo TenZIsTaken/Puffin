@@ -155,19 +155,25 @@ public:
         phase = Phase::evaluated;
     }
 
-    void sharpen(List* list) {
+    template<class Mark> void sharpen(List* list, Mark after_rr) {
         expect(list, Phase::evaluated);
         batch(Scratch, Final, [](UINT) { return srv; });
+        // Include the RR output's UAV -> SRV dependency in reconstruction.
+        // Do not introduce an additional global drain between stages.
+        after_rr();
         filter.dispatch(list, heap.Get(), sharpen_table, sharpen_words, 320, 180);
         batch(Scratch, Final, rest);
         phase = Phase::filtered;
     }
 
-    // After the last measured command. Copy all seven results before reuse,
-    // then restore guide inputs to non-pixel SRV and scratch/final to UAV.
-    void checkpoint(List* list) {
+    void sharpen(List* list) { sharpen(list, [] {}); }
+
+    // Account for the dependency on final UAV writes before the last mark.
+    // Readbacks start after that mark and cannot overlap the next frame.
+    template<class Mark> void checkpoint(List* list, Mark after_writes) {
         expect(list, Phase::filtered);
         batch(Diffuse, Count, [](UINT) { return source; });
+        after_writes();
         for (UINT i = Diffuse; i < Count; ++i) {
             auto from = texel(i);
             auto to = placed(readback.Get(), footprints[i]);
@@ -176,6 +182,7 @@ public:
         batch(Diffuse, Count, rest);
         phase = Phase::copied;
     }
+    void checkpoint(List* list) { checkpoint(list, [] {}); }
 
     // Caller must signal this fence on the submission queue *after* the
     // recorded list. A fence value alone cannot prove that ordering.

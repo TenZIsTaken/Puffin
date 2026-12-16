@@ -51,7 +51,7 @@ def main():
     if not dxc or not cl:
         raise RuntimeError("use x64 VS and Windows SDK tools")
     out.mkdir()
-    inputs = (Path(__file__), HERE / "session.hpp", HERE / "replay.cpp", RR / "sequence.hpp",
+    inputs = (Path(__file__), HERE / "session.hpp", HERE / "replay.cpp", HERE / "timestamps.hpp", RR / "sequence.hpp",
               RR / "device/passes.hpp", RR / "device/programs.hpp", RR.parent / "select-raw/context.hpp",
               RR / "build.py", guide.CONVERT, sharpen, guides, rcas, Path(dxc), Path(cl))
     receipt = dict(sdk=SDK, commands=[], inputs={str(x): digest(x.read_bytes()) for x in inputs},
