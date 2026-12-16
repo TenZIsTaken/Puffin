@@ -169,6 +169,34 @@ class Discovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalidated"):
             rr.analyze(self.root)
 
+    def test_projection_uses_interval_denominator_and_requires_consistent_settings(self):
+        rows = []
+        for line in self.text.splitlines():
+            rows.append(line)
+            if rr.STREAM in line:
+                rows.append(f"{line.split()[0]} {rr.PROJECTION} stages=14.00 fallback=6.00 failed=0.00 "
+                            "rows=100.00 fed=25.00 staged=10.00 bundles=10.00 reused=2.00 "
+                            "compiled_total=5 live_bytes=200 peak_bytes=400")
+        path = self.root / "launcher.log"
+        path.write_text("\n".join(rows))
+        seal(self.root)
+        with self.assertRaisesRegex(ValueError, "promoted SRV setting"):
+            rr.analyze(self.root, True)
+        meta = v.load(self.root / "run.json")
+        meta["env"]["LARP_PROMOTED_PROGRAM"] = "1"
+        save(self.root / "run.json", meta)
+        seal(self.root)
+        result = rr.analyze(self.root, True)
+        values = result["promoted_srvs"]
+        self.assertEqual(values["frames"], result["submission"]["frames"])
+        self.assertEqual(values["fractions"], dict(attempted=.7, row_reuse=.35, bundle_reuse=.2))
+        self.assertEqual(values["gauges"]["peak_bytes"]["max"], 400)
+        rows.pop(next(i for i, row in enumerate(rows) if rr.PROJECTION in row))
+        path.write_text("\n".join(rows))
+        seal(self.root)
+        with self.assertRaisesRegex(ValueError, "missing/duplicate"):
+            rr.analyze(self.root)
+
     def test_invalid_still_fails_if_marker_removed(self):
         ledger = self.root / "telemetry-sha256.json"
         data = v.load(ledger)

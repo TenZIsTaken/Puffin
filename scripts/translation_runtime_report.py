@@ -28,9 +28,11 @@ PACKED = "the fed graphics heap's sharded gaps (LARP_CARD_TIMES)"
 TRIM = "mip read pool idle trimming"
 CACHE = "shader and mip caches"
 PRESENT = "present interval sequence"
+PROJECTION = "promoted SRV projection per frame"
 BACKING = 16 << 20
 GAUGES = ("live_bytes", "peak_bytes", "compiled_total", "backings", "busy_bytes")
 FIELDS = {
+    PROJECTION: "stages fallback failed rows fed staged bundles reused compiled_total live_bytes peak_bytes",
     BIND: "selected prior fallback words patches bindings setters live_bytes peak_bytes compiled_total",
     DENSE: "built eligible_prior entries",
     THIN: "runs setters planned fused misses compiled",
@@ -142,7 +144,7 @@ def read_fields(label, tail):
         if label == CLOSE and key == "requested":
             require(value == "false", "unexpected parallel close")
             continue
-        if label in (BIND, DENSE) and key not in GAUGES:
+        if label in (BIND, DENSE, PROJECTION) and key not in GAUGES:
             data[key] = rate(value)
         else:
             require(value.isdecimal(), f"invalid {key} in {label}")
@@ -226,7 +228,7 @@ def bundle(groups, *labels):
             require(values["installed"] <= values["cuts"] and values["backings"] <= 32
                     and values["busy_bytes"] <= values["backings"] * BACKING
                     and values["busy_bytes"] % (256 << 10) == 0, "invalid staging pressure")
-        elif name == PRESENT:
+        elif name == PRESENT and "pooled" in values:
             require(values["pooled"] == values["pool_us"] == values["batches"] == 0, "parallel close observed")
         result.append(Sample(times[0], times[-1], values))
     return result
@@ -336,13 +338,31 @@ def summarize(lines, first, last, present_windows, detail=False):
         "backings and busy_bytes sample reserved backing count and occupied regions, excluding ordinary fallback.",
         "packed_saved_cuts is a per-frame rate. It does not measure a byte saving or queue copies avoided.",
     ]
-    return dict(card=card, deferred_setters=setters, submission=submit, staging=staging,
-                idle_reads=reads(bundle(groups, TRIM, CACHE), first, last))
+    result = dict(card=card, deferred_setters=setters, submission=submit, staging=staging,
+                  idle_reads=reads(bundle(groups, TRIM, CACHE), first, last))
+    if groups.get(PROJECTION):
+        # Promoted SRVs use times.len() from the interval report. The card
+        # and the fixed 120-frame deferred-list counters use different clocks.
+        projection = aggregate(PRESENT, PROJECTION)
+        p = projection["per_frame"]
+        projection["fractions"] = dict(
+            attempted=ratio(p["stages"], p["stages"] + p["fallback"]),
+            row_reuse=ratio(p["fed"] + p["staged"], p["rows"]),
+            bundle_reuse=ratio(p["reused"], p["bundles"]))
+        projection["notes"] = [
+            "Rows still require coherent descriptor reads. A hit avoids some resolution work only.",
+            "Rates are rounded per window and sharded counters can straddle the boundary.",
+            "Fallback counts admission declines. Failed counts attempts where binding failed.",
+        ]
+        result["promoted_srvs"] = projection
+    return result
 
 
 def analyze(root, detail=False):
     lines, first, last, play, report, sha = route(root)
     data = summarize(lines, first, last, play.windows, detail)
+    enabled = v.load(root / "run.json")["env"].get("LARP_PROMOTED_PROGRAM") == "1"
+    require(("promoted_srvs" in data) == enabled, "promoted SRV setting and evidence disagree")
     present_count = play.anchors[-1][1] - play.anchors[0][1]
     data["route"] = dict(start=first.isoformat(), stop=last.isoformat(), present_intervals=present_count,
                          mouse=report["mouse"], profile=report["profile"], launcher_sha256=sha)
