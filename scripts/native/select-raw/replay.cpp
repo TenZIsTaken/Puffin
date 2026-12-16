@@ -1,5 +1,9 @@
 // Independent bounded gather comparator. No window, swapchain or title data.
+#if defined(PUFFIN_STRIDE)
+#include "../guarded-stride/fixture.hpp"
+#else
 #include "fixture.hpp"
+#endif
 #include "vs.hpp"
 #include "native.hpp"
 
@@ -28,7 +32,8 @@ struct Trial : Context {
 
     explicit Trial(const Fixture& files) : inputs(files) {
         data = buffer(inputs.raw.size(), D3D12_HEAP_TYPE_DEFAULT, dest);
-        selection = image(width, height, inputFormat, false);
+        selection = direct ? buffer(inputs.selectionBytes().size(), D3D12_HEAP_TYPE_DEFAULT, dest)
+                           : image(width, height, inputFormat, false);
         output = image(width, height, outputFormat, true);
         check = buffer(samples * frame, D3D12_HEAP_TYPE_READBACK, dest);
         counters = buffer(samples * sizeof(Stats), D3D12_HEAP_TYPE_READBACK, dest);
@@ -38,11 +43,15 @@ struct Trial : Context {
         ok(device->CreateQueryHeap(&counts, IID_PPV_ARGS(&stats)), "stats");
         ok(device->CreateQueryHeap(&ticks, IID_PPV_ARGS(&times)), "times");
         auto bytes = upload(inputs.raw);
-        auto texels = upload(inputs.texture);
-        const auto to = texel(selection.Get());
-        const auto from = linear(texels.Get(), layout(selection.Get(), width * sizeof(float)));
+        auto texels = upload(inputs.selectionBytes());
         list->CopyBufferRegion(data.Get(), 0, bytes.Get(), 0, inputs.raw.size());
-        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        if constexpr (direct) {
+            list->CopyBufferRegion(selection.Get(), 0, texels.Get(), 0, inputs.selectionBytes().size());
+        } else {
+            const auto to = texel(selection.Get());
+            const auto from = linear(texels.Get(), layout(selection.Get(), width * sizeof(float)));
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
         transition(data.Get(), dest, pixelState);
         transition(selection.Get(), dest, pixelState);
         finish();
@@ -51,7 +60,7 @@ struct Trial : Context {
     }
 
     void bind() {
-        views = heap(srv, 2);
+        views = heap(srv, direct ? 6u : 2u);
         targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
         device->CreateRenderTargetView(output.Get(), nullptr, targets->GetCPUDescriptorHandleForHeapStart());
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
@@ -61,6 +70,33 @@ struct Trial : Context {
         desc.Buffer.NumElements = words;
         desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
         auto h = views->GetCPUDescriptorHandleForHeapStart();
+        if constexpr (direct) {
+            const auto step = device->GetDescriptorHandleIncrementSize(srv);
+            // Slot zero stays null. The four record views vary in length
+            // on one allocation so physical ends cannot mask a bounds bug.
+            device->CreateShaderResourceView(nullptr, &desc, h);
+            h.ptr += step;
+            desc.Buffer.NumElements = pixels;
+            device->CreateShaderResourceView(selection.Get(), &desc, h);
+            for (U size : {4096u, 4095u, 23u, 22u}) {
+                h.ptr += step;
+                desc.Buffer.NumElements = size;
+                device->CreateShaderResourceView(data.Get(), &desc, h);
+            }
+            D3D12_ROOT_PARAMETER1 b{};
+            b.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            b.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            b.Constants = {0, 0, 4};
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC layoutDesc{};
+            layoutDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            layoutDesc.Desc_1_1 = {1, &b, 0, nullptr,
+                D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+            ComPtr<ID3DBlob> binary, diagnostics;
+            ok(D3D12SerializeVersionedRootSignature(&layoutDesc, &binary, &diagnostics), "indexed layout");
+            ok(device->CreateRootSignature(0, binary->GetBufferPointer(), binary->GetBufferSize(),
+                                           IID_PPV_ARGS(&root)), "indexed root");
+            return;
+        }
         device->CreateShaderResourceView(data.Get(), &desc, h);
         h.ptr += device->GetDescriptorHandleIncrementSize(srv);
         device->CreateShaderResourceView(selection.Get(), nullptr, h);
@@ -122,16 +158,17 @@ struct Trial : Context {
         list->RSSetViewports(1, &view);
         list->RSSetScissorRects(1, &scissor);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->SetGraphicsRootSignature(root.Get());
         ID3D12DescriptorHeap* heaps[] = {views.Get()};
         list->SetDescriptorHeaps(1, heaps);
-        list->SetGraphicsRootDescriptorTable(0, views->GetGPUDescriptorHandleForHeapStart());
+        list->SetGraphicsRootSignature(root.Get());
+        if constexpr (!direct)
+            list->SetGraphicsRootDescriptorTable(0, views->GetGPUDescriptorHandleForHeapStart());
         const auto h = targets->GetCPUDescriptorHandleForHeapStart();
         list->OMSetRenderTargets(1, &h, FALSE, nullptr);
     }
     void select(U n, U arm) {
         list->SetPipelineState(pso[arm].Get());
-        list->SetGraphicsRoot32BitConstants(1, 4, inputs.constants.data() + n * sizeof(Pixel), 0);
+        list->SetGraphicsRoot32BitConstants(direct ? 0u : 1u, 4, inputs.constants.data() + n * sizeof(Pixel), 0);
     }
     Bytes copy(Resource& r, size_t count) {
         Bytes out(count);
@@ -150,7 +187,8 @@ struct Trial : Context {
         for (U i = 0; i < samples; ++i) {
             select(i / arms, i % arms);
             const float poison[4] = {123, 213, 39, 28};
-            list->ClearRenderTargetView(targets->GetCPUDescriptorHandleForHeapStart(), poison, 0, nullptr);
+            const float clear[4]{};
+            list->ClearRenderTargetView(targets->GetCPUDescriptorHandleForHeapStart(), direct ? clear : poison, 0, nullptr);
             list->BeginQuery(stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
             list->DrawInstanced(3, 1, 0, 0);
             list->EndQuery(stats.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);

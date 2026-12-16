@@ -1,31 +1,13 @@
 #pragma once
-#include "context.hpp"
-#include <algorithm>
-#include <cmath>
+#include "common.hpp"
 
 namespace select_raw {
-constexpr U width = 256, height = 128, pixels = width * height;
-constexpr U cases = 16, arms = 3, words = 4096;
-using Pixel = std::array<U, 4>;
-static_assert(sizeof(Pixel) == 16);
-constexpr U frame = pixels * sizeof(Pixel);
-
-inline Bytes pinned(const std::filesystem::path& directory, const char* name,
-                    size_t length, const char* hash) {
-    auto b = read(directory / name, length);
-    require(b.size() == length && digest(b) == hash, name);
-    return b;
-}
-template<class T>
-T get(const unsigned char* data, size_t i) {
-    T value{};
-    std::memcpy(&value, data + i * sizeof(T), sizeof(T));
-    return value;
-}
+constexpr bool direct = false;
 
 // Pin shader bytes as well as inputs. No arbitrary user DXIL is submitted to the driver.
 struct Fixture {
     Bytes control, candidate, raw, texture, constants, expected;
+    const Bytes& selectionBytes() const { return texture; }
     explicit Fixture(const std::filesystem::path& dir) :
         control(pinned(dir, "control.dxil", 13998,
             "2e8a2ff4ff64d0f06d32dfd6e72514e43333fe12710532c66fc09fa2c4dd7676")),

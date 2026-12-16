@@ -29,18 +29,26 @@ def describe(values):
                 mean=fmean(values), high=max(values))
 
 
-def audit(payload):
+def audit(payload, *, stride=False):
     lines = payload.decode("ascii").splitlines()
     need(len(lines) == 8 + 48 * 6, "length")
     need(lines[0] == "cpu_pixels=524288 exact_uint4=1", "CPU")
     header = HEADER.fullmatch(lines[1])
     need(header, "device")
     hz = int(header[1])
-    need(lines[2] == f"pipeline=0 bytes=13998 sha256={CONTROL}", "control")
-    need(lines[3] == f"pipeline=1 bytes=5222 sha256={CANDIDATE}", "candidate")
+    if stride:
+        control = "b8a02295b5de47b29060cff4436543a8574fd7891bafdeeced5f138169e64f5a"
+        candidate = "80056be31e9f22f0edae82a24e9616e9fe11e9bdf00a88a82a83d841ed29fe5a"
+        sizes = 4486, 4982
+        expected = ("exact_frames=48 pixels_each=32768 sha256="
+                    "714e2ac3544c1d6170df814b5e01e0ff0bef3064a4b3a4d1f3758f732b2b5002")
+    else:
+        control, candidate, sizes, expected = CONTROL, CANDIDATE, (13998, 5222), VERIFIED
+    need(lines[2] == f"pipeline=0 bytes={sizes[0]} sha256={control}", "control")
+    need(lines[3] == f"pipeline=1 bytes={sizes[1]} sha256={candidate}", "candidate")
     native = NATIVE.fullmatch(lines[4])
-    need(native and native[2] not in (CONTROL, CANDIDATE), "reference")
-    need(lines[5] == lines[-2] == VERIFIED and lines[-1] == "complete", "images")
+    need(native and native[2] not in (control, candidate), "reference")
+    need(lines[5] == lines[-2] == expected and lines[-1] == "complete", "images")
     times = {}
     last = 0
     for i, line in enumerate(lines[6:-2]):
@@ -56,8 +64,12 @@ def audit(payload):
     groups = {}
     # 0..7 are full gathers. 8..10 include partial views, 11..13 all zero,
     # 14..15 start outside the view and wrap into it.
-    for name, members in (("interior", range(8)), ("partial", range(8, 11)),
-                          ("outside", range(11, 14)), ("wrap", range(14, 16))):
+    partitions = (("interior", range(8)), ("partial", range(8, 11)),
+                  ("outside", range(11, 14)), ("wrap", range(14, 16)))
+    if stride:
+        # Both groups exercise mixed addresses, including wrapped indices.
+        partitions = (("long_views", range(8)), ("short_views", range(8, 16)))
+    for name, members in partitions:
         samples, ratios = defaultdict(list), defaultdict(list)
         for b in range(6):
             sums = []
@@ -74,6 +86,6 @@ def audit(payload):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: translation_select_timing.py LOG")
-    print(json.dumps(audit(Path(sys.argv[1]).read_bytes()), indent=2))
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[1] != "--stride"):
+        raise SystemExit("usage: translation_select_timing.py [--stride] LOG")
+    print(json.dumps(audit(Path(sys.argv[-1]).read_bytes(), stride=len(sys.argv) == 3), indent=2))
