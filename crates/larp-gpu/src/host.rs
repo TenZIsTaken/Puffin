@@ -14044,6 +14044,8 @@ impl HostList {
         address: u64,
         copy_len: u64,
         need: u64,
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        page: Option<&mut Option<crate::draw::root_pages::Page>>,
     ) -> Option<u64> {
         let host = host()?;
         if need == 0 || need > 0x1_0000 || copy_len > need {
@@ -14106,7 +14108,14 @@ impl HostList {
                     (address + copy_len) as usize,
                 ));
             }
-            Some(buffer.GetGPUVirtualAddress() + at)
+            let gpu = buffer.GetGPUVirtualAddress() + at;
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let Some(out) = page {
+                // The private slab contains the full, zero-extended range.
+                // A refused rebase leaves the ordinary snapshot usable.
+                *out = crate::draw::root_pages::resolve(&buffer, at, need, gpu, 0, need as u32);
+            }
+            Some(gpu)
         }
     }
 
@@ -20215,7 +20224,10 @@ mod removal_report_tests {
             list.card_constants_at(&shadow, address, 4).unwrap();
             assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_TWIN_SYNCED);
             assert!(list.synced_twin.lock().unwrap().covers(pair));
-            list.card_srv_padded(&shadow, address, 4, 16).unwrap();
+            list.card_srv_padded(&shadow, address, 4, 16,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                None,
+            ).unwrap();
             assert_eq!(list.gpu_work.load(Ordering::Relaxed), GPU_TWIN_SYNCED);
             assert!(list.synced_twin.lock().unwrap().covers(pair));
 
@@ -20237,10 +20249,16 @@ mod removal_report_tests {
             let shadow = crate::shadow::find(address, 4).unwrap();
             assert!(!shadow.owned());
             let list = device.new_list().unwrap();
-            let first = list.card_srv_padded(&shadow, address, 4, 16).unwrap();
+            let first = list.card_srv_padded(&shadow, address, 4, 16,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                None,
+            ).unwrap();
             shadow.gpu_writes(&list, address, 4);
             list.bump_indirect_epoch();
-            let second = list.card_srv_padded(&shadow, address, 4, 16).unwrap();
+            let second = list.card_srv_padded(&shadow, address, 4, 16,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                None,
+            ).unwrap();
             assert_ne!(first, second);
             assert_eq!(list.card_reads.lock().unwrap().len(), 2);
             list.close();

@@ -40,6 +40,7 @@ enum Mode {
     Common,
     Biased,
     BiasedCommon,
+    Pages,
     Joint,
 }
 
@@ -53,6 +54,7 @@ fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
         "common" => (Mode::Common, filter),
         "biased" => (Mode::Biased, filter),
         "biased-common" => (Mode::BiasedCommon, filter),
+        "pages" if filter.contains('+') => (Mode::Pages, filter),
         "joint" if filter.contains('+') => (Mode::Joint, filter),
         _ if !spec.contains(':') => (Mode::Cbv, spec),
         _ => return None,
@@ -192,7 +194,9 @@ fn compile(
                 return None;
             }
             if let Some(selection) = raw {
-                let project = if selection.biased {
+                let project = if selection.pages {
+                    emit::project_page_pixel
+                } else if selection.biased {
                     emit::project_biased_pixel
                 } else {
                     emit::project_fed_pixel
@@ -654,6 +658,15 @@ pub(super) fn build(
         if program.as_ref() == data.as_ref() || !selection.current() {
             return None;
         }
+        #[cfg(test)]
+        if selection.pages && let Some(dir) = std::env::var_os("LARP_TEST_PAGES_DIR") {
+            let stem = format!("{}.{}.{}", m.shader.hash, p.shader.hash, widths[0]);
+            for (arm, bytes) in [("dynamic", data.as_ref()), ("pages", program.as_ref())] {
+                let path = std::path::Path::new(&dir).join(format!("{stem}.{arm}.dxil"));
+                assert!(std::fs::read(&path).unwrap() == bytes, "different shader at {path:?}");
+            }
+            eprintln!("page shaders matched {stem}");
+        }
         let projected_ms = match &projection {
             Some((mesh, _)) => D3D12_SHADER_BYTECODE {
                 pShaderBytecode: mesh.dxil.as_ptr().cast(),
@@ -682,8 +695,8 @@ pub(super) fn build(
     // A widened shared layout is useful only with its complete projected
     // pair. Keep any actual cache writer receipt for the preparation audit,
     // and never publish a partially constructed joint candidate to draws.
-    if mode == Mode::Joint && raw.is_none() {
-        tracing::warn!("joint draw record PSO refused");
+    if matches!(mode, Mode::Joint | Mode::Pages) && raw.is_none() {
+        tracing::warn!(?mode, "required draw record PSO refused");
         return None;
     }
     STATS[1].fetch_add(1, Relaxed);
@@ -733,7 +746,8 @@ mod tests {
             select(&format!("joint:{hash}+{pixel}"), hash),
             Some(Mode::Joint)
         );
-        for bad in ["joint", "joint:1", "joint:fedcba9876543210"] {
+        assert_eq!(select(&format!("pages:{hash}+{pixel}"), hash), Some(Mode::Pages));
+        for bad in ["joint", "joint:1", "joint:fedcba9876543210", "pages", "pages:1", "pages:fedcba9876543210"] {
             assert_eq!(select(bad, hash), None);
         }
         assert_eq!(super::select(&pair, hash, hash), None);

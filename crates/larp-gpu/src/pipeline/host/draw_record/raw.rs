@@ -1,6 +1,7 @@
 //! Resolve each selected pixel view in its ordinary order. Both PSOs share
 //! one root. Every view must be proven before using any of the offsets.
 use super::{Mode, Stage, Write};
+use crate::draw::root_pages::Page;
 use larp_shader::emit;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -8,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{IUnknown, Interface};
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static REFUSALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REFUSALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(super) fn report() {
     let counts = STATS.each_ref().map(|n| n.swap(0, Relaxed));
@@ -19,7 +20,7 @@ pub(super) fn report() {
     let refusals = REFUSALS.each_ref().map(|n| n.swap(0, Relaxed));
     tracing::info!(
         ?refusals,
-        "raw record fallback by first failure, heap binding, direct resolution, record proof"
+        "raw record fallback by first failure, heap binding, direct resolution, record proof, page proof"
     );
 }
 
@@ -59,6 +60,25 @@ impl Comparison {
         let ordinary = self.previous.as_ref().unwrap()[param as usize] != wanted;
         i8::from(ordinary) - i8::from(changed)
     }
+    // The first write to an unknown slot costs one setter in both streams.
+    // Keep the hypothetical ordinary value for the next draw or fallback.
+    pub(crate) fn page(&mut self, param: u32, old: Option<u64>, base: u64, gpu: u64) -> i8 {
+        if param >= 64 {
+            return 0;
+        }
+        let ordinary = self.skip(param, old.unwrap_or(0), gpu);
+        i8::from(ordinary) - i8::from(old != Some(base))
+    }
+    pub(crate) fn page_savings(&mut self, param: u32, old: Option<u64>, base: u64, gpu: u64) -> u64 {
+        match self.page(param, old, base, gpu) {
+            1 => 1,
+            -1 => {
+                STATS[7].fetch_add(1, Relaxed);
+                0
+            }
+            _ => 0,
+        }
+    }
     #[inline]
     pub(crate) fn setter(&mut self, param: u32, wanted: u64, changed: bool) {
         match self.resume(param, wanted, changed) {
@@ -77,6 +97,7 @@ impl Comparison {
 pub(super) struct Selection {
     mask: u16,
     pub(super) biased: bool,
+    pub(super) pages: bool,
     pub(super) heap: u32,
     limit: u32,
 }
@@ -88,7 +109,7 @@ impl Selection {
         flags: D3D12_ROOT_SIGNATURE_FLAGS,
         widths: [u32; 2],
     ) -> Option<Self> {
-        let biased = matches!(mode, Mode::Biased | Mode::BiasedCommon | Mode::Joint);
+        let biased = matches!(mode, Mode::Biased | Mode::BiasedCommon | Mode::Joint | Mode::Pages);
         if (!biased && !matches!(mode, Mode::Fed | Mode::SlotZero | Mode::Common))
             || !flags.contains(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
         {
@@ -125,13 +146,14 @@ impl Selection {
             heap,
             limit,
             biased,
+            pages: mode == Mode::Pages,
         })
     }
     fn wanted(mode: Mode, slot: u8, entry: u32) -> bool {
         match mode {
             Mode::Fed | Mode::Biased => true,
             Mode::SlotZero => slot == 0,
-            Mode::Common | Mode::BiasedCommon | Mode::Joint => {
+            Mode::Common | Mode::BiasedCommon | Mode::Joint | Mode::Pages => {
                 slot == 0 && matches!(entry, 50 | 55)
             }
             _ => false,
@@ -264,10 +286,14 @@ pub(crate) struct Pending<'a> {
     seen: u16,
     valid: bool,
     refusal: usize,
-    pub(crate) views: SmallVec<[(u32, u64); 8]>,
+    // Original VA for fallback and optional physical base for page mode.
+    pub(crate) views: SmallVec<[(u32, u64, u64); 8]>,
     words: [u32; 16],
 }
 impl Pending<'_> {
+    pub(crate) fn pages(&self) -> bool {
+        self.alternate.selection.pages
+    }
     pub(crate) fn wants(&self, i: u8) -> bool {
         i < 16 && self.alternate.selection.mask & (1 << i) != 0
     }
@@ -280,12 +306,19 @@ impl Pending<'_> {
         offset: Option<u32>,
         bias: u32,
         heap_bound: bool,
+        page: Option<Page>,
     ) {
         // Preserve each ordinary setter including short, cached, zero and
         // non-FED resolutions. No resolver may run a second time.
-        self.views.push((param, gpu));
+        let (base, offset) = if self.pages() {
+            let proven = page.and_then(|p| page_offset(p, gpu, bias));
+            (page.map_or(0, |p| p.base), proven)
+        } else {
+            (0, offset)
+        };
+        self.views.push((param, gpu, base));
         if self.valid && offset.is_none() {
-            self.refusal = usize::from(heap_bound);
+            self.refusal = if self.pages() { 3 } else { usize::from(heap_bound) };
         }
         self.valid &= collect(
             self.alternate.selection.mask,
@@ -331,6 +364,13 @@ impl Pending<'_> {
             STATS[5].fetch_add(1, Relaxed);
         }
     }
+}
+
+fn page_offset(page: Page, gpu: u64, bias: u32) -> Option<u32> {
+    let aligned = page.offset.checked_sub(bias)?;
+    (page.base != 0 && page.base % 16 == 0 && aligned % 16 == 0
+        && matches!(bias, 0 | 4 | 8 | 12)
+        && page.base.checked_add(u64::from(aligned)) == Some(gpu)).then_some(aligned)
 }
 
 fn include_bias(aligned: &mut u32, bias: u32) -> bool {
@@ -417,6 +457,7 @@ mod tests {
         let selection = Selection {
             mask,
             biased: false,
+            pages: false,
             heap: 10,
             limit: 11,
         };
@@ -445,6 +486,52 @@ mod tests {
                 if ok && bias != 0 {
                     assert!(!include_bias(&mut word, bias));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn page_words_follow_register_order_and_include_the_original_bias_once() {
+        let mask = 0x9020;
+        let mut seen = 0;
+        let mut words = [0; 16];
+        for (i, bias, start) in [(15, 12, 48), (5, 4, 0), (12, 8, 32)] {
+            let p = Page { base: 256, offset: start + bias };
+            let gpu = p.base + u64::from(start);
+            assert!(collect(mask, &mut seen, &mut words, i, page_offset(p, gpu, bias)));
+            let rank = (mask & ((1 << i) - 1)).count_ones() as usize;
+            assert!(include_bias(&mut words[rank], bias));
+            assert_eq!(p.base + u64::from(words[rank]), gpu + u64::from(bias));
+            assert_eq!(page_offset(p, gpu + 16, bias), None);
+            assert_eq!(page_offset(p, gpu, 0), None);
+            assert_eq!(page_offset(Page { base: 0, ..p }, start.into(), bias), None);
+        }
+        assert_eq!(seen, mask);
+        assert_eq!(words[..3], [4, 40, 60]);
+        assert_eq!(page_offset(Page { base: u64::MAX - 15, offset: 16 }, 0, 0), None);
+    }
+
+    #[test]
+    fn page_and_ordinary_writes_are_accounted_across_partial_fallback_and_reset() {
+        let mut d = Comparison::default();
+        for seq in 0..4096u32 {
+            d.reset();
+            let (mut physical, mut ordinary) = (None, None);
+            let (mut expected, mut reported) = (0, 0);
+            for step in 0..6 {
+                let code = (seq >> (2 * step)) & 3;
+                let gpu = [272, 288, 288, 528][code as usize];
+                let target = if code == 2 { gpu } else { gpu & !255 };
+                let changed = physical != Some(target);
+                expected += i32::from(ordinary != Some(gpu)) - i32::from(changed);
+                reported += i32::from(if code == 2 {
+                    d.resume(1, gpu, changed)
+                } else {
+                    d.page(1, physical, target, gpu)
+                });
+                assert_eq!(expected, reported);
+                physical = Some(target);
+                ordinary = Some(gpu);
             }
         }
     }

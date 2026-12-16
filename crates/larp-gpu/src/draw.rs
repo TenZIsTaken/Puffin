@@ -10,6 +10,8 @@
 
 #[cfg(feature = "replay")]
 pub(crate) mod fullscreen_capture;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod root_pages;
 
 use std::collections::hash_map::Entry as HashEntry;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -784,6 +786,8 @@ pub(crate) struct State {
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
     srv_cache_key: (u64, u64, u64, u64),
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    srv_pages: root_pages::Cache,
     srv_gpu_cache: crate::host::FastMap<(u32, u32, u32), (u64, u32)>,
     /// Per-list cache of CPU-padded scratch GPU VAs for truncated fed-heap
     /// promoted SRVs keyed by `(title_addr, view_len, max_bytes)`.
@@ -1842,6 +1846,8 @@ impl State {
         }
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         self.projections.clear();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.srv_pages.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -4189,6 +4195,8 @@ impl State {
             cbv_cache_key,
             cbv_gpu_cache,
             srv_cache_key,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            srv_pages,
             srv_gpu_cache,
             fed_srv_pad_cache,
             srv_pad_gpu_key,
@@ -4314,6 +4322,8 @@ impl State {
         bundle_scratch.clear();
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         projections.clear();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        srv_pages.clear();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -5575,7 +5585,11 @@ impl State {
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                     let mut offset = None;
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                    let witness = selected.as_ref().and_then(|_| {
+                    let want_page = selected.as_ref().is_some_and(|r| r.pages());
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let mut page = None;
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let witness = selected.as_ref().filter(|_| !want_page).and_then(|_| {
                         let (_, view, _, _, _, _) = list_ctx?;
                         (view.heap.as_raw() as usize == self.record_view_heap
                             && self.host_heaps == self.heaps).then_some((view, &mut offset))
@@ -5586,6 +5600,8 @@ impl State {
                         list, compute, table_slot, entry, max_bytes,
                         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                         witness,
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        want_page.then_some(&mut page),
                     ) else {
                         self.scratch.made = made;
                         return false;
@@ -5593,7 +5609,7 @@ impl State {
                     promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                     if let Some(pending) = selected {
-                        pending.resolve(srv_idx, param, gpu, offset, bias, heap_bound);
+                        pending.resolve(srv_idx, param, gpu, offset, bias, heap_bound, page);
                         continue;
                     }
                     // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
@@ -6002,7 +6018,24 @@ impl State {
                 // already run. Publish only after the whole subset is known.
                 let ready = pending.publish(&mut packet);
                 let mut omitted = 0;
-                for &(param, gpu) in &pending.views {
+                for &(param, gpu, base) in &pending.views {
+                    if ready && pending.pages() {
+                        // Pages retain their raw roots. Always go through the
+                        // real setter so a changed page or first use is sent.
+                        let comparison = crate::cardzones::draws_by_pipeline().then(|| {
+                            let mut history = std::mem::take(&mut self.sent.raw_comparison);
+                            let old = self.sent.args[0].known_srv(param);
+                            omitted += history.page_savings(param, old, base, gpu);
+                            history
+                        });
+                        // SAFETY: the proof covers the page base and every
+                        // read in this draw in the same retained resource.
+                        unsafe { self.sent.set(list, false, param, Arg::Srv, base) };
+                        if let Some(history) = comparison {
+                            self.sent.raw_comparison = history;
+                        }
+                        continue;
+                    }
                     // Initialize each parameter on first use for this root.
                     // The alternate program has no declaration for these
                     // slots. Never claim an omitted write in the root cache.
@@ -8012,7 +8045,20 @@ impl State {
         max_bytes: u32,
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         witness: Option<(&crate::descriptor::host::HostHeap, &mut Option<u32>)>,
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        mut page: Option<&mut Option<root_pages::Page>>,
     ) -> Result<(u64, u32), UploadUnavailable> {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        use root_pages::{Epoch, Key};
+        // No proof can escape a previous call on any refusal or zero path.
+        // The original resolution always owns ordering, caching and holds.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(out) = page.as_deref_mut() {
+            *out = None;
+            if !(4..=65536).contains(&max_bytes) || !max_bytes.is_multiple_of(4) {
+                page = None;
+            }
+        }
         let zeros = || {
             inc_promoted_srv(9);
             (crate::shadow::zeros().unwrap_or(0), 0u32)
@@ -8032,21 +8078,30 @@ impl State {
                     return Ok(zeros());
                 }
                 if u64::from(size) >= need {
+                    // The CBV cache has only a VA. It cannot certify a page.
                     self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
                     inc_promoted_srv(7);
                     return Ok((self.promoted_cbv_at(list, address, size)?, 0));
                 }
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size))? {
-                    let gpu = list.card_srv_padded(shadow, address, u64::from(size), need).ok_or(UploadUnavailable)?;
+                    let gpu = list.card_srv_padded(
+                        shadow, address, u64::from(size), need,
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        page,
+                    ).ok_or(UploadUnavailable)?;
                     inc_promoted_srv(6);
                     return Ok((gpu, 0));
                 }
-                if let Some((_, _, sg, to)) = list.scratch_view(need) {
+                if let Some((_buffer, _at, sg, to)) = list.scratch_view(need) {
                     let copy_len = size as usize;
                     // SAFETY: `to` is mapped for `need` bytes on an upload heap.
                     unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
                     list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
                     inc_promoted_srv(8);
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(out) = page {
+                        *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
+                    }
                     return Ok((sg, 0));
                 }
                 return Ok(zeros());
@@ -8071,6 +8126,10 @@ impl State {
                     if let Some((heap, out)) = witness {
                         *out = heap.fed_raw_offset(copy, at, len, need);
                     }
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(out) = page {
+                        *out = root_pages::resolve(&copy.buffer, offset, need, gpu - u64::from(bias), bias, max_bytes);
+                    }
                     return Ok((gpu - u64::from(bias), bias));
                 }
             }
@@ -8080,31 +8139,52 @@ impl State {
                 if !crate::heapfeed::touches_cards_own(at, copy_len) {
                     if let Some(&sg) = self.fed_srv_pad_cache.get(&pad_key) {
                         inc_promoted_srv(2);
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        if let Some(out) = page {
+                            *out = self.srv_pages.get(Epoch::Live(self.srv_cache_key), Key::Fed(pad_key), (sg, 0));
+                        }
                         return Ok((sg, 0));
                     }
-                    if let Some((_, _, sg, to)) = list.scratch_view(need) {
+                    if let Some((_buffer, _at, sg, to)) = list.scratch_view(need) {
                         let copy_len = copy_len as usize;
                         // SAFETY: scratch is mapped for `need` bytes and copy_len <= need.
                         unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
                         list.defer_fill(to, at as *const u8, copy_len, crate::host::StepFrom::FillTable);
                         self.fed_srv_pad_cache.insert(pad_key, sg);
                         inc_promoted_srv(1);
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        if let Some(out) = page {
+                            *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
+                            self.srv_pages.put(Epoch::Live(self.srv_cache_key), Key::Fed(pad_key), (sg, 0), *out);
+                        }
                         return Ok((sg, 0));
                     }
                     return Ok(zeros());
                 }
                 if let Some(&sg) = self.fed_pad_gpu_cache.get(&pad_key) {
                     inc_promoted_srv(2);
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(out) = page {
+                        *out = self.srv_pages.get(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Fed(pad_key), (sg, 0));
+                    }
                     return Ok((sg, 0));
                 }
                 if let Some(copy) = crate::heapfeed::copy_holding(at, copy_len) {
                     hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
                     inc_promoted_srv(11);
                     let va = list
-                        .card_srv_padded(copy, at, copy_len, need)
+                        .card_srv_padded(
+                            copy, at, copy_len, need,
+                            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                            page.as_deref_mut(),
+                        )
                         .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
                     if va != 0 {
                         self.fed_pad_gpu_cache.insert(pad_key, va);
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        if let Some(out) = page {
+                            self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Fed(pad_key), (va, 0), *out);
+                        }
                     }
                     return Ok((va, 0));
                 }
@@ -8115,6 +8195,17 @@ impl State {
         let cache_key = (r.i, r.generation, max_bytes);
         if let Some(cached) = self.cached_srv(cache_key) {
             inc_promoted_srv(2);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let Some(out) = page {
+                // Same precedence as cached_srv. Never use an old padded
+                // snapshot as authority for a direct binding or vice versa.
+                let epoch = if self.srv_gpu_cache.contains_key(&cache_key) {
+                    Epoch::Live(self.srv_cache_key)
+                } else {
+                    Epoch::Snapshot(self.srv_pad_gpu_key)
+                };
+                *out = self.srv_pages.get(epoch, Key::Staged(cache_key), cached);
+            }
             return Ok(cached);
         }
         let Some(view) = crate::descriptor::view_of_record(&r) else {
@@ -8124,7 +8215,8 @@ impl State {
             && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
             && len > 0
             && address.is_multiple_of(4)
-            && let Some((offset, gpu, block_left)) = self.upload_view(list, address)
+            && let Some(block) = self.upload_blocks.at_mut(address)
+            && let Some((offset, gpu, block_left)) = block.view(list, address)
         {
             let view_len = u64::from(len);
             let bias = (offset & 15) as u32;
@@ -8132,16 +8224,27 @@ impl State {
                 let ans = (gpu - u64::from(bias), bias);
                 self.srv_gpu_cache.insert(cache_key, ans);
                 inc_promoted_srv(3);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(out) = page {
+                    *out = block.copy.as_ref().and_then(|(buffer, _, _)| {
+                        root_pages::resolve(buffer, offset, need, ans.0, bias, max_bytes)
+                    });
+                    self.srv_pages.put(Epoch::Live(self.srv_cache_key), Key::Staged(cache_key), ans, *out);
+                }
                 return Ok(ans);
             }
             let copy_len = view_len.min(block_left).min(need) as usize;
             if copy_len > 0
-                && let Some((_, _, sg, to)) = list.scratch_view(need)
+                && let Some((_buffer, _at, sg, to)) = list.scratch_view(need)
             {
                 // SAFETY: `to` is mapped for `need` bytes on an upload heap.
                 unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
                 list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillUpload);
                 inc_promoted_srv(4);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(out) = page {
+                    *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
+                }
                 return Ok((sg, 0));
             }
             return Ok(zeros());
@@ -8168,24 +8271,34 @@ impl State {
                 && !crate::regions::owned(address as usize, copy_len as usize)
                 && !crate::pieces::holds(address, copy_len)
                 && promoted_mirror_source(list, address, copy_len) == PromotedSource::Cpu
-                && let Some((_, _, sg, to)) = list.scratch_view(need)
+                && let Some((_buffer, _at, sg, to)) = list.scratch_view(need)
             {
                 let copy_len = copy_len as usize;
                 // SAFETY: `to` is mapped for `need` bytes on an upload heap.
                 unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
                 list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
                 inc_promoted_srv(10);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(out) = page {
+                    *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
+                    self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Staged(cache_key), (sg, 0), *out);
+                }
                 return Ok(self.cache_srv_snapshot(cache_key, sg));
             }
             if !direct_ok
                 && shadow.pieces_buffer()
                 && let Some(from) = crate::pieces::readable_unwritten(address, copy_len, crate::pieces::Reader::Constants)
-                && let Some((_, _, sg, to)) = list.scratch_view(need)
+                && let Some((_buffer, _at, sg, to)) = list.scratch_view(need)
             {
                 // SAFETY: `to` is mapped for `need` bytes on an upload heap.
                 let scratch = unsafe { std::slice::from_raw_parts_mut(to, need as usize) };
                 if let Some(binding) = self.pad_unwritten_piece(cache_key, from, copy_len as usize, sg, scratch) {
                     inc_promoted_srv(10);
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(out) = page {
+                        *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
+                        self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Staged(cache_key), binding, *out);
+                    }
                     return Ok(binding);
                 }
             }
@@ -8198,6 +8311,11 @@ impl State {
                 let ans = (gpu - u64::from(bias), bias);
                 self.srv_gpu_cache.insert(cache_key, ans);
                 inc_promoted_srv(5);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(out) = page {
+                    *out = root_pages::resolve(&shadow.buffer, offset, need, ans.0, bias, max_bytes);
+                    self.srv_pages.put(Epoch::Live(self.srv_cache_key), Key::Staged(cache_key), ans, *out);
+                }
                 return Ok(ans);
             }
             if copy_len == 0 && crate::host::shadow_pad_elide() {
@@ -8207,8 +8325,16 @@ impl State {
             }
             inc_promoted_srv(6);
             let va = list
-                .card_srv_padded(&shadow, address, copy_len, need)
+                .card_srv_padded(
+                    &shadow, address, copy_len, need,
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    page.as_deref_mut(),
+                )
                 .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0));
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let Some(out) = page {
+                self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Staged(cache_key), (va, 0), *out);
+            }
             return Ok(self.cache_srv_snapshot(cache_key, va));
         }
         let ans = zeros();
@@ -12162,6 +12288,8 @@ mod tests {
         assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
         assert_eq!(state.promoted_srv_gpu(&list, false, 0, 0, 16,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            None,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             None,
         ).unwrap(), (first, 0));
