@@ -19,15 +19,20 @@ from translation_stats import complete_report
 
 SWITCHES = {
     "LARP_BOUNDED_STRIDE_LOADS": ("1",),
+    "LARP_CUBE_DIRECTION": ("1",),
     "LARP_DENSE_USER_DATA": ("1",),
     "LARP_HOT_TABLES": ("loops",),
     "LARP_INDEXED_SRVS": ("1", "adaptive"),
     "LARP_MESH_EARLY_COUNTS": ("1",),
     "LARP_MESH_FINAL_INDICES": ("1",),
+    "LARP_MESH_PREDICATE": ("1",),
     "LARP_MESH_SCHEDULE": ("1",),
     "LARP_MESH_SHARED_PREFIX": ("1",),
     "LARP_PACKED_RECORDS": ("1",),
+    "LARP_RECORD_ADDRESS": ("1",),
+    "LARP_SCALAR_SELECTOR": ("1", "routes"),
     "LARP_TABLE_FORWARD": ("1",),
+    "LARP_WAVE_SELECTOR": ("1",),
 }
 # Pin the desktop runner's score profile. Any new probe or undeclared treatment
 # must be reviewed before admission, even when set identically on both sides.

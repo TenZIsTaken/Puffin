@@ -186,6 +186,16 @@ class PlanTests(unittest.TestCase):
         v.validate_plan({"A": {}, "B": {"LARP_PACKED_RECORDS": "1", "LARP_BOUNDED_STRIDE_LOADS": "1"}})
         v.validate_plan({"A": {}, "B": {"LARP_TABLE_FORWARD": "1", "LARP_MESH_SHARED_PREFIX": "1"}})
 
+    def test_bounded_compiler_options_require_exact_modes(self):
+        switches = {k: "1" for k in ("LARP_CUBE_DIRECTION", "LARP_MESH_PREDICATE",
+                                    "LARP_RECORD_ADDRESS", "LARP_WAVE_SELECTOR", "LARP_SCALAR_SELECTOR")}
+        v.validate_plan({"A": {}, "B": switches})
+        v.validate_plan({"A": {}, "B": dict(switches, LARP_SCALAR_SELECTOR="routes")})
+        for key in switches:
+            for value in ("0", "report", "true", "routes "):
+                with self.assertRaises(ValueError):
+                    v.validate_plan({"A": {}, "B": {key: value}})
+
 
 @unittest.skipUnless(find_spec("blake3"), "VICMAN02 fixtures require blake3")
 class EvidenceTests(unittest.TestCase):
