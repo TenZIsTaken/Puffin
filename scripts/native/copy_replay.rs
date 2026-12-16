@@ -30,9 +30,14 @@ fn parse(data: &[u8]) -> Result<Vec<List>> {
         return Err("bad trace size");
     }
     let (mut input, hash) = data.split_at(data.len() - 32);
-    if blake3::hash(input).as_bytes() != hash || &take::<8>(&mut input)? != b"PFCP0001" {
-        return Err("invalid digest or version");
+    if blake3::hash(input).as_bytes() != hash {
+        return Err("invalid digest");
     }
+    let legacy = match &take::<8>(&mut input)? {
+        b"PFCP0001" => true,
+        b"PFCP0002" => false,
+        _ => return Err("invalid version"),
+    };
     let first = u64::from_le_bytes(take(&mut input)?);
     if first == 0 || first.checked_add(64).is_none() || word(&mut input)? != 64 {
         return Err("invalid coverage");
@@ -50,7 +55,11 @@ fn parse(data: &[u8]) -> Result<Vec<List>> {
         seen = frame + 1;
         let count = word(&mut input)?;
         let ids = word(&mut input)? as usize;
-        if !(1..=2).contains(&count) || !(2..=262144).contains(&ids) || ids > input.len() / 18 {
+        let max_batches = if legacy { 2 } else { 3 };
+        if !(1..=max_batches).contains(&count)
+            || !(2..=2 * 65536 * count as usize).contains(&ids)
+            || ids > input.len() / 18
+        {
             return Err("invalid list");
         }
         let mut role = vec![0u8; ids];
@@ -76,18 +85,18 @@ fn parse(data: &[u8]) -> Result<Vec<List>> {
                     || len == 0
                     || at.checked_add(len).is_none()
                     || offset.checked_add(len).is_none()
-                    || role[to] == 2
-                    || role[from] == 1
+                    || (role[to] != 0 && role[to] != batch as u8 + 1)
+                    || (role[from] != 0 && role[from] != u8::MAX)
                 {
                     return Err("invalid upload");
                 }
-                if count == 2
+                if legacy && count == 2
                     && ((batch == 0 && !matches!(class, 1 | 2)) || (batch == 1 && class != 0))
                 {
                     return Err("invalid pair");
                 }
-                role[to] = 1;
-                role[from] = 2;
+                role[to] = batch as u8 + 1;
+                role[from] = u8::MAX;
                 rows.push(Upload {
                     class,
                     to,
@@ -102,7 +111,10 @@ fn parse(data: &[u8]) -> Result<Vec<List>> {
         if role.contains(&0) {
             return Err("non-dense IDs");
         }
-        if count == 2 {
+        if !legacy && !production::phase_order(&batches) {
+            return Err("invalid phase order");
+        }
+        if legacy && count == 2 {
             let fed = batches[1][0].to;
             if batches[0].len() * batches[1].len() > 4096
                 || batches[0].iter().any(|c| c.to == fed)
@@ -304,7 +316,7 @@ fn measure<const ENGINE: bool>(lists: &[List], repeats: usize) -> (u128, Option<
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().ok_or("expected PFCP0001 .vku path")?;
+    let path = args.next().ok_or("expected PFCP0001 or PFCP0002 .vku path")?;
     let repeats = args
         .next()
         .map_or(Ok(32usize), |s| s.to_string_lossy().parse())?;
@@ -353,6 +365,60 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn phase_trace(magic: &[u8; 8], order: &[usize]) -> Vec<u8> {
+        let mut bytes = Vec::from(*magic);
+        bytes.extend(7u64.to_le_bytes());
+        bytes.extend(64u32.to_le_bytes());
+        let drains = [
+            vec![(0u32, 1u32, 0u64, 0u64, 8u64)],
+            vec![(3, 2, 0, 16, 12)],
+            vec![(1, 3, 0, 32, 4), (2, 3, 4, 36, 4)],
+        ];
+        let mut rows = 0u32;
+        for frame in 0..64u32 {
+            for n in [frame, order.len() as u32, 4] {
+                bytes.extend(n.to_le_bytes());
+            }
+            let mut indices = order.to_vec();
+            if frame % 2 != 0 {
+                indices.rotate_left(1);
+            }
+            for i in indices {
+                bytes.extend((drains[i].len() as u32).to_le_bytes());
+                for &(class, to, at, offset, len) in &drains[i] {
+                    for n in [class, to, 0] {
+                        bytes.extend(n.to_le_bytes());
+                    }
+                    for n in [at, offset, len] {
+                        bytes.extend(n.to_le_bytes());
+                    }
+                    rows += 1;
+                }
+            }
+        }
+        for n in [u32::MAX, 64, rows] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(*blake3::hash(&bytes).as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn phase_trace_matches_capture_and_independent_last_writer_digest() {
+        let trace = phase_trace(b"PFCP0002", &[0, 1, 2]);
+        let lists = parse(&trace).unwrap();
+        assert_eq!(lists.len(), 64);
+        assert!(lists.iter().all(|l| l.batches.len() == 3 && l.ids == 4));
+        assert_eq!(
+            verify(&lists).unwrap().to_hex().as_str(),
+            "e4654a06da2b79e5c754cb928b4c07f8608068cb6a5ed5115e83e177727fa46c"
+        );
+        assert!(parse(&phase_trace(b"PFCP0001", &[0, 1, 2])).is_err());
+        assert!(parse(&phase_trace(b"PFCP0002", &[0, 2, 1])).is_err());
+        assert!(parse(&phase_trace(b"PFCP0002", &[0, 1, 1, 2])).is_err());
+        assert!(parse(&phase_trace(b"PFCP0003", &[0, 1, 2])).is_err());
+    }
 
     #[test]
     fn synthetic_copy_layout_matches_the_independent_reference_digest() {

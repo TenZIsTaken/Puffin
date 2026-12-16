@@ -4,7 +4,7 @@
 //! through State. In particular, never turn two draws into a single one.
 
 use super::{Commands, Plain, Word, work};
-use crate::list::{USE_THREAD_DIMENSIONS, count_dispatch, count_draw};
+use crate::list::{ChunkCounts, USE_THREAD_DIMENSIONS};
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -26,26 +26,31 @@ impl Command {
     /// The caller already resolved the worker-owned back list and acquired
     /// its state. None of these operations may reach through with_state.
     #[inline]
-    pub(super) fn issue(self, host: &crate::host::HostList, state: &mut crate::draw::State) {
+    pub(super) fn issue(
+        self,
+        host: &crate::host::HostList,
+        state: &mut crate::draw::State,
+        counts: &mut ChunkCounts,
+    ) {
         match self {
             Self::Draw(n, instances, first, base) => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
-                count_draw();
+                counts.draws += 1;
                 state.draw(host, n, instances, first, base);
             }
             Self::Indexed(n, instances, first, base, instance) => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
-                count_draw();
+                counts.draws += 1;
                 state.draw_indexed(host, n, instances, first, base, instance);
             }
             Self::Dispatch(x, y, z, threads) => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
-                count_dispatch();
+                counts.dispatches += 1;
                 state.dispatch(host, x, y, z, threads);
             }
             Self::Mesh(x) => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-                count_draw();
+                counts.draws += 1;
                 state.dispatch_mesh(host, x);
             }
         }

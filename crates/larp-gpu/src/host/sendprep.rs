@@ -29,7 +29,7 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
+/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
 /// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
@@ -39,7 +39,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 16 { 512 } else { 256 }
             })
     })
 }
@@ -368,6 +368,22 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
+#[derive(Default)]
+struct PlanScratch {
+    seen: super::FastSet<This>,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+impl PlanScratch {
+    fn clear(&mut self) {
+        use super::Reuse;
+        self.seen.reuse();
+        self.written.reuse();
+        self.by_copy.reuse();
+    }
+}
+
 /// Fast zero-allocation lower-bound weight estimate for `lists` so small
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
@@ -375,7 +391,8 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
     for &l in lists {
-        for h in crate::list::host_lists_of(l) {
+        let hosts = crate::list::PlanningHosts::snapshot(l);
+        for h in hosts.iter() {
             let d = h.deferred();
             total += 1 + d.copies.len() as u64;
             if total >= threshold {
@@ -404,25 +421,41 @@ fn plan(lists: &[This]) -> Plan {
 }
 
 fn plan_with(lists: &[This], threshold: u64, drained: impl FnOnce() -> bool) -> Plan {
-    let mut seen = super::FastSet::<This>::default();
+    thread_local! {
+        static SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+    }
+    let mut scratch = SCRATCH.take();
+    let plan = plan_in(lists, threshold, drained, &mut scratch);
+    scratch.clear();
+    SCRATCH.set(scratch);
+    plan
+}
+
+fn plan_in(
+    lists: &[This],
+    threshold: u64,
+    drained: impl FnOnce() -> bool,
+    scratch: &mut PlanScratch,
+) -> Plan {
+    let PlanScratch { seen, written, by_copy } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan { cuts: Cuts::Fallback, quarter: false, hosts: Vec::new(), summaries: Vec::new() };
     }
     let mut counts = Vec::with_capacity(lists.len());
-    let (written, by_copy) = {
+    {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+        written.extend_from_slice(&line.written);
+        by_copy.extend_from_slice(&line.by_copy);
+    }
     let mut textures = TextureWrites::new();
     let sums: Vec<Summary> = lists.iter().map(|&list| {
-        let mut count = 0;
-        let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
-        let mut summary = summary(hosts, Some((&written, &by_copy)), &mut textures);
-        counts.push(count);
+        let hosts = crate::list::PlanningHosts::snapshot(list);
+        counts.push(hosts.iter().len());
+        let mut summary = summary(hosts.iter(), Some((written, by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+        summary.run |= hosts.setup_sync;
         summary
     }).collect();
     // Check at the last planning step under host.submitted, after releasing
@@ -552,12 +585,18 @@ fn cut_for_queue(
     (Cuts::Split(bounds), quarter)
 }
 
+/// The planner always checks each proposed cut. Our benchmark reports also
+/// require independent verification after preparation adds actual card copies.
+fn verify_dependencies() -> bool {
+    cfg!(feature = "diagnostics") || super::close_timings() || crate::cardzones::times()
+}
+
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     prefix: Option<Box<prefix::Trial>>,
     mode: u8,
-    bounds: Vec<usize>,
-    summaries: Vec<Summary>,
+    /// Only timing and diagnostic runs retain the data for a second check.
+    verify: Option<(Vec<usize>, Vec<Summary>)>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
     /// Live: the group being submitted.
@@ -702,8 +741,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, readines
                 *c.borrow_mut() = Some(Call {
                     prefix: None,
                     mode: m,
-                    bounds,
-                    summaries: Vec::new(),
+                    verify: None,
                     run_ends,
                     group: 0,
                     last_sent: None,
@@ -719,11 +757,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, readines
         return true;
     }
     CALL.with(|c| {
+        let prefix = prefix::plan(queue, readiness, &bounds);
+        let verify = verify_dependencies().then(|| (bounds.clone(), plan.summaries));
         *c.borrow_mut() = Some(Call {
-            prefix: prefix::plan(queue, readiness, &bounds),
+            prefix,
             mode: m,
-            bounds: bounds.clone(),
-            summaries: plan.summaries,
+            verify,
             run_ends: Vec::new(),
             group: 0,
             last_sent: None,
@@ -816,7 +855,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent { queue, fence, .. } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -864,35 +903,47 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
-        let end = call.bounds[g + 1];
-        let rest = &call.summaries[end..];
-        if rest.is_empty() {
-            return;
+        if let Some((bounds, sums)) = &call.verify {
+            check_sent(g, bounds, sums, call.prefix.as_deref_mut(), sent, now);
         }
-        // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end], rest);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        if let Some(why) = rest_reason(&p, rest) {
-            if let Some(trial) = call.prefix.as_mut() {
-                trial.failed = true;
-            }
-            add(DEP_UNSENT, 1);
-            said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
-        }
-        add(PLAN_US, now.elapsed().as_micros() as u64);
     });
+}
+
+/// Check the cut against actual writes, including card copies added during preparation.
+fn check_sent(
+    g: usize,
+    bounds: &[usize],
+    summaries: &[Summary],
+    trial: Option<&mut prefix::Trial>,
+    sent: &super::Sent,
+    now: Instant,
+) {
+    let end = bounds[g + 1];
+    let rest = &summaries[end..];
+    if rest.is_empty() {
+        return;
+    }
+    let mut p = Prefix::default();
+    p.take(&summaries[bounds[g]..end], rest);
+    let more: Vec<(usize, usize, usize)> = sent.back
+        .iter()
+        .flat_map(|(s, r)| {
+            let o = std::sync::Arc::as_ptr(s) as usize;
+            r.iter().map(move |&(a, b)| (o, a, b))
+        })
+        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(super::closed_in_line(&sent.closed))
+        .collect();
+    super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+    super::join_copy_ranges(&mut p.by_copy, more);
+    if let Some(why) = rest_reason(&p, rest) {
+        if let Some(trial) = trial {
+            trial.failed = true;
+        }
+        add(DEP_UNSENT, 1);
+        said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", bounds.len() - 1, reason_name(why)));
+    }
+    add(PLAN_US, now.elapsed().as_micros() as u64);
 }
 
 /// The interval's line every 5 s; called at each call with the switch on.
@@ -954,7 +1005,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[MISSED],
         d[CUT_READBACK],
         d[ORDER_BAD],
-        d[DEP_UNSENT],
+        if verify_dependencies() { d[DEP_UNSENT].to_string() } else { "unchecked".to_owned() },
     );
     if super::close_timings() {
         tracing::info!(
@@ -1164,6 +1215,20 @@ mod tests {
         read_free.take(&lists[..4], &lists[4..]);
         assert_eq!(read_free.read.capacity(), 0);
         assert_eq!(rest_reason(&read_free, &lists[4..]), Some(CUT_READ_REFRESH));
+    }
+
+    #[test]
+    fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
+        let mut scratch = PlanScratch::default();
+        let list: This = std::ptr::dangling();
+        assert_eq!(plan_in(&[list, list], 512, || unreachable!(), &mut scratch).cuts, Cuts::Fallback);
+        scratch.written.push((10, 20));
+        scratch.by_copy.push((1, 10, 20));
+        let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
+        scratch.clear();
+        assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
+        assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
+        assert!(scratch.seen.insert(list));
     }
 
     #[test]

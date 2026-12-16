@@ -5,7 +5,7 @@
 mod model;
 
 use self::model::{Account, Interval, MAX_INTERVALS, MAX_SLOTS, Snapshot};
-use super::{CARD_KINDS, CardSpace, Growth, Kind, POOLS, card_space_locked};
+use super::{CARD_KINDS, CardSpace, Growth, Kind, POOLS, spaces_locked, try_pools};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -35,15 +35,14 @@ fn enabled() -> bool {
 fn capture(snapshot: &mut Snapshot) -> Result<(Spaces, Duration), &'static str> {
     let start = Instant::now();
     crate::sparse::inspect_geometry(MAX_REGISTRY, |roster| {
-        let pools = POOLS.try_lock().map_err(|_| "pools_unavailable")?;
-        let pool = &pools[Kind::Card as usize];
+        let pools = try_pools(&POOLS, CARD_KINDS).ok_or("pools_unavailable")?;
+        const { assert!(matches!(CARD_KINDS[0], Kind::Card)) };
+        let pool = &pools[0];
         if pool.growth != Growth::Ready {
             return Err("growth_backoff");
         }
         if pool.heaps.len() > MAX_SLOTS
-            || CARD_KINDS
-                .iter()
-                .any(|k| pools[*k as usize].heaps.len() > MAX_REGISTRY)
+            || pools.iter().any(|p| p.heaps.len() > MAX_REGISTRY)
         {
             return Err("slot_limit");
         }
@@ -98,7 +97,7 @@ fn capture(snapshot: &mut Snapshot) -> Result<(Spaces, Duration), &'static str> 
             };
             add(Interval::geometry(t.number, t.at, t.len, state)?)?;
         }
-        let spaces = card_space_locked(&pools);
+        let spaces = spaces_locked(&pools);
         let elapsed = start.elapsed();
         if elapsed >= LOCK_BUDGET {
             return Err("lock_budget");

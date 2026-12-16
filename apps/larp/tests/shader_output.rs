@@ -94,7 +94,8 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
         } else {
             assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("Puffin-Setup.exe") && log.contains("puffin-win64.zip"), "{log}");
+            assert!(log.contains("Puffin-Setup.exe") && log.contains("puffin-win64.zip")
+                && log.contains("puffin-win64-dual.zip"), "{log}");
         }
     };
     check(false);

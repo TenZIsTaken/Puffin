@@ -886,7 +886,8 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: {why}. \
-             Using the translation. Restore the shader pack from the matching build of Puffin."
+             Using the translation. Restore the matching shader pack from Puffin-Setup.exe, \
+             puffin-win64.zip or puffin-win64-dual.zip."
         );
         false
     });

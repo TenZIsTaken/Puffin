@@ -84,7 +84,9 @@ fn ninth_packet_flushes_graphics_before_copy_then_recycles() {
             }
             // A small later writer splits a long range into two.
             write((i + 1) % 4, start + 12344, shift + 404, 12);
-            host.publish_heap(number, &uploads, Some(&mut batch));
+            let mut copies = CopyBatch::new();
+            host.publish_heap(number, &uploads, Some(&mut batch), &mut copies);
+            copies.flush(host, number);
             if i < 8 {
                 assert_eq!(batch.lists.len(), i + 1);
                 assert!(batch.heap_scatter.is_some());

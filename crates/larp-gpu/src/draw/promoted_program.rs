@@ -460,7 +460,8 @@ impl Binder for Host<'_> {
     }
 
     fn resolve(&mut self, words: [u64; 4], shape: u8, source: &mut Source) -> Option<(u32, u32)> {
-        self.state.promoted_table_record(
+        let mut steady = true;
+        let binding = self.state.promoted_table_record(
             self.list,
             self.heap,
             self.scope.heap,
@@ -468,8 +469,13 @@ impl Binder for Host<'_> {
             words,
             shape,
             ResourceType::Srv,
+            &mut steady,
             Some(source),
-        )
+        );
+        if !steady {
+            *source = Source::Retry;
+        }
+        binding
     }
 
     #[inline]

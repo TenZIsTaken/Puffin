@@ -58,7 +58,40 @@ pub(super) fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)
 #[cfg(feature = "replay")]
 mod capture;
 #[cfg(feature = "replay")]
-pub(super) use capture::record;
+pub(super) use capture::{Capture, record};
+
+/// PFCP0002 lists follow one of the two drain orders, possibly omitting
+/// empty drains. The caller checks resource roles and destination isolation.
+#[cfg_attr(not(feature = "replay"), allow(dead_code))]
+pub(super) fn phase_order(batches: &[Vec<Upload>]) -> bool {
+    use self::Drain::*;
+    fn drain(class: usize) -> Option<Drain> {
+        match class {
+            0 => Some(Heap),
+            1 | 2 => Some(Owned),
+            3 => Some(Pieces),
+            _ => None,
+        }
+    }
+    if !(1..=3).contains(&batches.len()) {
+        return false;
+    }
+    let mut order = [Heap; 3];
+    for (i, batch) in batches.iter().enumerate() {
+        let Some(first) = batch.first() else { return false };
+        let Some(kind) = drain(first.class) else { return false };
+        if batch.iter().any(|c| drain(c.class) != Some(kind) || (kind == Heap && c.to != first.to)) {
+            return false;
+        }
+        order[i] = kind;
+    }
+    matches!(&order[..batches.len()],
+        [_] | [Heap, Pieces] | [Heap, Owned] | [Pieces, Owned] | [Pieces, Heap] | [Owned, Heap]
+        | [Heap, Pieces, Owned] | [Pieces, Owned, Heap])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drain { Heap, Pieces, Owned }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Upload {

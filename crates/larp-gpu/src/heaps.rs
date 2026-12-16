@@ -45,14 +45,14 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
-//! **The lock.** `POOLS` protects the table of heaps and their free pieces.
+//! **Locks.** Each kind in `POOLS` protects its own heaps and free pieces.
 //! The driver call that makes a heap is made outside the pool lock; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -113,6 +113,7 @@ pub(crate) enum Kind {
 /// How many [`Kind`]s there are.
 const KINDS: usize = 6;
 const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardObjects];
+const PC_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -284,7 +285,7 @@ struct Heap<T = ID3D12Heap> {
     /// Their bytes.
     free_bytes: u64,
     /// Exact largest span. Reject unsuitable heaps without walking their
-    /// free maps while the lock shared by all buffer kinds is held.
+    /// free maps while the lock for this kind is held.
     largest: u64,
     /// Highest end ever reserved in an object heap. The never-used tail
     /// still has the zeroes from CreateHeap, even across split/coalesce.
@@ -404,25 +405,28 @@ pub(crate) fn card_space() -> Option<[CardSpace; CARD_KINDS.len()]> {
     if let Some(report) = geometry_ownership::sample() {
         return Some(report);
     }
-    let pools = POOLS.try_lock().ok()?;
-    Some(card_space_locked(&pools))
+    Some(spaces_locked(&try_pools(&POOLS, CARD_KINDS)?))
 }
 
-fn card_space_locked(pools: &[Pool; KINDS]) -> [CardSpace; CARD_KINDS.len()] {
-    CARD_KINDS.map(|kind| {
-        let pool = &pools[kind as usize];
-        CardSpace { grows: pool.grows, ..space(&pool.heaps) }
-    })
+// Keep the budget and sparse geometry samples consistent across kinds.
+// Only a snapshot ever needs more than one shard. Release every guard
+// immediately on contention, including when SPARSE is held by the caller.
+fn try_pools(pools: &[Mutex<Pool>; KINDS], [a, b, c]: [Kind; 3]) -> Option<[MutexGuard<'_, Pool>; 3]> {
+    Some([
+        pools[a as usize].try_lock().ok()?,
+        pools[b as usize].try_lock().ok()?,
+        pools[c as usize].try_lock().ok()?,
+    ])
+}
+
+fn spaces_locked(pools: &[MutexGuard<'_, Pool>; 3]) -> [CardSpace; 3] {
+    pools.each_ref().map(|pool| CardSpace { grows: pool.grows, ..space(&pool.heaps) })
 }
 
 /// Same nonblocking snapshot for the CPU-visible pools. A partial free
 /// span cannot be returned to the system while its heap has live users.
 pub(crate) fn pc_space() -> Option<[CardSpace; 3]> {
-    let pools = POOLS.try_lock().ok()?;
-    Some([Kind::Upload, Kind::ReadBack, Kind::Shared].map(|kind| {
-        let pool = &pools[kind as usize];
-        CardSpace { grows: pool.grows, ..space(&pool.heaps) }
-    }))
+    Some(spaces_locked(&try_pools(&POOLS, PC_KINDS)?))
 }
 
 #[derive(Default)]
@@ -465,20 +469,22 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const {
-    Pool { heaps: Vec::new(), growth: Growth::Ready, grows: 0, reserve: upload_reserve::Policy::new() }
-}; KINDS]);
+// Adapt VODKA 24c529a's per-kind ownership to all six pools. Placement,
+// recycled-tail tracking and each upload reserve decision stay atomic.
+static POOLS: [Mutex<Pool>; KINDS] = [const {
+    Mutex::new(Pool { heaps: Vec::new(), growth: Growth::Ready, grows: 0, reserve: upload_reserve::Policy::new() })
+}; KINDS];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: Kind) -> MutexGuard<'static, Pool> {
+    POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Adapted from iPixzl/larp's upload burst handling. Keep Puffin's
-// five independent heap kinds, variable sizes and card pressure policy.
+// six independent heap kinds, variable sizes and card pressure policy.
 static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 // Foreground uploads and the speculative worker share one bounded gate.
 // It is independent of the texture arena, which itself needs upload heaps.
@@ -549,7 +555,7 @@ fn request_growth(device: &ID3D12Device) {
         let work = move || {
             while rx.recv().is_ok() {
                 let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
-                let needed = needs_room(&pools()[Kind::Upload as usize]);
+                let needed = needs_room(&pool(Kind::Upload));
                 if needed {
                     let _ = grow(&device, Kind::Upload, 0);
                 }
@@ -647,8 +653,8 @@ pub(crate) fn second() {
     let mut extra_bytes = 0;
     let mut packed_room = None;
     {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::Upload as usize];
+        let mut guard = pool(Kind::Upload);
+        let pool = &mut *guard;
         let packed = if pool.reserve.active() {
             let permitted = permit.is_some() && upload_growth_allowed();
             pool.reserve.sweep(&pool.heaps, pool.growth, limit, permitted, crate::host::now_ms())
@@ -791,8 +797,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let one = crate::perf_flags::heap_grow_one();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut guard = pool(kind);
+        let pool = &mut *guard;
         let placement = if kind == Kind::Upload && pool.reserve.active() {
             let normal = pool.growth == Growth::Ready && upload_growth_allowed();
             pool.reserve.take(&mut pool.heaps, len, normal)
@@ -881,7 +887,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let compatible = size == HEAP && native_discrete(device);
         // Feature check outside POOLS. Only the eligible upload path
         // takes this extra lock, and only on actual CreateHeap attempts.
-        pools()[kind as usize].reserve.growing(compatible, len == 0)
+        pool(kind).reserve.growing(compatible, len == 0)
     } else {
         None
     };
@@ -903,12 +909,11 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if len == 0 {
             return None;
         }
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind);
         let previous = pool.growth;
         pool.growth = previous.failed(error, crate::host::now_ms());
         let state = pool.growth;
-        drop(pools);
+        drop(pool);
         if previous == Growth::Ready || (previous != state && state == Growth::Unsupported) {
             tracing::warn!(kind = kind as usize, ?error, ?state, "heap growth failed, falling back to committed buffers");
         }
@@ -918,11 +923,10 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || heap_name(kind, size));
     let made = Heap::new(heap.clone(), size, len, (len == 0).then(crate::host::now_ms));
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind);
     // A sweep may have run while a speculative CreateHeap was in the driver.
     if len == 0 && kind == Kind::Upload && !upload_growth_allowed() {
-        drop(pools);
+        drop(pool);
         release(kind, Some(made));
         return None;
     }
@@ -977,8 +981,7 @@ fn replace_spare(kind: Kind, returned: u64, old: u64) -> bool {
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.put(at, len);
         if !h.empty() {
@@ -1045,17 +1048,14 @@ pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
-    let released = {
-        let mut pools = pools();
-        CARD_KINDS.map(|kind| {
-            let pool = &mut pools[kind as usize];
-            let growth = pool.growth;
-            let spare = pool.heaps.iter_mut()
-                .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-                .and_then(Option::take);
-            (kind, spare)
-        })
-    };
+    let released = CARD_KINDS.map(|kind| {
+        let mut pool = pool(kind);
+        let growth = pool.growth;
+        let spare = pool.heaps.iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
+            .and_then(Option::take);
+        (kind, spare)
+    });
     // This sweep only runs at or above target. Reclaim before returning,
     // even if the next memory sample would allow deferral again.
     for (kind, spare) in released {
@@ -1069,6 +1069,45 @@ mod placement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_snapshots_lock_only_their_three_kinds_and_release_on_contention() {
+        let shards: [Mutex<Pool>; KINDS] = Default::default();
+        for (i, shard) in shards.iter().enumerate() {
+            shard.lock().unwrap().grows = i as u64;
+        }
+        let card = try_pools(&shards, CARD_KINDS).unwrap();
+        let pc = try_pools(&shards, PC_KINDS).unwrap();
+        assert_eq!(spaces_locked(&card).map(|s| s.grows), CARD_KINDS.map(|k| k as u64));
+        assert_eq!(spaces_locked(&pc).map(|s| s.grows), PC_KINDS.map(|k| k as u64));
+        drop((card, pc));
+
+        for kinds in [CARD_KINDS, PC_KINDS] {
+            let last = shards[kinds[2] as usize].lock().unwrap();
+            assert!(try_pools(&shards, kinds).is_none());
+            // A partial snapshot must not block an allocation in another shard.
+            assert!(shards[kinds[0] as usize].try_lock().is_ok());
+            assert!(shards[kinds[1] as usize].try_lock().is_ok());
+            drop(last);
+        }
+    }
+
+    #[test]
+    fn every_kind_rejoins_fragmented_pieces_before_a_larger_claim() {
+        for kind in CARD_KINDS.into_iter().chain(PC_KINDS) {
+            let mut heaps = [Some(Heap::new(kind, 4 * STEP, 0, Some(10)))];
+            let card = kind.on_card();
+            assert_eq!(reserve(&mut heaps, STEP, card), Some((0, 0)));
+            assert_eq!(reserve(&mut heaps, 2 * STEP, card), Some((0, STEP)));
+            let heap = heaps[0].as_mut().unwrap();
+            assert_eq!(heap.empty_since, None);
+            heap.put(0, STEP);
+            assert_eq!((heap.free_bytes, heap.largest), (2 * STEP, STEP));
+            assert_eq!(reserve(&mut heaps, 2 * STEP, card), None);
+            heaps[0].as_mut().unwrap().put(STEP, 2 * STEP);
+            assert_eq!(reserve(&mut heaps, 4 * STEP, card), Some((0, 0)));
+        }
+    }
 
     #[test]
     fn deferred_release_charges_batches_through_destruction_and_never_exceeds_256_mib() {
@@ -1371,8 +1410,8 @@ mod tests {
             )
         };
         let snapshot = || {
-            let pools = pools();
-            let mut heaps = pools[Kind::Card as usize].heaps.iter().flatten();
+            let card = pool(Kind::Card);
+            let mut heaps = card.heaps.iter().flatten();
             let h = heaps.next().expect("one card heap");
             assert!(heaps.next().is_none());
             (h.heap.clone(), h.size, h.free_bytes, h.free.clone())
@@ -1655,7 +1694,9 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = POOLS.iter().map(|p| {
+        p.lock().unwrap_or_else(|e| e.into_inner()).heaps.iter().flatten().count() as u64
+    }).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),

@@ -157,7 +157,7 @@ impl Batch {
         // earlier front could otherwise shift a different recording here.
         if let Some(input) = original
             && super::is_front(input)
-            && super::front(input)
+            && super::locked_front(input)
                 .recording
                 .as_deref()
                 .is_some_and(|current| std::ptr::eq(current, r))
@@ -230,7 +230,7 @@ mod tests {
         r.done.store(true, Release);
         r.prefix.publish_at(worker, true, time);
         list.object = Object::new(&THIN_FUNCTIONS);
-        list.thin.recording = Some(r);
+        list.thin.get_mut().unwrap().recording = Some(r);
         list
     }
 
@@ -325,7 +325,7 @@ mod tests {
         let mut b = finished(ptr, true, 7);
         let a_ptr: This = (&raw mut *a).cast_const().cast();
         let b_ptr: This = (&raw mut *b).cast_const().cast();
-        let r = a.thin.recording.as_ref().unwrap().clone();
+        let r = a.thin.get_mut().unwrap().recording.as_ref().unwrap().clone();
         let check = |input, output| {
             let mut batch = Batch::new(1, 1).unwrap();
             batch.translated(0, Some(input), &r, output);

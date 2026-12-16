@@ -1,4 +1,4 @@
-"""Read-only PFCP0001 validation and independent last-writer reconstruction.
+"""Read-only PFCP0001/2 validation and independent last-writer reconstruction.
 
 Requires the blake3 Python package. Resource IDs are local to a single list.
 The inventory contains planner inputs. Output counts and scatter possibilities
@@ -20,7 +20,7 @@ COUNT = Struct("<I")
 ROW = Struct("<IIIQQQ")
 FRAMES, MAX_LISTS, MAX_ROWS, MAX_BATCH = 64, 8192, 262144, 65536
 U32, U64 = (1 << 32) - 1, (1 << 64) - 1
-MAX_SIZE = HEADER.size + MAX_LISTS * (LIST.size + 2 * COUNT.size) + MAX_ROWS * ROW.size + LIST.size + 32
+MAX_SIZE = HEADER.size + MAX_LISTS * (LIST.size + 3 * COUNT.size) + MAX_ROWS * ROW.size + LIST.size + 32
 CLASSES = ("heap", "object", "taken", "pieces")
 
 
@@ -42,8 +42,29 @@ def blake3(data=b""):
     try:
         from blake3 import blake3 as new
     except ImportError as exc:
-        raise ValueError("install the blake3 package for PFCP0001 verification") from exc
+        raise ValueError("install the blake3 package for PFCP verification") from exc
     return new(data)
+
+
+def check_phase(batches):
+    """A nonempty subsequence of the early or late drain, kept in execution order."""
+    kinds = []
+    for batch in batches:
+        classes = {row.kind for row in batch}
+        if classes == {0}:
+            check(len({row.dst for row in batch}) == 1, "multiple fed heaps")
+            kinds.append("heap")
+        elif classes == {3}:
+            kinds.append("pieces")
+        elif classes <= {1, 2}:
+            kinds.append("owned")
+        else:
+            raise ValueError("mixed drain classes")
+    active = set(kinds)
+    for order in (("heap", "pieces", "owned"), ("pieces", "owned", "heap")):
+        if [kind for kind in order if kind in active] == kinds:
+            return
+    raise ValueError("invalid phase order")
 
 
 def inventories(data):
@@ -52,7 +73,8 @@ def inventories(data):
     body = memoryview(data)[:-32]
     check(compare_digest(blake3(body).digest(), data[-32:]), "BLAKE3 mismatch")
     magic, start, frames = HEADER.unpack_from(body)
-    check(magic == b"PFCP0001" and 0 < start <= U64 - FRAMES and frames == FRAMES, "invalid header")
+    max_batches = {b"PFCP0001": 2, b"PFCP0002": 3}.get(magic)
+    check(max_batches and 0 < start <= U64 - FRAMES and frames == FRAMES, "invalid header")
     limit = len(body) - LIST.size
     marker, lists, rows = LIST.unpack_from(body, limit)
     check(marker == U32 and FRAMES <= lists <= MAX_LISTS and lists <= rows <= MAX_ROWS, "invalid trailer")
@@ -71,7 +93,7 @@ def inventories(data):
         frame, count, ids = take(LIST)
         check(frame < FRAMES and previous <= frame <= previous + 1, "missing or unordered frame")
         previous = frame
-        check(count in (1, 2) and 2 <= ids <= 2 * MAX_BATCH * count, "invalid grouping or ID count")
+        check(1 <= count <= max_batches and 2 <= ids <= 2 * MAX_BATCH * count, "invalid grouping or ID count")
         sources, targets = set(), set()
         batches = []
         for _ in range(count):
@@ -84,12 +106,15 @@ def inventories(data):
                 check(row.kind < len(CLASSES) and row.dst < ids and row.src < ids, "bad copy class or rank")
                 check(row.size and max(row.at, row.offset) + row.size <= U64, "empty or overflowing range")
                 sources.add(row.src)
-                targets.add(row.dst)
+                check(row.dst not in targets, "drains share a destination")
                 batch.append(row)
+            targets.update(row.dst for row in batch)
             batches.append(batch)
         check(sources.isdisjoint(targets), "staging and destination ranks intersect")
         check(len(sources) + len(targets) == ids, "missing ranked resource")
-        if count == 2:
+        if magic == b"PFCP0002":
+            check_phase(batches)
+        elif count == 2:
             owned, heap = batches
             check(len(owned) * len(heap) <= 4096 and all(o.kind in (1, 2) and o.dst != heap[0].dst for o in owned)
                   and all(h.kind == 0 and h.dst == heap[0].dst for h in heap), "invalid paired list")
@@ -234,6 +259,8 @@ def analyze(data):
         f = frames[frame]
         f["lists"] += 1
         f["paired"] += len(batches) == 2
+        if len(batches) == 3:
+            f["triples"] += 1
         normalized.update(LIST.pack(frame, len(batches), ids))
         for rows in batches:
             f["batches"] += 1

@@ -52,22 +52,20 @@ impl HostHeap {
     }
 
     /// Speculative exact-size claim. Decline below half reported headroom.
-    /// An ordinary reservation can still be decrementing free after it
-    /// unlocked. The locked bitset always decides actual availability.
+    /// The bitset updates its own free count under this same lock.
     /// Never borrow another list's batch or report a declined optimization
     /// as a failed ordinary descriptor allocation.
     pub(crate) fn try_shared_run(&self, count: u32) -> Option<u32> {
         let mut slots = self.next.try_lock().ok()?;
-        let free = self.free.load(Relaxed);
+        let free = slots.free;
         if self.sampler
             || count == 0
             || free.checked_sub(count)? < self.dynamic / 2
-            || count >= self.too_long.load(Relaxed)
+            || count >= slots.too_long
         {
             return None;
         }
         let offset = slots.take(count as usize)?;
-        self.free.fetch_sub(count, Relaxed);
         Some(self.dynamic_base + offset as u32)
     }
 }

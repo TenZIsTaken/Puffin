@@ -90,9 +90,9 @@ def sign(body):
     return body + ref.blake3(body).digest()
 
 
-def fixture(first=None, ids=3, frames=range(64), start=7):
+def fixture(first=None, ids=3, frames=range(64), start=7, magic=b"PFCP0001"):
     first = [FIXTURE] if first is None else first
-    header = pack("<8sQI", b"PFCP0001", start, 64)
+    header = pack("<8sQI", magic, start, 64)
     records = [encode(0, first, ids)] + [encode(i, [FIXTURE], 3) for i in frames[1:]]
     trailer = pack("<III", ref.U32, len(records), sum(map(len, first)) + 2*(len(records)-1))
     return sign(header + b"".join(records) + trailer)
@@ -100,6 +100,38 @@ def fixture(first=None, ids=3, frames=range(64), start=7):
 
 @unittest.skipUnless(find_spec("blake3"), "install blake3 to verify authenticated inventories")
 class FileTests(unittest.TestCase):
+    def test_v2_phase_records_share_ids_and_match_the_rust_capture(self):
+        heap = [Row(0, 1, 0, 0, 0, 8)]
+        pieces = [Row(3, 2, 0, 0, 16, 12)]
+        owned = [Row(1, 3, 0, 0, 32, 4), Row(2, 3, 0, 4, 36, 4)]
+        phases = ([heap, pieces, owned], [pieces, owned, heap])
+        body = pack("<8sQI", b"PFCP0002", 7, 64)
+        body += b"".join(encode(i, phases[i % 2], 4) for i in range(64))
+        result = ref.analyze(sign(body + pack("<III", ref.U32, 64, 256)))
+        self.assertEqual(result["input_blake3"], "820c669e1db8c03d4b3b68e3233ab3eae4091cbb5b0c83d05a136cd96c80ec31")
+        ref.verify(result, "e4654a06da2b79e5c754cb928b4c07f8608068cb6a5ed5115e83e177727fa46c",
+                   [64] * 4, [512, 256, 256, 768])
+        self.assertEqual(result["totals"]["triples"], 64)
+        self.assertEqual(result["totals"]["lists"], 64)
+        self.assertEqual(result["totals"]["batches"], 192)
+
+    def test_phase_order_and_legacy_pair_limits_are_versioned(self):
+        def phase(kinds):
+            return [[Row(kind, i + 1, 0, 0, 0, 4)] for i, kind in enumerate(kinds)]
+        for kinds in [(0, 3), (0, 2), (3, 1), (3, 0), (1, 0), (0, 3, 2), (3, 2, 0)]:
+            result = ref.analyze(fixture(phase(kinds), len(kinds) + 1, magic=b"PFCP0002"))
+            self.assertEqual(result["totals"]["batches"], 63 + len(kinds))
+        for kinds in [(0, 1, 3), (2, 3), (1, 2), (0, 3, 2, 1)]:
+            with self.assertRaises(ValueError):
+                ref.analyze(fixture(phase(kinds), len(kinds) + 1, magic=b"PFCP0002"))
+        shared_target = [[Row(0, 1, 0, 0, 0, 4)], [Row(3, 1, 0, 4, 4, 4)]]
+        for data in (fixture(shared_target, 2, magic=b"PFCP0002"),
+                     fixture([phase([0])[0] + phase([1])[0]], 2, magic=b"PFCP0002"),
+                     fixture(phase([0, 3, 2]), 4), fixture(phase([0, 1])),
+                     fixture(magic=b"PFCP0003")):
+            with self.assertRaises(ValueError):
+                ref.analyze(data)
+
     def test_rust_capture_fixture_exact_digest_and_class_totals(self):
         data = fixture()
         with tempfile.TemporaryDirectory() as folder:
