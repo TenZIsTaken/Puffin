@@ -4,7 +4,15 @@
 
 The experimental `LARP_INDEXED_SRVS=1` pass with [dense rows](windows-dense-user-data.md) converts **all emitted promoted SRV views together per stage** when they fit the original root budget. This includes every actual member of a bundle. Raw shifts keep their own word. On mesh shaders the strongest opportunity is eliminating individual descriptor table setters. On pixel shaders it includes avoiding construction and copying of consecutive descriptor bundles at the cost of a larger constant payload. Measure mesh and pixel variants separately against dense rows alone. The narrower single-entry alternatives below are offline models only.
 
-First compare direct draws and direct mesh dispatches under matched PSOs. Investigate [indirect packets](windows-root-packets.md) separately. Their current model covers draws and indexed draws only. This study changes no shaders, cache entries or live bindings.
+First compare direct draws and direct mesh dispatches under matched PSOs. Investigate [indirect packets](windows-root-packets.md) separately. Their current model covers draws and indexed draws only.
+
+## Adaptive coverage and stage policy
+
+At cc54f4b, `LARP_DENSE_USER_DATA=1` with `LARP_INDEXED_SRVS=adaptive` first tries the entire stage. If that fails the budget test it can move the complete independent prefix while keeping the entire consecutive bundle. Bit 8 of each moved input's register field identifies this layout. Every other prefix, missing marker or mixed encoding is rejected. The optional packed-bias design below remains a model.
+
+On 16 December the same five archived source pairs covered nine of ten ordinary stages, up from seven with all-or-nothing indexing. The 7c64 pixel source moved ten independent views and kept ten bundled (root cost 35 → 29). The adc5 mesh source moved two and kept fourteen (28 → 14). The other eight ordinary costs matched the table below. In stats01 the replacement for 7c64 was active. Treat these as source examples. The [paired mesh study](windows-mesh-indices.md) gives reproduction steps and separately exercises forced relinking.
+
+At f21e9d1, each stage remembers its actual quad, promotion, effect strip and device decisions. A refused replacement can leave one stage unpromoted. Preserve that choice through cache selection, shedding, retranslation and mesh/pixel linking. An unsupported or unknown tier suppresses indexing alone, preserving other promotions and the sibling stage. Software preparation queries its own device. Validate retained metadata against reloaded code and isolate cache keys by the effective device decision. Tests cover synthetic device decisions, links and changed metadata. Cross-device, driver and live replacement behavior still require independent validation.
 
 ## Implemented variant at 0f9d646
 
@@ -33,7 +41,7 @@ cargo test --locked -p larp-shader --features host --lib -- indexed_srv_heap_rea
 
 For development use `LARP_TEST_SHADER_SAMPLE=indexed`. The held-out input digest was `30fdda0441b11d6808c94d225fda1315809ea97e784d702c72f29f48a0a401b2`. The SDK accepted both modules for every successful pair. The checks compare all other binding metadata after undoing physical relocation, assert that total root cost never grows and require identical code for unchanged layouts. The results are unweighted.
 
-The [graphics pair check](../crates/larp-shader/src/emit/bitcode/indexed_links_tests.rs) selected the first five distinct draw pairs in stats01 by source digest. All regular and quad-masked variants passed. None required a mesh relink or declared-output pruning, so those branches remain untested. These are original translations. In particular the profile used a replacement for 7c649c422f6208e4.
+The [graphics pair check](../crates/larp-shader/src/emit/bitcode/indexed_links_tests.rs) selected the first five distinct draw pairs in stats01 by source digest. All regular and quad-masked variants passed. None of these five required a mesh relink or declared-output pruning. These are original translations. In particular the profile used a replacement for 7c649c422f6208e4.
 
 | First stage prefix | Pixel prefix | Unmasked separate stage DWORD costs before → after | Moved indices, first and pixel |
 |---|---|---|---|
