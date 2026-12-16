@@ -1134,6 +1134,8 @@ The dual package pins Original to `e079c48d7306`, the previously installed launc
 
 The production UI built and 168 frontend tests passed. Windows launcher tests passed 287 with eight ignored, including selection round trips and command planning across Play, shader modes, fallback translation and the GPU profile. Packaging fixtures passed under Windows PowerShell and PowerShell 7. No title or benchmark session ran for the switch. At the next gameplay comparison, warm each cache independently and verify weighted scheduling and terminal draw use before attributing any frame-time change. The prior play session predates both additions.
 
+The packaged launcher switched to Optimized, kept the choice after a restart and returned to Original in an isolated portable profile on the 4K screen. Both engines passed the `config` smoke check. The first-run page still displayed the saved base executable in its path and GPU hint. Corrected both labels and added regression coverage, bringing the frontend total to 169 passing tests.
+
 ## Priorities and next measurements
 
 1. Prioritize CPU command recording and waits under dense gameplay. Confirm the direct terminal path on a real draw, measure weighted chunk memory and lock costs and separate pipeline stalls from load imbalance. Both guarded arms completed once. The cause of the prior presentation failure remains unknown. Keep the matched pair descriptive. Investigate the cold pipeline blob reuse gap independently from steady-state gains.

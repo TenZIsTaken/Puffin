@@ -4,6 +4,18 @@ import { isBusyProcess } from './render'
 import { state } from './state'
 import { esc, renderChoices } from './ui'
 
+// Translate the check before substituting the executable in its localized copy.
+export function engineCheckText(id: string, text: string): string {
+  return (id === 'gpupref' || id === 'nvprofile') && state.config.launch.engineBuild === 'optimized'
+    ? text.replace('puffin.exe', 'puffin-optimized.exe') : text
+}
+
+export function activeCorePath(): string {
+  const base = state.config.paths.larpExe
+  return state.boot?.platform?.optimizedAvailable && state.config.launch.engineBuild === 'optimized'
+    ? base.replace(/[^\\/]+$/, 'puffin-optimized.exe') : base
+}
+
 export function engineBuildLocked(): boolean {
   return isBusyProcess() || state.stopping || state.runtimeBusy || state.modsBusy ||
     state.updateInstalling || !!state.setupBusy || !!state.boot?.platform?.importPath

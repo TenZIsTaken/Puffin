@@ -7,6 +7,7 @@ import { pathsReady, pathFields } from '../src/controls.ts'
 
 const setup = modules.filter(file => ['pages/first-run.ts', 'pages/settings-launcher-rows.ts'].includes(file.fileName))
 const shared = ['reportSaveFailure', 'flashSaved', 'updateSyncPill', 'flushSettingWrites', 'showProcessResult',
+  'activeCorePath', 'engineCheckText',
   'refineFailureNotice', 'renderNoticeActions', 'requiredSetupFailure', 'runnerBlocked', 'saveConfig', 'refreshReady', 'isBusyProcess', 'esc', 'renderSwitch', 'slotCount', 'tx']
 const source = [...setup.flatMap(file => [...file.statements].filter(n => !ts.isImportDeclaration(n))),
   ...statements.filter(n => ts.isFunctionDeclaration(n) && shared.includes(n.name.text))]
@@ -44,6 +45,22 @@ function fixture() {
   state.click = (onboard, attrs = {}) => state.runFirstRunAction({ dataset: { onboard, ...attrs } }, state.pick, state.prepare)
   return state
 }
+
+test('setup identifies the selected executable without editing the stored original path', () => {
+  const s = fixture()
+  const core = String.raw`C:\Program Files\Puffin\puffin.exe`
+  s.config.paths.larpExe = core
+  s.boot.platform = { optimizedAvailable: true, pickers: [['larpExe', 'exe']], runnerChoices: [] }
+  s.setupChecks = [{ id: 'gpupref', title: 'GPU used by puffin.exe', status: 'warn' }]
+  s.config.launch = { engineBuild: 'optimized' }
+  const html = s.renderFirstRunSetup()
+  assert.ok(html.includes(core.replace('puffin.exe', 'puffin-optimized.exe')))
+  assert.ok(html.includes('GPU used by puffin-optimized.exe'))
+  assert.equal(s.config.paths.larpExe, core)
+  s.config.launch.engineBuild = 'original'
+  assert.ok(s.renderFirstRunSetup().includes(core))
+  assert.ok(s.renderFirstRunSetup().includes('GPU used by puffin.exe'))
+})
 
 test('first install keeps optional steps on Play without blocking it or requiring PC fixes', async () => {
   const s = fixture()

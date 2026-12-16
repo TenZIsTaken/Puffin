@@ -1,6 +1,7 @@
 import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
+import { engineCheckText } from '../engine-build'
 import { setNotice } from '../feedback'
 import { t } from '../i18n'
 import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
@@ -421,11 +422,7 @@ function renderHardware(): string {
 }
 
 function renderSetupRow(check: SetupCheck): string {
-  // Existing localized check messages refer to the standard executable.
-  const optimized = (check.id === 'gpupref' || check.id === 'nvprofile') &&
-    state.config.launch.engineBuild === 'optimized'
-  const engineText = (text: string) => optimized ? text.replace('puffin.exe', 'puffin-optimized.exe') : text
-  const title = esc(engineText(t(check.title)))
+  const title = esc(engineCheckText(check.id, t(check.title)))
   const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
@@ -439,7 +436,7 @@ function renderSetupRow(check: SetupCheck): string {
           ${check.status === 'bad' ? `<span class="runtime-tag setup-tag-bad">${tx('Fix needed')}</span>` : ''}
           ${check.status === 'info' ? `<span class="runtime-tag">${tx('Info')}</span>` : ''}
         </div>
-        ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(engineText(backendText(check.detail)))}</p>` : ''}
+        ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(engineCheckText(check.id, backendText(check.detail)))}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
       ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${title}">

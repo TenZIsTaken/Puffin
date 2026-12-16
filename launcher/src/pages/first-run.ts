@@ -2,6 +2,7 @@ import { renderRunnerSetup, requiredSetupFailure, runnerBlocked } from '../runne
 import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
+import { activeCorePath, engineCheckText } from '../engine-build'
 import { renderNoticeActions, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
@@ -104,7 +105,7 @@ function pathStep(key: SetupPath, current: boolean): string {
   const facts = state.boot?.platform
   const fixed = !game && facts && !facts.pickers.some(([id]) => id === key)
   const file = game && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
-  const path = (game && state.config.linux?.gameFile) || state.config.paths[key]
+  const path = game ? state.config.linux?.gameFile || state.config.paths.gameDir : activeCorePath()
   const title = file ? t('Choose your game folder or file') : game ? t('Choose your game folder') : done ? t('Puffin core found') : t('Puffin core')
   const error = pathError?.key === key ? pathError.message : check.state === 'error' ? check.detail : ''
   const detail = done
@@ -213,7 +214,7 @@ function pcNote(): string {
   const issue = optional.find(check => check.status === 'bad') ?? optional.find(check => check.status === 'warn')
   return `<div class="setup-pc-note" role="note">
     ${icons.setup}
-    <span>${issue ? tx('{0} · Review later in System.', t(issue.title)) : tx('PC recommendations are optional.')}</span>
+    <span>${issue ? tx('{0} · Review later in System.', engineCheckText(issue.id, t(issue.title))) : tx('PC recommendations are optional.')}</span>
     <button type="button" class="btn sm" id="review-pc" data-tab="System">${tx('Review')}</button>
   </div>`
 }
