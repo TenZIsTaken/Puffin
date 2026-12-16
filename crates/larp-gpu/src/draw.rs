@@ -11383,6 +11383,12 @@ impl State {
         );
         #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
         let mesh_bind = MeshBind::Ordinary;
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let observe = mesh_runs::indirect::armed() && mesh_runs::indirect::declare(
+            self, p, (kind, stride, max), (exec_kind, exec_stride), mesh_bind,
+            counter.is_some(), clamped.is_some() || at != offset || parts.is_some() || water.is_some(),
+            parts.is_some(), len, bounded, at,
+        );
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -11468,6 +11474,10 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
+        }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if observe {
+            mesh_runs::indirect::issued(self, list);
         }
         if exec_kind == DISPATCH && crate::pipeline::orders_histogram(self.pipeline as This) {
             crate::barriers::after_histogram_clear(list);

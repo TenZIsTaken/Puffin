@@ -58,6 +58,7 @@ pub(super) fn observe<'a>(
     match classify(op, words) {
         Ok(Some(x)) => c.begin(x, abandoned),
         Ok(None) => None,
+        Err(Cut::Indirect) => c.indirect(abandoned),
         Err(Cut::Unsupported) => {
             c.refuse(Cut::Unsupported);
             None

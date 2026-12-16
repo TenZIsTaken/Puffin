@@ -27,7 +27,7 @@ pub(crate) enum Cut {
     Layout,
 }
 
-const REASONS: usize = Cut::Layout as usize + 1;
+pub(super) const REASONS: usize = Cut::Layout as usize + 1;
 
 #[derive(Default)]
 pub(super) struct Totals {
@@ -35,6 +35,7 @@ pub(super) struct Totals {
     pub accepted: u64,
     pub other_ops: u64,
     pub indirect_ops: u64,
+    pub indirect: super::indirect::Counts,
     pub groups: u64,
     pub discarded: [u64; REASONS],
     pub ended: [u64; REASONS],
@@ -75,6 +76,7 @@ impl Totals {
         self.accepted += part.accepted;
         self.other_ops += part.other_ops;
         self.indirect_ops += part.indirect_ops;
+        self.indirect.merge(&part.indirect);
         self.groups += part.groups;
         for i in 0..REASONS {
             self.discarded[i] += part.discarded[i];

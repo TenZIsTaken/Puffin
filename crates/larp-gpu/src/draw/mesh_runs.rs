@@ -13,6 +13,8 @@ use std::sync::{
     },
 };
 
+#[cfg_attr(any(not(windows), feature = "diagnostics"), allow(dead_code))]
+pub(super) mod indirect;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -56,6 +58,7 @@ pub(crate) fn frame() {
         other_ops=all.other_ops, indirect_ops=all.indirect_ops, profiles=all.families.len(),
         groups=all.groups, discarded=?all.discarded,
         ended=?all.ended, "mesh dispatch census");
+    all.indirect.report(end, all.indirect_ops);
     for (Pair(ms, ps), p) in all.families {
         tracing::info!(end, ms=std::str::from_utf8(&ms).unwrap_or("?"),
             ps=std::str::from_utf8(&ps).unwrap_or("?"), rows=p.rows, groups=p.groups,
@@ -160,6 +163,9 @@ struct Pending {
     invalid: bool,
     work: usize,
     row: Result<Row, Cut>,
+    // Zero X is never a direct census step. It denotes an opaque indirect
+    // command, not an observed group count. No such row enters Run.
+    physical: Option<indirect::Physical>,
 }
 
 thread_local! {
@@ -171,6 +177,9 @@ pub(super) fn recording() -> bool {
     ARMED.load(Relaxed)
         && COMMAND.with_borrow_mut(|slot| {
             let Some(p) = slot else { return false };
+            if p.x == 0 && !p.physical.as_ref().is_some_and(indirect::Physical::needs_roots) {
+                return false;
+            }
             if p.binding || p.drawn {
                 p.invalid = true;
                 return false;
@@ -283,6 +292,7 @@ pub(super) fn drawn(s: &State, list: &HostList, x: u32) {
 #[derive(Default)]
 pub(crate) struct Chunk {
     open: Option<(Row, Run)>,
+    previous_indirect: Option<indirect::Previous>,
     totals: Totals,
 }
 
@@ -292,8 +302,11 @@ pub(crate) fn chunk() -> Option<Box<Chunk>> {
 
 impl Chunk {
     pub(crate) fn cut(&mut self, reason: Cut) {
-        // Count indirect commands even in a stream without any direct
-        // mesh dispatch. Their signatures and draw counts are unknown.
+        if reason != Cut::Indirect {
+            self.previous_indirect = None;
+        }
+        // Count the thin opcode even if it never reaches ExecuteIndirect.
+        // The independent signature census never changes this cut.
         match reason {
             Cut::Other => self.totals.other_ops += 1,
             Cut::Indirect => self.totals.indirect_ops += 1,
@@ -346,7 +359,17 @@ impl Chunk {
         self.open = Some((row, run));
     }
 
+    pub(crate) fn indirect<'a>(&'a mut self, abandoned: &'a AtomicBool) -> Option<Step<'a>> {
+        self.cut(Cut::Indirect);
+        self.start(0, abandoned)
+    }
+
     pub(crate) fn begin<'a>(&'a mut self, x: u32, abandoned: &'a AtomicBool) -> Option<Step<'a>> {
+        self.previous_indirect = None;
+        self.start(x, abandoned)
+    }
+
+    fn start<'a>(&'a mut self, x: u32, abandoned: &'a AtomicBool) -> Option<Step<'a>> {
         let nested = COMMAND.with_borrow_mut(|slot| {
             if let Some(outer) = slot {
                 outer.invalid = true;
@@ -360,16 +383,22 @@ impl Chunk {
                 invalid: false,
                 work: 0,
                 row: Err(Cut::Missing),
+                physical: None,
             });
             false
         });
         if nested {
-            self.refuse(Cut::Missing);
+            if x == 0 {
+                indirect::finish(self, None, false);
+            } else {
+                self.refuse(Cut::Missing);
+            }
             return None;
         }
         Some(Step {
             chunk: self,
             abandoned,
+            indirect: x == 0,
         })
     }
 }
@@ -377,10 +406,20 @@ impl Chunk {
 pub(crate) struct Step<'a> {
     chunk: &'a mut Chunk,
     abandoned: &'a AtomicBool,
+    indirect: bool,
 }
 
 impl Drop for Step<'_> {
     fn drop(&mut self) {
+        if self.indirect {
+            // Leave the large inline root storage in TLS for ordinary
+            // indirect draws, dispatches and unselected mesh families.
+            COMMAND.with_borrow_mut(|slot| {
+                indirect::finish(self.chunk, slot.as_mut(), self.abandoned.load(Acquire));
+                *slot = None;
+            });
+            return;
+        }
         let Some(p) = COMMAND.take() else {
             return self.chunk.refuse(Cut::Missing);
         };
