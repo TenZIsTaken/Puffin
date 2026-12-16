@@ -472,6 +472,18 @@ fn archived_mesh_batches() {
     let mut check = Validator::load(Some(&sdk)).unwrap();
     emit::set_host_nvidia(true);
     emit::set_host_max_wave(32);
+    let profile = match std::env::var_os("LARP_TEST_BATCH_PROFILE") {
+        None => "packed",
+        Some(profile) if profile == "portable" => {
+            // The headless interpreter's original pair omitted the live
+            // heap clamps. Driver comparisons use their own ordinary archive.
+            emit::set_view_heap_limit(999_999);
+            emit::set_view_title_limit(606_782);
+            assert_eq!(emit::heap_view_slot(), 606_783);
+            "base"
+        }
+        _ => panic!("unexpected batch profile"),
+    };
     let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
     let (pairs, data) = recordings(&keys);
     let dest = std::path::PathBuf::from(std::env::var_os("LARP_TEST_BATCH_DIR").unwrap());
@@ -483,7 +495,7 @@ fn archived_mesh_batches() {
         assert!(seen.insert(first));
         let source = &data[first];
         let mut shader = emit::translate(source).unwrap();
-        let path = reference.join(format!("{first}.packed.dxil"));
+        let path = reference.join(format!("{first}.{profile}.dxil"));
         assert!(shader.dxil == std::fs::read(path).unwrap(), "ordinary control changed {first}");
         verify(&mut check, &shader);
         eprintln!("ordinary {first} width={} uav={:?} indexed={:?} half={}",

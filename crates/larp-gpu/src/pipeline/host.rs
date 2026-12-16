@@ -30,6 +30,8 @@ pub(crate) mod grade;
 pub(crate) mod table_sibling;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod draw_record;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod mesh_batch;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -967,6 +969,8 @@ pub(crate) struct HostPipeline {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     pub(crate) record: Option<Box<draw_record::Pair>>,
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) batch: Option<Box<mesh_batch::Batch>>,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     pub(crate) table_sibling: Option<Box<table_sibling::Alternate>>,
     #[cfg(feature = "replay")]
     pub(crate) grade: Option<Box<grade::Twin>>,
@@ -1150,7 +1154,9 @@ impl HostPipeline {
                     Ok(None) => {}
                     Ok(Some(linked)) => {
                         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                        if !quad && !lean && !fallback && draw_record::enabled(&ms.hash, &stages[1].0.hash) {
+                        if !quad && !lean && !fallback && (draw_record::enabled(&ms.hash, &stages[1].0.hash)
+                            || mesh_batch::enabled(&ms.hash, &stages[1].0.hash))
+                        {
                             before_link = Some((dxils[0].clone()?, dxils[1].clone()?));
                         }
                         let Some(bytes) = original.matching_dxil(linked) else {
@@ -1761,6 +1767,8 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                batch: None,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 record: None,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 table_sibling: None,
@@ -1889,6 +1897,8 @@ impl HostPipeline {
             #[cfg_attr(not(all(windows, feature = "replay", not(feature = "diagnostics"))), allow(unused_mut))]
             let mut result = HostPipeline {
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                batch: None,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 record: None,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 table_sibling,
@@ -1920,6 +1930,12 @@ impl HostPipeline {
                     &host.device, &result, &params, &samplers, flags, &places, &state, ms_code, ps_code,
                     g, sample_mask, depth_bounds, before_link.as_ref(),
                 );
+                if result.record.is_none() && result.table_sibling.is_none() && before_link.is_none() {
+                    result.batch = mesh_batch::build(
+                        &host.device, &result, &params, &samplers, flags, &places, &state, ms_code, ps_code,
+                        g, sample_mask, depth_bounds, before_link.as_ref(),
+                    );
+                }
             }
             return Some(result);
         }
@@ -2050,6 +2066,8 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            batch: None,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             record: None,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]

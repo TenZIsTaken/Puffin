@@ -804,6 +804,7 @@ pub(super) fn build(
         widths,
         mode,
         pipeline: HostPipeline {
+            batch: None,
             record: None,
             table_sibling: None,
             grade: None,

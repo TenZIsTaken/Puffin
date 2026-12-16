@@ -43,6 +43,8 @@ fn archived_graphics_driver() {
     let mut records_built = 0;
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     let mut raw_built = 0;
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let mut batches = 0;
     for record in &records {
         if record.shaders.len() != 2 {
             continue;
@@ -85,9 +87,9 @@ fn archived_graphics_driver() {
                 .record
                 .as_ref()
                 .map_or(0, |pair| 1 + usize::from(pair.raw.is_some()));
-            assert_eq!(names.len(), expected);
+            assert_eq!(names.len(), expected + usize::from(pso.batch.is_some()));
             for (i, (role, name)) in names.iter().enumerate() {
-                assert_eq!(*role, ["record", "raw"][i]);
+                assert_eq!(*role, if pso.batch.is_some() { "batch" } else { ["record", "raw"][i] });
                 assert_eq!(name.len(), 32);
                 assert_ne!(Some(name), baseline.as_ref());
             }
@@ -116,6 +118,17 @@ fn archived_graphics_driver() {
             replacements += usize::from(t.replaced);
         }
         accepted += 1;
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(batch) = pso.batch.as_deref() {
+            assert!(pso.mesh && pso.record.is_none() && pso.table_sibling.is_none());
+            assert!(pso.grade.is_none() && !pso.quad_stage && replacements == 0);
+            assert!(pso.stages.iter().all(|s| !s.fallback && !s.lean && !s.quad));
+            assert_eq!(pso.stages[0].user_data, Some((batch.param, batch.width)));
+            assert_eq!(batch.capacity, 4);
+            assert!(batch.pso != pso.pso && batch.root != pso.root);
+            batches += 1;
+            eprintln!("mesh batch {first}+{ps} width={} rows={} param={}", batch.width, batch.capacity, batch.param);
+        }
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         if let Some(alternate) = pso.table_sibling.as_deref() {
             assert!(pso.mesh && !pso.compute && replacements == 0);
@@ -208,6 +221,11 @@ fn archived_graphics_driver() {
         "missing pairs {counts:?}"
     );
     assert_eq!(accepted, expected);
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if let Ok(n) = env::var("LARP_TEST_BATCH_COUNT") {
+        eprintln!("driver batches={batches}");
+        assert_eq!(batches, n.parse::<usize>().unwrap());
+    }
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     if let Ok(n) = env::var("LARP_TEST_RECORD_COUNT") {
         if let Ok(count) = env::var("LARP_TEST_RAW_COUNT") {
