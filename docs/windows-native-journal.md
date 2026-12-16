@@ -261,6 +261,14 @@ Prepare one private release build from this clean snapshot on `codex/native-effi
 
 The first decision is whether the linked driver pipelines and the private grading probe can execute faithfully under the new runtime. Preflight representative archived driver PSOs and inspect refusals before any counterbalanced gameplay campaign. Plan compatible one-time captures at a warm scene separately from scores. Preserve the untrained seed and use fresh cache, data and binding copies. Check the actual 4K primary window, graphics and input guards each time. A score comparison with Puffin serves only as a regression control. Independently optimized equivalent native work remains essential.
 
+### 00:41 UTC • archived driver and memory decisions
+
+The private release in `$HOME\PuffinLab\variants\render01` is frozen at 0a3c679edadd2d1096283233814c8e4defd24ee8. SHA-256 of its stage executable is `F3C5A0CE3A80351CA55360395CABE92D843CC5E714E6E63C2D05803534C52019`. Build and dependency hashes are in build.json. Its dedicated cache-discovery was copied from the seed without warm manifests. No game started. Do not run the grading comparison from this build.
+
+The new ignored Windows `archived_graphics_driver` test uses the seed pipelines directory directly for input and copies the flight pack next to the private test executable. Select the five stats01 and four link pairs with `LARP_TEST_GRAPHICS_PAIRS` in separate processes with render01 plan A and B and the pinned twin requested. Both accepted all 19 actual graphics states with no lean or fallback stages. A had no indexed stages and B had 29. Both tests **failed** the separate grading requirement with zero twins (`tests/archived-driver-01`). Targeted diagnostics in 02 found the expected original pixel digest and eligible state. The vertex stage reports possible writes. Preserve the refusal unless the actual emitted programs are independently shown to be free of observable side effects. Fold any proven correction into the next substantial build before unscored capture. Driver acceptance is separate from output equivalence and timing.
+
+The [archived memory audit](windows-footprint.md) and [packed record analysis](windows-packed-records.md) prioritize lifetime-aware storage release and per-lane packed-index simplification. The latter can expose contiguous records to the existing vector load optimizer. Require strict loop bounds, unchanged raw load semantics, SDK validation, direct driver creation and an independent reference. No subsequent gameplay batch is warranted for a new counter alone.
+
 ## Priorities and next measurements
 
 1. Attack work inside expensive mesh and pixel stages, preserving the [physical shader interface](windows-dense-user-data.md). Check real relinking, unpromoted fallback, replacement selection and the mixed binding path before a new game trial.
