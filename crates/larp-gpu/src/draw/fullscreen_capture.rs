@@ -49,7 +49,7 @@ const TABLE_BYTES: usize = 4 * ENTRIES.len();
 
 struct Request {
     path: PathBuf,
-    after: u64,
+    after: crate::frame::capture::Start,
     claimed: AtomicBool,
 }
 
@@ -72,11 +72,11 @@ fn request() -> Option<&'static Request> {
                 return None;
             }
             let after = match std::env::var("LARP_FULLSCREEN_AFTER") {
-                Err(std::env::VarError::NotPresent) => 120,
-                value => match value.ok().and_then(|s| s.parse::<u64>().ok()) {
+                Err(std::env::VarError::NotPresent) => crate::frame::capture::Start::Absolute(120),
+                value => match value.ok().and_then(|s| crate::frame::capture::Start::parse(&s, 0)) {
                     Some(n) => n,
                     None => {
-                        tracing::warn!("LARP_FULLSCREEN_AFTER requires an unsigned present count");
+                        tracing::warn!("LARP_FULLSCREEN_AFTER requires an unsigned present count or pan+N");
                         return None;
                     }
                 },
@@ -303,7 +303,7 @@ pub(super) fn begin(state: &State, list: &HostList, draw: [u32; 4]) -> Option<Bo
     }
     let request = request()?;
     let presented = crate::queue::presented();
-    if request.claimed.load(Relaxed) || presented < request.after {
+    if request.claimed.load(Relaxed) || presented < request.after.first(0)? {
         return None;
     }
     let p = crate::pipeline::peek_host_pipeline(state.pipeline as This)?;

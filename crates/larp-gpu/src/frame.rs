@@ -18,6 +18,18 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 pub mod mip_limits;
 
+#[cfg(feature = "replay")]
+pub(crate) mod capture;
+
+/// First metered, nonzero pan driven by an on-foot or driving script.
+/// Publishing a queue-present number here never advances either clock.
+pub fn scripted_pan(metered: u64) {
+    #[cfg(feature = "replay")]
+    capture::mark(metered);
+    #[cfg(not(feature = "replay"))]
+    let _ = metered;
+}
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.

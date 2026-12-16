@@ -255,6 +255,11 @@ impl Scripted {
                 let (movements, releases, dedicated_capture) = SCRIPT_MOTION.anchor();
                 tracing::info!(frame, present, movements, releases, dedicated_capture, "input script: mouse activity");
                 tracing::info!(frame, present, "input script: right stick anchor");
+                if matches!(step.when, When::Foot(_) | When::Drive(_))
+                    && matches!(step.what, What::Stick(1, x, y) if x != 0.0 || y != 0.0)
+                {
+                    larp_gpu::frame::scripted_pan(present);
+                }
             }
             tracing::info!(
                 "input script: frame {frame}, {:.1} s: {}",

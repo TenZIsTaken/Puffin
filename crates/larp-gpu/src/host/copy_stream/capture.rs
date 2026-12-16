@@ -18,9 +18,9 @@ const MAGIC: &[u8; 8] = b"PFCP0001";
 
 struct Request {
     path: PathBuf,
-    start: u64,
+    start: crate::frame::capture::Start,
     done: AtomicBool,
-    data: Mutex<Trace>,
+    data: Mutex<Option<Trace>>,
 }
 
 fn request() -> Option<&'static Request> {
@@ -29,10 +29,7 @@ fn request() -> Option<&'static Request> {
         .get_or_init(|| {
             let path = PathBuf::from(std::env::var_os("LARP_COPY_REPLAY_CAPTURE")?);
             let start = std::env::var("LARP_COPY_REPLAY_AFTER").unwrap_or_else(|_| "3000".into());
-            let Some(start) = start
-                .parse::<u64>()
-                .ok()
-                .filter(|&n| n > 0 && n <= u64::MAX - FRAMES)
+            let Some(start) = crate::frame::capture::Start::parse(&start, FRAMES)
             else {
                 tracing::warn!("copy replay refused invalid start");
                 return None;
@@ -49,7 +46,7 @@ fn request() -> Option<&'static Request> {
                 path,
                 start,
                 done: AtomicBool::new(false),
-                data: Mutex::new(Trace::new(start)),
+                data: Mutex::new(None),
             })
         })
         .as_ref()
@@ -146,12 +143,14 @@ pub(in crate::host) fn record<R: std::borrow::Borrow<ID3D12Resource>>(batches: &
     if req.done.load(Relaxed) {
         return;
     }
-    let mut trace = req.data.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(start) = req.start.first(FRAMES) else { return };
+    let mut slot = req.data.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::queue::presented();
-    if req.done.load(Relaxed) || frame < req.start {
+    if req.done.load(Relaxed) || frame < start {
         return;
     }
-    if frame < req.start + FRAMES {
+    if frame < start + FRAMES {
+        let trace = slot.get_or_insert_with(|| Trace::new(start));
         let captured = if batches.len() <= 2 && batches.iter().all(|b| b.len() <= MAX_BATCH) {
             let input: Vec<Vec<_>> = batches
                 .iter()
@@ -169,15 +168,15 @@ pub(in crate::host) fn record<R: std::borrow::Borrow<ID3D12Resource>>(batches: &
         return;
     }
     req.done.store(true, Relaxed);
-    let data = std::mem::replace(&mut *trace, Trace::new(req.start));
-    drop(trace);
+    let data = slot.take().unwrap_or_else(|| Trace::new(start));
+    drop(slot);
     let (rows, lists) = (data.rows, data.lists);
     let result = data
         .finish()
         .and_then(|bytes| File::create_new(&req.path)?.write_all(&bytes));
     match result {
         Ok(()) => tracing::info!(
-            first = req.start,
+            first = start,
             frames = FRAMES,
             rows,
             lists,
