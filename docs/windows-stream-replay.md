@@ -172,3 +172,20 @@ The invalid Discovery01 run provides a **startup-only** fixture. Its 387 censuse
 The last three columns use [constructed adversarial schedules](../scripts/tests/test_translation_stream_placement.py). In each survivor case, six 64 MiB batches each have one persistent texture after all transient requests retire. A single survivor can strand a whole block. The final case leaves 12 MiB after every four 13 MiB requests in a 64 MiB block. Larger blocks fit all nine at once.
 
 Leave all three policies off for the next lifetime capture. Compare them on real matched gameplay with representative allocation churn, pressure, resolution, full mip selection, and release patterns. Require a separate held-out workload, device memory counters and CPU and frame tails before adoption. None of these layout comparisons estimates the difference from a native game.
+
+### Longer serialized trace on 16 December
+
+Discovery02 failed its unrelated grading capture. It remains excluded as a combined diagnostic. The self-contained allocation stream passed hash, record, release and occupancy checks to its last census with zero excluded tail rows. Use all 726 samples over 183.33 seconds including startup, without attributing windows to gameplay. The 47,712 recorded allocations include 18,119 releases. The workload digest is `81b2e7f442e35210b4eb852545bfb15010473ec04f8cf794ec0df8b8bc423b4d`. See `variants/render03/Discovery02-analysis/warp-01.json` for the independent serialized WARP result. No title commands ran in this replay.
+
+| D3D12MA policy | Peak MiB | Time-weighted mean MiB | Final MiB | Samples below control |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 1952 | 1573.32 | 1856 | 0 |
+| Share standard | 1824 | 1502.50 | 1792 | 697 |
+| Share large | 1920 | 1569.41 | 1856 | 153 |
+| Separate 64 MiB XL | 1952 | 1514.66 | 1792 | 667 |
+
+The ordinary allocator matched all 726 recorded capacities. The independent Python best-fit model matched only 175 of them. Sharing standard requests never exceeded the control in this trace. The peak fell by 128 MiB. The largest simultaneous difference was 192 MiB. Each of these measures concerns heap sizes only. Preserve the adverse examples above.
+
+The additional [paired growth model](../scripts/translation_stream_pairs.py) reserves a smaller first heap for each class, buying the remaining capacity on demand. Run `python -IB scripts/translation_stream_pairs.py PATH_TO_STREAM` with the same files. The first variant (`--round-mixed`) spent 250.94 MiB peak on the startup-only Discovery01 stream. Preserving residual space in mixed-size classes cut this to 223.5 MiB. The control used 320 MiB. Extra allocations and sparse survivors are risks. One 15 MiB request and seven 16 MiB requests increased peak from 128 to 160 MiB.
+
+On the longer stream paired growth used 57 pooled creations against 35 for the independent class model. It ended with 1947.31 MiB, up from 1920 in that model and 1856 recorded. Its mean was 1625.19 MiB. Defer this design. A more promising direction is to reduce stranded free space in heaps with a few long-lived allocations. The recorded final holes are 538.06 MiB across nonempty heaps. Address lifetime separation and relocation safety before considering more aggressive growth policies.
