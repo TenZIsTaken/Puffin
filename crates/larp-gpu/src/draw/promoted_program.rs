@@ -406,6 +406,7 @@ struct Host<'a> {
     state: &'a mut State,
     list: &'a HostList,
     heap: &'a HostHeap,
+    title: &'a Heap,
     scope: Scope,
 }
 
@@ -499,6 +500,7 @@ impl Binder for Host<'_> {
             slots.len(),
             slots,
             true,
+            (self.list, self.title),
         )
     }
 
@@ -556,6 +558,7 @@ pub(super) fn bind(
         state: &mut *state,
         list,
         heap: host,
+        title: heap,
         scope,
     };
     let line = cache.line(program, scope);

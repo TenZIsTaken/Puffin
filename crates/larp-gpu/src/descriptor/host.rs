@@ -22,6 +22,8 @@ use crate::shadow::UploadUnavailable;
 
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod fed_raw;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod shared_srv;
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,

@@ -133,6 +133,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod shared_srv;
+
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
@@ -190,6 +193,8 @@ struct Heap {
     /// carries the slot is found by while its owner is the record's set.
     /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    shared_srv: Option<shared_srv::Versions>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Heap {}
@@ -226,6 +231,8 @@ pub(super) fn use_region(
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        shared_srv: shared_srv::Versions::new(slots),
     });
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
@@ -454,6 +461,10 @@ impl FrameSet {
         }
         self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(versions) = &heap.shared_srv {
+            versions.publish(slot, &framed.view, resource.is_some());
+        }
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -565,6 +576,10 @@ impl Drop for Ended {
             && !slots.is_empty()
         {
             for f in &framed {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(versions) = &heap.shared_srv {
+                    versions.retire(f.slot);
+                }
                 // Per-frame views describe placed memory inline. Their title object is never needed.
                 super::host::null_for(&f.view, target(heap, f.slot));
                 super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
@@ -1019,6 +1034,10 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(versions) = heap().and_then(|h| h.shared_srv.as_ref()) {
+            versions.retire(self.staged.slot);
+        }
         if let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
@@ -2166,6 +2185,10 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         texture,
         used: AtomicU64::new(0),
     });
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if let Some(versions) = &heap.shared_srv {
+        versions.publish(slot, &kept.view, !null && kept.staged.resource.is_some());
+    }
     Ok((kept, mip_stamp))
 }
 

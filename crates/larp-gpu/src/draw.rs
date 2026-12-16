@@ -455,6 +455,10 @@ pub(crate) fn promoted_srv_report(frames: f64) {
     if promoted_program::enabled() {
         promoted_program::report(take(frames, |shard| &shard.projection));
     }
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if crate::descriptor::stage::shared_srv::enabled() {
+        shared_srv::report();
+    }
     if m.iter().sum::<f64>() > 0.0 {
         tracing::info!(
             "promoted bundles, table UAVs and sampler tables (LARP_CARD_TIMES), per frame: bundle_hit={:.1} \
@@ -822,6 +826,8 @@ pub(crate) struct State {
     bundle_scratch: Vec<u32>,
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     projections: promoted_program::Cache,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    shared: shared_srv::Recording,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -1824,6 +1830,8 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.shared.finish(&mut self.live);
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -1831,12 +1839,24 @@ impl Drop for State {
 }
 
 impl State {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) fn holds_shared_srvs(&self) -> bool {
+        self.shared.active()
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        // Shared destinations are enabled only for late submission. A
+        // synchronous replay (e.g. a null queue) must still keep its source
+        // lifetime and all descriptors until actual reset or disposal.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if self.shared.active() {
+            return;
+        }
         // A second submission of this recording must never see expired
         // descriptors, even though its capture would later be discarded.
         // State::clear or Drop releases all holds after the final use.
@@ -4013,6 +4033,8 @@ macro_rules! once {
 pub(crate) mod bind_program;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod promoted_program;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod shared_srv;
 
 /// Resolve before taking a dynamic slot. A refused upload leaves the
 /// entry vacant, while an ordinary missing or read-only copy gets a null.
@@ -4240,6 +4262,8 @@ impl State {
             bundle_scratch,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             projections,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            shared,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -4291,6 +4315,8 @@ impl State {
         }
         dynamic.reuse();
         held.reuse();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        shared.finish(live);
         live.end();
         seen.clear();
         root_uav_slots.reuse();
@@ -4872,6 +4898,8 @@ impl State {
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.shared.continue_on(list);
         self.part += 1;
         self.place_slab.clear();
         for block in &mut self.upload_blocks.blocks {
@@ -8510,7 +8538,11 @@ impl State {
                 }
             }
         }
-        let first = self.finish_promoted_bundle(host, heap_key, kind, count, &mut slots, all);
+        let first = self.finish_promoted_bundle(
+            host, heap_key, kind, count, &mut slots, all,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            (list, heap),
+        );
         self.bundle_scratch = slots;
         first.map(|(slot, _)| slot)
     }
@@ -8526,6 +8558,8 @@ impl State {
         count: usize,
         slots: &mut Vec<u32>,
         mut all: bool,
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        context: (&HostList, &crate::descriptor::Heap),
     ) -> Option<(u32, bool)> {
         // A register of the range the shader does not declare: a null view.
         if all && (slots.len() < count || slots.contains(&u32::MAX)) {
@@ -8586,13 +8620,23 @@ impl State {
                     inc_promoted_more(BUNDLE_HIT, 1);
                     Some(first)
                 }
-                None => self.bundle_run(heap_key, host, count as u32).map(|first| {
+                None => {
+                    // All original member resolutions, protections and local
+                    // shortcuts have run. Only the bind-only copy is shared.
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if kind == ResourceType::Srv && crate::descriptor::stage::shared_srv::enabled()
+                        && let Some(first) = shared_srv::bind(self, context, host, &slots[..count])
+                    {
+                        self.bundle_cache.insert(Box::from(slots.as_slice()), first);
+                        return Some((first, true));
+                    }
+                    let first = self.bundle_run(heap_key, host, count as u32)?;
                     host.publish_bundle(first, &slots[..count]);
                     inc_promoted_more(BUNDLE_MADE, 1);
                     inc_promoted_more(BUNDLE_VIEWS, count as u64);
                     self.bundle_cache.insert(Box::from(slots.as_slice()), first);
-                    (first, true)
-                }),
+                    Some((first, true))
+                }
             }
         } else {
             None

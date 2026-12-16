@@ -1418,6 +1418,15 @@ impl Recording {
     }
 }
 
+// Front::leave marks only never-submitted recordings abandoned. A pooled
+// wrapper otherwise keeps its closed State until an unrelated next reset.
+// Release an abandoned owner by the usual whole-wrapper disposal path,
+// never by releasing individual physical lists or a still-queued part.
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+fn discard_shared_back(back: &mut List, owns: impl FnOnce(&crate::draw::State) -> bool) -> bool {
+    !*back.taken.get_mut() && owns(back.state.get_mut().unwrap_or_else(|e| e.into_inner()))
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1427,7 +1436,15 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             let pool = usize::from(compute_for(self.kind));
-            let keep = {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let discard = self.abandoned.load(Acquire) && !self.required.load(Acquire)
+                && crate::descriptor::stage::shared_srv::enabled()
+                // SAFETY: last recording owner, exactly as on overflow
+                // below. The wrapper has not yet entered the shared pool.
+                && discard_shared_back(unsafe { &mut *(inner.back as *mut List) }, crate::draw::State::holds_shared_srvs);
+            #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+            let discard = false;
+            let keep = !discard && {
                 let mut backs = held(&BACKS[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
@@ -1435,7 +1452,9 @@ impl Drop for Recording {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
                 let mut back = unsafe { Box::from_raw(inner.back as *mut List) };
                 // BACKS is unlocked before taking the idle host pool lock.
-                super::recycle_overflow(&mut back);
+                if !discard {
+                    super::recycle_overflow(&mut back);
+                }
             }
         }
         // A partial recording can still refer to its words while close flushes it.
@@ -2906,6 +2925,24 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn shared_srv_abandonment_excludes_submitted_or_detached_wrappers() {
+        for submitted in [false, true] {
+            let r = job(submitted);
+            let mut front = Front::default();
+            front.recording = Some(r.clone());
+            front.submitted = submitted;
+            front.leave();
+            assert_eq!(r.abandoned.load(Acquire), !submitted);
+        }
+        let mut back = super::upload_tests::closed_list();
+        assert!(!discard_shared_back(&mut back, crate::draw::State::holds_shared_srvs));
+        assert!(discard_shared_back(&mut back, |_| true));
+        back.taken.store(true, Release);
+        assert!(!discard_shared_back(&mut back, |_| panic!("detached")));
     }
 
     #[test]
