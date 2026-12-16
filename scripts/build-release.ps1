@@ -52,7 +52,8 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
-if ($DualPackage -and ($AllowDirty -or $WithLinux -or -not $SkipInstaller -or -not $DualPackage.OutputDir)) {
+if ($DualPackage -and ($AllowDirty -or $WithLinux -or -not $SkipInstaller -or -not $DualPackage.OutputDir -or
+    -not $DualPackage.OptimizedSettings)) {
     throw 'Use build-dual.ps1 for a clean, portable Windows dual package.'
 }
 
@@ -119,12 +120,21 @@ function Get-BuildIds([byte[]]$Bytes) {
         Select-Object -Unique)
 }
 
-# Throws unless the executable carries exactly the expected build ID.
-function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
+# Recheck each build ID and its required feature markers in the final archive.
+function Assert-Program([string]$Name, [byte[]]$Bytes, [hashtable]$Program) {
+    $expected = $Program.Id
     $ids = @(Get-BuildIds $Bytes)
-    if ($ids.Count -ne 1 -or $ids[0] -ne $Expected) {
+    if ($ids.Count -ne 1 -or $ids[0] -ne $expected) {
         $found = if ($ids.Count) { $ids -join ', ' } else { 'none (a build made outside this script)' }
-        throw "$Name has build ID $found, expected $Expected. Refusing to package a stale or foreign build."
+        throw "$Name has build ID $found, expected $expected. Refusing to package a stale or foreign build."
+    }
+    if ($Program.Markers) {
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+        foreach ($marker in $Program.Markers) {
+            if (-not $text.Contains($marker)) {
+                throw "$Name lacks $marker. Rebuild the Optimized engine and launcher together."
+            }
+        }
     }
 }
 
@@ -314,12 +324,19 @@ $programs = [ordered]@{
 }
 if ($DualPackage) {
     $programs['puffin.exe'] = @{ File = $DualPackage.OriginalExe; Id = $DualPackage.OriginalId }
-    $programs['puffin-optimized.exe'] = @{ File = $exe; Id = $DualPackage.OptimizedId }
+    # Check both sides of the isolated Latewarp directory and Rain Fix launch option.
+    $shared = $DualPackage.OptimizedSettings + @('dlss-latewarp', 'LARP_RAIN_FIX')
+    $programs['puffin-launcher.exe'].Markers = $shared + @('nvngx_latewarp.dll')
+    $programs['puffin-optimized.exe'] = @{
+        File = $exe
+        Id = $DualPackage.OptimizedId
+        Markers = $shared + @('LARP_FRAME_WARP_FG_FIELD')
+    }
 }
 foreach ($name in $programs.Keys) {
     $program = $programs[$name]
     $bytes = [IO.File]::ReadAllBytes($program.File)
-    Assert-BuildId $name $bytes $program.Id
+    Assert-Program $name $bytes $program
     if (-not $DualPackage) { continue }
     $strings = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
     if ($name -eq 'puffin-launcher.exe') {
@@ -520,7 +537,7 @@ try {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-            Assert-BuildId "zipped $name" $memory.ToArray() $programs[$name].Id
+            Assert-Program "zipped $name" $memory.ToArray() $programs[$name]
         }
     } finally {
         $archive.Dispose()

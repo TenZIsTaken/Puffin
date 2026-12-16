@@ -72,6 +72,25 @@ test('only recommend packages needed by the selected GPU and features', () => {
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')
 })
+test('Reflex 2 is absent in Original and offered for compatible Optimized selections only', () => {
+  const latewarp = { id: 'dlss-latewarp', status: 'Missing' }
+  const plan = (overrides, gpu = 'NVIDIA GeForce RTX 4070 Laptop GPU') =>
+    runtimePlan([...packages, latewarp], { gpu }, { ...settings, ...overrides })
+  const original = plan({})
+  assert.ok(![...original.recommended, ...original.optional].includes(latewarp))
+  assert.ok(plan({ frameWarp: 'off' }).optional.includes(latewarp))
+  const on = { frameWarp: 'on' }
+  assert.deepEqual(plan(on).pending, [latewarp])
+  assert.deepEqual(plan({ ...on, generator: 'dlss', generation: '2x' }).pending, [latewarp])
+  for (const generator of ['fsr', 'xess']) {
+    assert.deepEqual(plan({ ...on, generator, generation: '2x' }).pending, [])
+    assert.deepEqual(plan({ ...on, generator, generation: 'off' }).pending, [latewarp])
+  }
+  assert.deepEqual(plan({ ...on, upscaler: 'off' }).pending, [])
+  for (const gpu of ['GeForce GTX 1660', 'AMD Radeon RX 7900 XTX', 'Intel Arc A770']) {
+    assert.deepEqual(plan(on, gpu).pending, [])
+  }
+})
 test('an installed package with a mismatched hash still needs repair', () => {
   const altered = packages.map(p => ({ ...p, status: p.id === 'fsr' ? 'Installed' : p.id === 'mfg' ? 'Missing' : p.status }))
   const plan = runtimePlan(altered, { vendorId: 0x1002 }, settings)

@@ -34,6 +34,10 @@ For a portable installation, download `puffin-win64.zip` and `SHA256SUMS.txt` fr
 
 Under **Play → Engine build**, **Original** defaults to the regular core (`e079c48d7306` in the dual package). **Optimized** uses the experimental renderer with weighted command-list scheduling and direct draw and dispatch submission. Stop the game before switching. The launcher remembers the choice and applies it to **Prepare Shaders** and **Play**. Both builds share saves, controls and graphics settings. Original uses the existing cache and Optimized uses its `optimized` subfolder. Prepare and warm both separately before comparing the same route. The first run can stutter while shaders compile.
 
+**Reflex 2 Frame Warp** is experimental and off by default in Optimized. On a Windows RTX system, enable an upscaler, leave frame generation off for the first check and follow the [Frame Warp setup guide](docs/frame-warp.md). Install the optional NVIDIA runtime under **System → Runtimes**. In gameplay, use expanded **F9** to check that the warp runs during camera turns. The switch and reach are under **F10 → Picture**. Frame Warp targets camera response and adds GPU work. An FPS counter alone cannot measure its latency benefit.
+
+Optimized also includes a VRAM estimate, optional automatic rendering thread selection, performance alerts (**F11** to dismiss in Auto), HDR controls and an experimental Rain Fix. The estimate is a planning aid. It does not lower resolution or change your graphics preset. The renderer changes and verification limits are recorded in the [engineering journal](docs/windows-native-journal.md).
+
 To build this package, use a clean checkout with full Git history and the [Windows build tools](#build-from-source). Run `.\scripts\build-dual.ps1` from the repository root. The script puts the ZIP and `SHA256SUMS.txt` in `dist\dual`. For repeat builds, pass a fresh `-OutputDir`. The regular single-build package continues to work with Original.
 
 To keep launcher settings beside the executable, create an empty file named `puffin-portable.txt` next to `puffin-launcher.exe` before first launch. Existing saves and settings stay where they are.

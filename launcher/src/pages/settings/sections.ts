@@ -2,12 +2,18 @@ import {
   advancedEngineFields, advancedOverrideFields, dualsenseFields, gameTabLaunchFields,
   gameTabPathKeys, graphicsTabFields, keybindGroups, postfxFields, settingsTabs, upscalingTabFields, worldFields,
 } from '../../controls'
-import type { Definition, SettingsTab } from '../../types'
+import type { Definition, LaunchOptions, SettingsTab } from '../../types'
 import { bindingDefaults } from './bindings'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
 
-export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = []): Section[] {
+const optimizedFields = new Set([
+  'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts', 'autoWorkers',
+  'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
+])
+
+export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = [],
+  engine: LaunchOptions['engineBuild'] = 'original'): Section[] {
   const sections: Record<SettingsTab, string[]> = {
     graphics: graphicsTabFields,
     upscaling: upscalingTabFields,
@@ -20,7 +26,10 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
     experimental: [...definitions].filter(def => def.advanced).map(def => def.key),
   }
-  return settingsTabs.map(tab => ({ ...tab, keys: sections[tab.id] }))
+  return settingsTabs.map(tab => ({
+    ...tab,
+    keys: engine === 'optimized' ? sections[tab.id] : sections[tab.id].filter(key => !optimizedFields.has(key)),
+  }))
 }
 
 // Only When::Start settings must wait for another launch. When::Reset

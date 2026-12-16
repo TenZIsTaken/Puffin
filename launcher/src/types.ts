@@ -49,6 +49,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
+  autoWorkers: boolean
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
@@ -61,6 +62,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
@@ -168,6 +170,7 @@ export interface UpdateProgress {
 }
 
 export interface Hardware {
+  arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null

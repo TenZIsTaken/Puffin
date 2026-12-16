@@ -173,6 +173,9 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
     fs::write(&optimized, b"optimized")?;
     let capabilities = serde_json::to_value(crate::platform::capabilities(root, &cfg))?;
     assert_eq!(capabilities["optimizedAvailable"], true);
+    cfg.launch.auto_workers = true;
+    cfg.launch.subrender_workers = 6;
+    cfg.launch.rain_fix = true;
 
     for choice in [Original, Optimized, Original] {
         cfg.launch.engine_build = choice;
@@ -211,6 +214,10 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
             assert_eq!(child_env(&cmd, "LARP_THIN_WORK"), enabled.then(|| OsStr::new("weighted")));
             assert_eq!(child_env(&cmd, "LARP_THIN_DIRECT"), enabled.then(|| OsStr::new("1")));
             assert_eq!(child_env(&cmd, "LARP_STAGING_COPY_FENCE"), None);
+            assert_eq!(child_env(&cmd, "LARP_RAIN_FIX"),
+                (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("1")));
+            assert_eq!(child_env(&cmd, "LARP_SUBRENDER_WORKERS"),
+                (choice == Original && kind == Kind::Play).then(|| OsStr::new("6")));
         }
     }
     Ok(())
@@ -605,9 +612,10 @@ fn every_key_prepare_command_sets_is_managed() {
     }
     for def in SETTINGS {
         if let Some(key) = def.env {
-            assert!(
+            assert_eq!(
                 is_managed_larp_env(&key.to_ascii_uppercase()),
-                "SETTINGS env key {key} not managed"
+                !matches!(key, "LARP_FRAME_WARP_MAX_DEG" | "LARP_HDR_PAPER_WHITE"),
+                "unexpected environment policy for {key}"
             );
         }
     }

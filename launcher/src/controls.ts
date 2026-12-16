@@ -218,6 +218,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'rainFix',
+    label: 'Rain Fix (Experimental)',
+    description: 'Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -240,6 +246,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Loads faster but new areas may stutter the first time.',
+    control: 'toggle',
+  },
+  {
+    key: 'autoWorkers',
+    label: 'Automatic rendering threads',
+    description: 'Choose Auto to match your CPU or select 5 to 8 rendering threads.',
     control: 'toggle',
   },
   {
@@ -465,6 +477,10 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdr_peak_brightness',
+  'hdr_black_level',
+  'hdr_brightness',
+  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -473,8 +489,12 @@ export const graphicsTabFields: string[] = [
   'gamma',
   'perfOverlay',
   'panel_scale',
+  'perf_alerts',
   'hidePipelineBanner',
 ]
+
+/** HDR picture sliders, used only while HDR10 is on. The first and last are in nits. */
+export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
@@ -506,10 +526,12 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'puffin_frame_warp',
+  'frame_warp_reach',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -521,6 +543,7 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',
+  'autoWorkers',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
@@ -538,8 +561,13 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in your display settings first.',
+  hdr_peak_brightness: 'Set this to the peak brightness of your display.',
+  hdr_black_level: 'Lower gives deeper blacks. Raise it if shadows lose detail.',
+  hdr_brightness: 'Overall brightness of the picture in HDR.',
+  hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: '',
   frame_rate: '',
   upscaler: '',
@@ -552,6 +580,8 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
+  puffin_frame_warp: 'Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.',
+  frame_warp_reach: 'Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.',
   texture_detail: 'Lower this if you run out of video memory.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
@@ -579,13 +609,14 @@ export interface SegmentedOption {
   title?: string
 }
 
-// These two settings already present "default" and "off" as one position.
+// These settings present "default" and "off" as one position.
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
   neural_rendering: 'off',
+  puffin_frame_warp: 'off',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [
@@ -605,6 +636,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+  ],
+  perf_alerts: [
+    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -685,6 +721,7 @@ export const runtimeHighlights: Record<string, string> = {
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
+  'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
   xess: 'Intel XeSS SR + FG',
@@ -729,9 +766,25 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-function outputSize(profile: string, resolution: string): string {
+export function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
+}
+
+export function fitBadges(key: string, launch: LaunchOptions): string[] {
+  switch (key) {
+    case 'ray_reconstruction':
+    case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
+    case 'puffin_frame_warp': return ['Experimental']
+    case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
+    case 'frame_generation': return ['Heavy VRAM']
+    case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
+    case 'resolution': {
+      const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
+      return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
+    }
+    default: return []
+  }
 }
 
 export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
@@ -768,14 +821,20 @@ export function percentageSlider(choices: string[], value: string, fallback = '1
   return { index, min: 0, max, isDefault, text: choices[index] ?? fallback, pct: max ? 100 * index / max : 0 }
 }
 
-// Position zero restores the game camera. Every other position selects one
-// choice from the runtime's settings table, including the lowest angle.
-export function fovSlider(choices: string[], value: string, defaultLabel: string) {
+// Position zero restores the game camera (or the game's own HDR value). Every
+// other position selects one choice from the runtime's settings table,
+// including the lowest.
+export function fovSlider(
+  choices: string[],
+  value: string,
+  defaultLabel: string,
+  format = (choice: string) => `${choice}°`,
+) {
   const index = choices.indexOf(value) + 1
   const max = choices.length
   return {
     index, min: 0, max, isDefault: index === 0,
-    text: index ? `${choices[index - 1]}°` : defaultLabel,
+    text: index ? format(choices[index - 1]) : defaultLabel,
     pct: max ? 100 * index / max : 0,
   }
 }

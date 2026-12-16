@@ -89,8 +89,14 @@ try {
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'PUFFIN-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     $original = $id.Replace('aaaaaaaaaaaa','e079c48d7306') + 'PUFFIN-CPU:x86-64-v3;'
-    $optimized = $id.Replace('aaaaaaaaaaaa','bbbbbbbbbbbb') + 'PUFFIN-CPU:x86-64-v3;replay-tables LARP_FRAME_PROGRAM LARP_HEAP_SCATTER LARP_PRESENT_SOURCES LARP_THIN_WORK LARP_THIN_DIRECT'
-    $dualLauncher = $id + 'puffin-optimized.exe'
+    $sharedMarkers = @(
+        'puffin_frame_warp', 'frame_warp_reach', 'rain_fix', 'perf_alerts',
+        'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
+        'dlss-latewarp', 'LARP_RAIN_FIX'
+    )
+    $optimized = $id.Replace('aaaaaaaaaaaa','bbbbbbbbbbbb') + 'PUFFIN-CPU:x86-64-v3;replay-tables LARP_FRAME_PROGRAM LARP_HEAP_SCATTER LARP_PRESENT_SOURCES LARP_THIN_WORK LARP_THIN_DIRECT' +
+        ' LARP_FRAME_WARP_FG_FIELD ' + ($sharedMarkers -join ' ')
+    $dualLauncher = $id + 'puffin-optimized.exe nvngx_latewarp.dll ' + ($sharedMarkers -join ' ')
     Set-FixtureFile 'target/original.exe' $original
     Set-FixtureFile 'target/optimized.exe' $optimized
     Set-FixtureFile 'target/dual-launcher.exe' $dualLauncher
@@ -126,11 +132,20 @@ try {
         OptimizedExe = Join-Path $target 'optimized.exe'
         LauncherExe = Join-Path $target 'dual-launcher.exe'
     }
-    foreach ($bad in @(
+    $invalidPrograms = @(
         @{ Name = 'original'; Value = $optimized; Pattern = 'Original must be built' },
+        @{ Name = 'original'; Value = "$original replay-tables"; Pattern = 'Build Original without replay' },
         @{ Name = 'optimized'; Value = $optimized.Replace('LARP_THIN_DIRECT',''); Pattern = 'Optimized engine lacks' },
-        @{ Name = 'dual-launcher'; Value = $id; Pattern = 'Launcher lacks' }
-    )) {
+        @{ Name = 'dual-launcher'; Value = $dualLauncher.Replace('puffin-optimized.exe',''); Pattern = 'Launcher lacks' },
+        @{ Name = 'optimized'; Value = $optimized.Replace('LARP_FRAME_WARP_FG_FIELD',''); Pattern = 'lacks LARP_FRAME_WARP_FG_FIELD' },
+        @{ Name = 'dual-launcher'; Value = $dualLauncher.Replace('nvngx_latewarp.dll',''); Pattern = 'lacks nvngx_latewarp\.dll' }
+    )
+    foreach ($key in $sharedMarkers) {
+        # Same build ID, but one stale program is missing one capability.
+        $invalidPrograms += @{ Name = 'optimized'; Value = $optimized.Replace($key, ''); Pattern = "puffin-optimized\.exe lacks $key" }
+        $invalidPrograms += @{ Name = 'dual-launcher'; Value = $dualLauncher.Replace($key, ''); Pattern = "puffin-launcher\.exe lacks $key" }
+    }
+    foreach ($bad in $invalidPrograms) {
         $file = "target/$($bad.Name).exe"
         $valid = [IO.File]::ReadAllText((Join-Path $fixture $file))
         Set-FixtureFile $file $bad.Value
@@ -184,7 +199,7 @@ try {
                 } else { throw 'Wrong optimized build.' }
                 $file = 'x86_64-pc-windows-msvc\release\puffin.exe'
             } else {
-                $marker += 'puffin-optimized.exe'
+                $marker += $dualLauncher.Split(';', 2)[1]
                 $file = 'release\larp-launcher.exe'
             }
             $destination = Join-Path $env:CARGO_TARGET_DIR $file

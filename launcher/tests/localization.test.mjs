@@ -6,8 +6,9 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
+  upscalingTabFields, titleSwitchOff,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
-  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
+  advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -99,7 +100,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, renderSwitch,
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
@@ -150,6 +151,70 @@ test('Graphics groups the F9 size with its switch and translates both the label 
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+  }
+})
+
+test('Perf Alerts follows overlay size and localizes the native F11 hint and all three modes', async () => {
+  const key = 'perf_alerts'
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('panel_scale') + 1], key)
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  const [, label, about] = settings.match(/key: "perf_alerts",\s*page: Page::Picture,\s*label: "([^"]+)",\s*about: "([^"]+)"/)
+  const options = segmentedTitleControls[key]
+  assert.deepEqual(options.map(o => o.value), ['auto', 'always', 'off'])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(t(label), label, code)
+    assert.notEqual(t(about), about, code)
+    assert.ok(t(about).includes('F11'), code)
+    for (const current of ['default', 'auto', 'always', 'off']) {
+      const html = renderChoices('setting', key, label, current, options)
+      const checked = [...html.matchAll(/data-seg-value="([^"]+)"\s+aria-checked="true"/g)]
+      assert.deepEqual(checked.map(m => m[1]), [current === 'default' ? 'auto' : current], code)
+    }
+  }
+})
+
+test('Frame Warp and reach show localized requirements and preserve degree choices', async () => {
+  const warp = { key: 'puffin_frame_warp', label: 'Reflex 2 Frame Warp' }
+  const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = { upscaler: 'fsr', frame_generation: '2x' }
+  const value = key => values[key] ?? 'default'
+  const state = {
+    config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, hdrSliderFields, TITLE_CASE: {}, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    values.frame_generator = 'xess'
+    const blocked = state.renderTitleSettingRow(warp)
+    assert.match(blocked, /data-title-switch="puffin_frame_warp"[^>]* disabled>/, code)
+    assert.notEqual(t(hint), hint, code)
+    assert.ok(blocked.includes(esc(t(hint))) && t(hint).includes('DLSS'), code)
+
+    values.frame_generator = 'dlss'
+    const enabled = state.renderTitleSettingRow(warp)
+    assert.doesNotMatch(enabled, /data-title-switch="puffin_frame_warp"[^>]* disabled>/, code)
+    const description = t(friendlyDescriptions.puffin_frame_warp)
+    assert.notEqual(description, friendlyDescriptions.puffin_frame_warp, code)
+    assert.ok(enabled.includes(esc(description)), code)
+    for (const term of ['RTX', 'nvngx_latewarp.dll', 'DLSS', 'FSR', 'XeSS']) assert.ok(description.includes(term), code)
+
+    values.puffin_frame_warp = 'on'
+    const row = state.renderTitleSettingRow(reach)
+    assert.ok(row.includes(esc(t(reach.label))), code)
+    const help = t(friendlyDescriptions.frame_warp_reach)
+    assert.notEqual(help, friendlyDescriptions.frame_warp_reach, code)
+    assert.ok(row.includes(esc(help)) && help.includes('NGX') && /1[.,]9°/.test(help), code)
+    assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
+    for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+    delete values.puffin_frame_warp
   }
 })
 

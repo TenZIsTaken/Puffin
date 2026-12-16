@@ -3,6 +3,7 @@ use std::fs;
 
 fn hardware_fixture() -> hardware::Hardware {
     hardware::Hardware {
+        arch: "unknown".into(),
         os: "Test OS".into(),
         driver: Some("UMD 32.0.15.7216".into()),
         gpu: Some("Test GPU".into()),

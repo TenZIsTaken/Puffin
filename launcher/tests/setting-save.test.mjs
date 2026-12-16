@@ -3,13 +3,14 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
-import { vendor } from '../src/runtimePlan.ts'
+import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { runtimePlan, vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'formatSliderReadout', 'renderDlssRuntimeCallouts', 'selectedRuntimes',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -28,7 +29,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -60,7 +61,7 @@ function detecting(tab, saved) {
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '',
+    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '', renderFitHint: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -184,6 +185,31 @@ test('switching HDR off confirms Off, the label of the switch position', () => {
   assert.deepEqual(app.flashes, ['HDR: Off'])
 })
 
+test('HDR controls remain gated and use the runtime choices in the split renderer', () => {
+  const app = launcher(nvidia, { hdr: 'default' })
+  Object.assign(app, {
+    config: { launch: {} }, fovSlider, percentageKeys,
+    t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])),
+  })
+  for (const [key, choices, expected] of [
+    ['hdr_peak_brightness', ['400', '1000', '4000'], '1000 nits'],
+    ['hdr_black_level', ['0', '5', '10'], '5'],
+    ['hdr_brightness', ['0', '50', '100'], '50'],
+    ['hdr_paper_white', ['80', '200', '400'], '200 nits'],
+  ]) {
+    app.definitions.set(key, { choices, defaultDetail: choices[1] })
+    for (const hdr of ['default', 'off', 'on']) {
+      app.values.hdr = hdr
+      assert.equal(app.getFieldDimState(key).disabled, hdr !== 'on', `${key}: ${hdr}`)
+    }
+    assert.equal(app.formatSliderReadout(key, choices[1]).text, expected)
+    const reset = app.formatSliderReadout(key, 'default')
+    assert.equal(reset.index, 0)
+    assert.equal(reset.text, `Auto (${expected})`)
+    assert.equal(app.formatSliderReadout(key, choices[0]).index, 1)
+  }
+})
+
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
     ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off (0)'], ['motion_blur', 'default', 'Auto'],
@@ -247,4 +273,104 @@ test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler 
   }
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
+})
+
+test('only an active Optimized Frame Warp selection prompts for the missing runtime', () => {
+  const app = launcher({ ...nvidia, gpu: 'RTX 4060 Laptop GPU' }, { puffin_frame_warp: 'on' })
+  const runtime = { id: 'dlss-latewarp', status: 'Missing' }
+  Object.assign(app, {
+    runtimePlan, runtimesChecked: true, packages: [runtime], icons: {}, esc: String, tx: String, isBusyProcess: () => false,
+    config: { paths: { larpExe: 'puffin.exe' }, launch: { engineBuild: 'original', dlssInt8: 'off', autoWorkers: true } },
+  })
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.equal(app.selectedRuntimes().optional.length, 0)
+  assert.equal(app.selectedRuntimes().pending.length, 0)
+  assert.equal(app.getFieldDimState('subrenderWorkers').disabled, false)
+  app.config.launch.engineBuild = 'optimized'
+  assert.equal(app.getFieldDimState('subrenderWorkers').disabled, true)
+  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-latewarp"/)
+  assert.deepEqual(app.selectedRuntimes().pending, [runtime])
+  runtime.status = 'Verified'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  runtime.status = 'Missing'
+  app.values.frame_generator = 'fsr'
+  app.values.frame_generation = '2x'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.equal(app.selectedRuntimes().pending.length, 0)
+  app.values.frame_generation = 'off'
+  app.values.puffin_frame_warp = 'off'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.deepEqual(app.selectedRuntimes().optional, [runtime])
+})
+
+test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {
+  for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
+    for (const frame_generator of ['dlss', 'default']) {
+      for (const frame_generation of ['2x', '3x', '4x']) {
+        const app = launcher(nvidia, { upscaler, frame_generator, frame_generation, puffin_frame_warp: 'off' })
+        app.config = { launch: {} }
+        const dim = app.getFieldDimState('puffin_frame_warp')
+        assert.equal(dim.disabled, false, [upscaler, frame_generator, frame_generation].join(' '))
+        assert.equal(dim.offHint, undefined)
+        assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
+        app.saveTitleSetting('puffin_frame_warp', 'on')
+        assert.deepEqual(app.batch, { puffin_frame_warp: 'on' })
+        assert.equal(app.getFieldDimState('frame_warp_reach').disabled, false)
+      }
+    }
+  }
+})
+
+test('FSR and XeSS block Frame Warp only while generating frames and allow clearing a saved conflict', () => {
+  for (const frame_generator of ['fsr', 'xess']) {
+    const saved = launcher(nvidia, { upscaler: 'dlss', frame_generator, frame_generation: '2x', puffin_frame_warp: 'on' })
+    saved.config = { launch: {} }
+    assert.equal(saved.getFieldDimState('puffin_frame_warp').disabled, false, frame_generator)
+    assert.equal(saved.getFieldDimState('frame_warp_reach').disabled, true, frame_generator)
+    saved.saveTitleSetting('puffin_frame_warp', titleSwitchOff.puffin_frame_warp)
+    assert.deepEqual(saved.batch, { puffin_frame_warp: 'off' })
+    const blocked = saved.getFieldDimState('puffin_frame_warp')
+    assert.equal(blocked.disabled, true, frame_generator)
+    assert.equal(blocked.offHint, 'Frame Warp with Frame Generation requires DLSS Frame Generation.')
+
+    for (const off of ['off', 'default']) {
+      saved.saveTitleSetting('frame_generation', off)
+      assert.equal(saved.getFieldDimState('puffin_frame_warp').disabled, false, frame_generator)
+    }
+  }
+})
+
+test('Frame Warp reports GPU and upscaler requirements before generator conflicts', () => {
+  for (const [gpu, upscaler, hint] of [
+    [amd, 'fsr', friendlyDescriptions.puffin_frame_warp],
+    [{ ...nvidia, gpu: 'NVIDIA GeForce GTX 1660' }, 'dlss', friendlyDescriptions.puffin_frame_warp],
+    [intel, 'off', friendlyDescriptions.puffin_frame_warp],
+    [nvidia, 'off', 'Choose DLSS, FSR or XeSS to adjust this.'],
+  ]) {
+    const app = launcher(gpu, { upscaler, frame_generator: 'fsr', frame_generation: '2x' })
+    app.config = { launch: {} }
+    const dim = app.getFieldDimState('puffin_frame_warp')
+    assert.equal(dim.disabled, true)
+    assert.equal(dim.offHint, hint)
+  }
+})
+
+test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
+  assert.equal(titleSwitchOff.puffin_frame_warp, 'off')
+  for (const gpu of [nvidia, amd, intel, undefined]) {
+    for (const upscaler of ['default', 'dlss', 'fsr', 'xess', 'off']) {
+      const app = launcher(gpu, { upscaler })
+      app.config = { launch: {} }
+      const unavailable = gpu !== nvidia || upscaler === 'off'
+      assert.equal(app.getFieldDimState('puffin_frame_warp').disabled, unavailable)
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
+      app.saveTitleSetting('puffin_frame_warp', 'on')
+      assert.deepEqual(app.batch, { puffin_frame_warp: 'on' })
+      assert.equal(app.getFieldDimState('puffin_frame_warp').disabled, false)
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, unavailable)
+      app.saveTitleSetting('puffin_frame_warp', titleSwitchOff.puffin_frame_warp)
+      assert.deepEqual(app.batch, { puffin_frame_warp: 'off' })
+      assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
+    }
+  }
 })

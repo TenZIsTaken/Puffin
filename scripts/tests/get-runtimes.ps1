@@ -37,6 +37,17 @@ function Test-RuntimeArray {
     . $installer -Components @('DLSSRR', ' dlssrr,DLSSINT8 ', 'dlssint8') -WhatIf
     if (($selected -join ',') -ne 'DLSSRR,DLSSINT8') { throw "Unexpected array selection: $selected" }
 
+    $warp = $runtimes.DLSSLATEWARP
+    if ($warp.Folder -cne 'dlss-latewarp' -or $warp.Signer -cne 'NVIDIA Corporation' -or
+        $warp.Files.Count -ne 1 -or $warp.Files[0].Name -cne 'nvngx_latewarp.dll') {
+        throw 'Latewarp must install one NVIDIA runtime in its Optimized-only folder.'
+    }
+    $catalog = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\launcher\src-tauri\src\runtimes.rs'))
+    $pin = $warp.Files[0].Sha256
+    if ($pin -cnotmatch '^[0-9a-f]{64}$' -or -not $catalog.Contains($pin) -or -not $catalog.Contains($warp.Base)) {
+        throw 'Latewarp runtime URL or SHA-256 differs between the launcher and PowerShell.'
+    }
+
     $file = Join-Path $fixture 'abc.dll'
     [IO.File]::WriteAllText($file, 'abc')
     $hash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
@@ -67,6 +78,9 @@ try {
 
     Assert-Plan (Invoke-RuntimeFile) @('Microsoft Direct3D', 'NVIDIA DLSS', 'NVIDIA Streamline',
         'Universal MFG', 'AMD FidelityFX', 'Intel XeSS', 'SDL3')
+    $plan = Invoke-RuntimeFile -Arguments @('-Components', 'DLSSLATEWARP')
+    Assert-Plan $plan @('NVIDIA Reflex 2 Frame Warp')
+    if (-not $plan.Contains((Join-Path $fixture 'dlss-latewarp'))) { throw "Shared runtime destination:`n$plan" }
     foreach ($bad in ',D3D12', 'D3D12,', 'D3D12,,SDL3', 'D3D12, ,SDL3') {
         $null = Invoke-RuntimeFile -Arguments @('-Components', $bad) -ExpectedError 'Empty component'
     }

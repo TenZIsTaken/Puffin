@@ -156,6 +156,22 @@ const PACKAGES: &[Package] = &[
             "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
         )],
     },
+    #[cfg(windows)]
+    Package {
+        id: "dlss-latewarp",
+        title: "NVIDIA Reflex 2 Frame Warp 310.7",
+        detail: "Reduces camera input latency on RTX cards (optional).",
+        // Original searches dlss/ and streamline/ for its separate legacy experiment.
+        folder: "dlss-latewarp",
+        source: Source::Files {
+            base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
+        },
+        members: &[Member::new(
+            "nvngx_latewarp.dll",
+            "",
+            "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2",
+        )],
+    },
     // The two openNR 310.9.16 reference hashes identify the signed input and
     // unsigned FP16 output. Never put the latter on the NGX search path.
     #[cfg(windows)]
@@ -749,7 +765,7 @@ fn install_one(
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
     PACKAGES
         .iter()
-        .filter(|p| !p.is_nr() && crate::platform::runtime_allowed(p.id))
+        .filter(|p| !p.is_nr() && p.id != "dlss-latewarp" && crate::platform::runtime_allowed(p.id))
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {

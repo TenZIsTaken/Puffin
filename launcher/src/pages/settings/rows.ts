@@ -92,7 +92,7 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
-function gameRows(): string {
+function gameRows(section: Section): string {
   return `
     ${renderAppearanceSection()}
     <div class="flat-rows">
@@ -112,7 +112,7 @@ function gameRows(): string {
       </div>
       ${renderLauncherRows()}
       ${state.boot?.platform?.runnerChoices.length ? renderPins() : ''}
-      ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+      ${gameTabLaunchFields.filter(key => section.keys.includes(key)).map(renderFieldByKey).join('')}
     </div>`
 }
 
@@ -158,13 +158,13 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'keybinds':
       return renderKeybindsTab()
     case 'game':
-      return gameRows()
+      return gameRows(section)
     case 'folders':
       return folderRows()
     case 'advanced':
       return `${filtering ? '' : `<button type="button" class="btn sm ghost reload-ini" data-action="reload-settings"
           title="${tx('Reload settings.ini from disk')}">${icons.refresh}<span>${tx('Reload INI')}</span></button>`}
-        ${group('DLSS and performance', fields(advancedEngineFields))}
+        ${group('DLSS and performance', fields(advancedEngineFields.filter(key => section.keys.includes(key))))}
         ${group('Overrides & Entitlements', fields(advancedOverrideFields) + renderPathSettingRow('shaderReplace'))}`
     case 'experimental':
       return `<div class="experimental-warning" role="note">

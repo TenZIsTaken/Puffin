@@ -91,6 +91,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -142,6 +143,11 @@ pub(super) const OPTIMIZED_ENV: &[(&str, &str)] = &[
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
 #[cfg(windows)]
 pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
+    // Both cores already honor these manual overrides. The Optimized
+    // controls write settings.ini and leave an explicit override in charge.
+    if matches!(upper_name, "LARP_FRAME_WARP_MAX_DEG" | "LARP_HDR_PAPER_WHITE") {
+        return false;
+    }
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
         || OPTIMIZED_ENV.iter().any(|(key, _)| *key == upper_name)
         || upper_name == "LARP_STAGING_COPY_FENCE"
@@ -451,11 +457,13 @@ pub(super) fn build(
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    let optimized = launch.engine_build == config::EngineBuild::Optimized;
+    if optimized && launch.auto_workers {
+        child.env_remove("LARP_SUBRENDER_WORKERS");
+    } else {
+        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
     child
-        .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -481,6 +489,9 @@ pub(super) fn build(
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    if optimized && kind == Kind::Play && launch.rain_fix {
+        child.env("LARP_RAIN_FIX", "1");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).

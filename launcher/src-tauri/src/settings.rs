@@ -299,6 +299,22 @@ mod tests {
     }
 
     #[test]
+    fn optimized_frame_warp_settings_preserve_the_original_experiment() {
+        let old = "[picture]\nframe_warp = off ; original\n";
+        let settings = Values::from([
+            ("puffin_frame_warp".into(), "on".into()),
+            ("frame_warp_reach".into(), "1.9".into()),
+            ("perf_alerts".into(), "always".into()),
+            ("hdr_paper_white".into(), "203".into()),
+            ("rain_fix".into(), "on".into()),
+        ]);
+        let new = rewrite(old, &settings).unwrap();
+        assert!(new.contains("frame_warp = off ; original"));
+        assert_eq!(parse(&new), settings);
+        assert!(!parse(&new).contains_key("frame_warp"));
+    }
+
+    #[test]
     fn upscaler_mode_native_loads_by_text_and_number() {
         for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
             let temp = tempfile::tempdir().unwrap();

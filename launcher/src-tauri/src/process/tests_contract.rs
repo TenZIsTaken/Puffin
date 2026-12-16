@@ -460,7 +460,7 @@ const MANAGED: &str = "
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
-    WEATHER_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     TEXTURE_DETAIL SCALING_MODE MOTION_BLUR DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
@@ -542,6 +542,44 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     })
                     .collect();
                 assert_eq!(actual, expected, "{kind:?} {mode} translate={translate}");
+            }
+        },
+    );
+}
+
+#[test]
+fn both_engines_inherit_user_reach_and_hud_brightness_overrides() {
+    use config::EngineBuild::{Optimized, Original};
+
+    isolated(
+        |child, _| {
+            child.env("larp_frame_warp_max_deg", "2.5");
+            child.env("LARP_HDR_PAPER_WHITE", "220");
+        },
+        |root| {
+            let config = fixture(root);
+            fs::write(root.join("puffin-optimized.exe"), b"optimized").unwrap();
+            settings::atomic_write(
+                &settings::path(&config.paths.data_dir),
+                b"[picture]\nframe_warp_reach = 1.9\nhdr_paper_white = 203\n",
+            )
+            .unwrap();
+            for choice in [Original, Optimized] {
+                let mut run = config.clone();
+                run.launch.engine_build = choice;
+                let ctx = LaunchContext::new(&mut run, Kind::Play).unwrap();
+                let cmd = planned(&ctx, &run, root, Kind::Play, false).unwrap();
+                for (key, value) in [
+                    ("LARP_FRAME_WARP_MAX_DEG", "2.5"),
+                    ("LARP_HDR_PAPER_WHITE", "220"),
+                ] {
+                    assert_eq!(std::env::var(key).unwrap(), value);
+                    // Both an explicit assignment and env_remove would prevent inheritance.
+                    assert!(
+                        !cmd.get_envs().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                        "{choice:?} {key}"
+                    );
+                }
             }
         },
     );

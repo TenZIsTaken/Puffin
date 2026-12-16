@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
-import { setLanguage, t } from '../src/i18n.ts'
+import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import { DEFAULT_PRESET } from '../src/palette.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
@@ -24,7 +24,6 @@ const bindings = rust('../src-tauri/src/bindings.rs')
 const title = rust('../../crates/larp-game/src/settings.rs')
 const singles = JSON.parse(bindings.match(/const SINGLE_KEY_ACTIONS:[^=]+= &(\[[^;]+\]);/)[1].replace(/,\s*\]/, ']'))
 const regular = [...title.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
-  .filter(([, , target]) => target !== 'Target::FrameWarp')
 const raw = [...title.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
 const definitions = [
   ...regular.map(([, key]) => ({ key, advanced: false })),
@@ -32,7 +31,7 @@ const definitions = [
 ]
 
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
-  const sections = settingsSections(definitions)
+  const sections = settingsSections(definitions, [], 'optimized')
   assert.equal(sections.length, 10)
   assert.equal(raw.length, 81)
   assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
@@ -51,6 +50,30 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
   ].sort())
+})
+
+test('Original excludes every Optimized-only control from sections, search and reset', () => {
+  const keys = engine => settingsSections(definitions, [], engine).flatMap(section => section.keys)
+  const original = keys('original')
+  assert.deepEqual(keys(undefined), original)
+  const optimized = keys('optimized')
+  assert.deepEqual(optimized.filter(key => !original.includes(key)).sort(), [
+    'autoWorkers', 'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts',
+    'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
+  ].sort())
+  assert.deepEqual(original.filter(key => !optimized.includes(key)), [])
+  for (const key of ['reflex', 'hdr', 'subrenderWorkers']) assert.ok(original.includes(key), key)
+  assert.ok(!optimized.includes('frame_warp'))
+})
+
+test('Game pairs the experimental rain toggle with its live F10 override', () => {
+  const game = settingsSections(definitions, [], 'optimized').find(s => s.id === 'game')
+  const toggle = launchFields.find(f => f.key === 'rainFix')
+  assert.equal(toggle.label, 'Rain Fix (Experimental)')
+  assert.equal(toggle.control, 'toggle')
+  assert.ok(game.keys.includes('rainFix'))
+  assert.ok(game.keys.includes('rain_fix'))
+  assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 
 test('percentage sliders round-trip all runtime choices, including irregular steps and 100% defaults', () => {
@@ -85,6 +108,28 @@ test('search combines translated and source hints, keys, raw settings, and safel
   assert.equal(highlighted('A+B <b> a+b', searchTerms('a+b')), '<mark>A+B</mark> &lt;b&gt; <mark>a+b</mark>')
   assert.equal(highlighted('<script>', searchTerms('<')), '<mark>&lt;</mark>script&gt;')
   await setLanguage('en', null)
+})
+
+test('both DLSS 5 spellings find neural rendering and its resolution in every language', async () => {
+  globalThis.document = { documentElement: {} }
+  const scale = { label: 'Neural Rendering resolution' }
+  try {
+    for (const [language] of LAUNCHER_LANGUAGES) {
+      if (language === 'auto') continue
+      await setLanguage(language, null)
+      for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
+        for (const key of ['neural_rendering', 'neural_rendering_scale']) {
+          assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
+        }
+      }
+      const aliases = searchAliases('neural_rendering_scale', scale)
+      assert.ok(matchesTerms(aliases, searchTerms('DLSS5 resolution')))
+      assert.ok(matchesTerms(aliases, searchTerms('DLSS 5 ' + t(scale.label))))
+      assert.ok(!matchesTerms(searchAliases('frame_generation'), searchTerms('DLSS5')))
+    }
+  } finally {
+    await setLanguage('en', null)
+  }
 })
 
 test('binding row defaults exactly match Rust, with the non-editable enabled flag left untouched', () => {

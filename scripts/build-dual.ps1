@@ -5,8 +5,9 @@ Build a portable Windows launcher with Original and Optimized engines.
 Requires the normal Windows release tools, tar.exe, and complete Git history.
 The Original engine is built without replay from a clean archive of the
 baseline revision. The launcher and Optimized replay engine come from HEAD.
-The shared Windows packager checks the shader files and both build identities
-and writes only puffin-win64-dual.zip and SHA256SUMS.txt to a new directory.
+The shared Windows packager checks the shader files, each build identity and
+the Optimized settings in both the launcher and the replay engine. It writes
+only puffin-win64-dual.zip and SHA256SUMS.txt to a new directory.
 .PARAMETER OutputDir
 New output directory, default dist\dual. Existing installs are never rotated.
 .PARAMETER TargetDir
@@ -57,7 +58,15 @@ function Get-DualBuildId([string]$Path) {
 if (-not $OutputDir) { $OutputDir = Join-Path $repo 'dist\dual' }
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target\dual' }
 $TargetDir = Resolve-DualPath $TargetDir
-$package = @{ OutputDir = Resolve-DualPath $OutputDir }
+$package = @{
+    OutputDir = Resolve-DualPath $OutputDir
+    # These persist in both native settings tables. Tauri compresses the web
+    # assets, so UI labels and minified JS are unsuitable binary markers.
+    OptimizedSettings = @(
+        'puffin_frame_warp', 'frame_warp_reach', 'rain_fix', 'perf_alerts',
+        'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white'
+    )
+}
 if (Test-Path -LiteralPath $package.OutputDir) { throw "Choose a new -OutputDir. '$OutputDir' already exists." }
 $packager = Join-Path $PSScriptRoot 'build-release.ps1'
 
