@@ -55,3 +55,18 @@ Require the unchanged CPU receipt, adapter and shader identities, negative check
 * Divide `gpu_ticks` by `gpu_hz` for the DIRECT queue timestamp envelope. It starts before any selected work, gates COPY where applicable, and ends after all queue handoffs. It includes submission gaps and waiting. It is neither pure compute time nor an independent duration to add to QPC. The same graphics marker lists bracket every arm. There are no per-list CPU completions inside a timed sweep.
 
 Use the four paired rounds to **reject** unpromising mechanisms. They cannot establish stable tails, sustained throughput or a promotion decision. The selected batches intentionally concentrate small writes. There is no concurrent title work, paired-list consolidation, mixed-class retirement, actual aliased texture access, copy overlap with rendering, system staging pressure, unique producer ownership or source-payload comparison to a captured title. A candidate would still need these obligations resolved before live integration.
+
+## Independent receipt audit
+
+`verify.py` is pinned to the private heap-copy-02 executable and CPU receipt with seed 20261216. It requires Python with NumPy and blake3. A new compilation needs its own reviewed provenance. The reader independently authenticates the full trace, reproduces selection from reverse-painted source maps, recomputes command counts, reconstructs the complete guarded image and derives the omitted DWORD and expected buffer allocation sizes. The byte image uses one 178,373,120-byte array plus bounded working storage. CPU checking never opens a device.
+
+```powershell
+& $python -IB scripts/native/heap-copy/test_verify.py
+$inputs = @('--cpu', "$out\cpu.log", '--exe', "$out\replay.exe", '--trace', "$trace")
+& $python -IB scripts/native/heap-copy/verify.py --mode cpu @inputs
+& $python -IB scripts/native/heap-copy/verify.py "$log" --sha256 $logHash --mode time @inputs
+```
+
+Use the independently retained raw log SHA-256 in `$logHash`. Use `--mode gpu` for a correctness-only device receipt. Require a successful captured process exit separately. The reader checks exact record order and content, all preflight hashes and guards, counter resolution, clock enclosure, frozen adapter IDs and frequencies. `--shader-sha256 HEX` and `--luid HIGH LOW` additionally bind the compiled FXC code and adapter instance to previously recorded values. Without these optional pins their values are observations only. Sealed files alone cannot prove the launched process identity.
+
+The JSON preserves warmups separately and reports all 16 measured observations. For each pair the signed percent is 100 × (variant/control − 1) within each round. Lower is better. Inspect all four values, the range, the median after omitting each round in turn, and a separate two-tick resolution sensitivity on the paired median. Matching by slot crosses rounds and is a check for ordering effects only. None of these descriptive summaries provides a confidence interval.
