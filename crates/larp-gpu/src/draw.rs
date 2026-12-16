@@ -2967,7 +2967,7 @@ enum MeshBind {
     Ordinary,
     Direct,
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-    IndirectPages,
+    SingleIndirect,
 }
 
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -2985,7 +2985,7 @@ fn indirect_mesh_bind(
     if original == (mesh, stride, 1) && executed == (mesh, stride)
         && signature == executed && !counted && !rewritten
     {
-        MeshBind::IndirectPages
+        MeshBind::SingleIndirect
     } else {
         MeshBind::Ordinary
     }
@@ -5354,7 +5354,7 @@ impl State {
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         let (p, mut record, mut raw) = if _mesh_bind != MeshBind::Ordinary && p.mesh && !compute
             && let Some(pair) = p.record.as_deref()
-            && (_mesh_bind == MeshBind::Direct || pair.indirect_pages())
+            && (_mesh_bind == MeshBind::Direct || pair.single_indirect())
             && let Some(write) = pair.reserve(list, &mut local_record)
         {
             (&pair.pipeline, Some(write), pair.raw.as_deref().map(|v| v.pending()))
@@ -12150,7 +12150,7 @@ fn indirect_records_require_one_unmodified_dispatch_mesh_without_count() {
                     let mode = indirect_mesh_bind(
                         (kind, stride, max), run, sig, variant & 4 != 0, variant & 8 != 0,
                     );
-                    assert_eq!(mode == MeshBind::IndirectPages, (kind, stride, max, variant) == (10, 12, 1, 0));
+                    assert_eq!(mode == MeshBind::SingleIndirect, (kind, stride, max, variant) == (10, 12, 1, 0));
                     assert_ne!(mode, MeshBind::Direct);
                 }
             }

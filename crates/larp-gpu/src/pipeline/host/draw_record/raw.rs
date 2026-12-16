@@ -570,6 +570,7 @@ mod tests {
         let mut data = [0xccu32; 66];
         let mut write = Write {
             target: data[1..].as_mut_ptr().cast(),
+            packing: None,
             widths: [12, 48],
             stage: 0,
             gpu: 256,

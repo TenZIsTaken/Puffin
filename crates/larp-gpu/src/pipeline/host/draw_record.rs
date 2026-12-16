@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 pub(crate) mod raw;
+mod packed;
 
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
@@ -35,6 +36,7 @@ pub(crate) fn report() {
 enum Mode {
     Cbv,
     Inline,
+    Packed,
     Fixed,
     Fed,
     SlotZero,
@@ -49,6 +51,7 @@ fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
     let (head, filter) = spec.split_once(':').unwrap_or((spec, "1"));
     let (mode, filter) = match head {
         "inline" => (Mode::Inline, filter),
+        "packed" if filter.contains('+') => (Mode::Packed, filter),
         "fixed" => (Mode::Fixed, filter),
         "fed" => (Mode::Fed, filter),
         "fed0" => (Mode::SlotZero, filter),
@@ -163,6 +166,7 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Arc<Entry>>,
+    packed: HashMap<[packed::Identity; 2], Arc<packed::Slot>>,
     bytes: usize,
 }
 
@@ -264,7 +268,7 @@ fn compile(
             }
             existing.clone()
         } else {
-            if cache.entries.len() >= KEYS {
+            if cache.entries.len() + cache.packed.len() >= KEYS {
                 drop(cache);
                 return make();
             }
@@ -303,6 +307,7 @@ fn compile(
 pub(crate) struct Pair {
     pub(crate) pipeline: HostPipeline,
     pub(crate) raw: Option<Box<raw::Alternate>>,
+    packing: Option<Arc<packed::Packing>>,
     widths: [u32; 2],
     mode: Mode,
 }
@@ -318,22 +323,25 @@ pub(crate) enum Publication<'a> {
 pub(crate) struct Write<'a> {
     gpu: u64,
     target: *mut u8,
+    packing: Option<&'a packed::Packing>,
     widths: [u32; 2],
     stage: usize,
     _list: std::marker::PhantomData<(&'a HostList, &'a mut [u32; 64])>,
 }
 
 impl Pair {
-    pub(crate) fn indirect_pages(&self) -> bool {
-        self.mode == Mode::Pages && self.raw.is_some() && self.pipeline.table_sibling.is_none()
+    pub(crate) fn single_indirect(&self) -> bool {
+        self.pipeline.table_sibling.is_none()
+            && ((self.mode == Mode::Pages && self.raw.is_some())
+                || (self.mode == Mode::Packed && self.packing.is_some() && self.raw.is_none()))
     }
 
     pub(crate) fn reserve<'a>(
-        &self,
+        &'a self,
         list: &'a HostList,
         inline: &'a mut std::mem::MaybeUninit<[u32; 64]>,
     ) -> Option<Write<'a>> {
-        let (gpu, target) = if self.mode == Mode::Inline {
+        let (gpu, target) = if matches!(self.mode, Mode::Inline | Mode::Packed) {
             (0, inline.as_mut_ptr().cast())
         } else if let Some(cut) = list
             .record_cut()
@@ -353,6 +361,7 @@ impl Pair {
             gpu,
             target,
             widths: self.widths,
+            packing: self.packing.as_deref(),
             stage: 0,
             _list: std::marker::PhantomData,
         })
@@ -370,6 +379,7 @@ pub(crate) fn test_write(list: &HostList, widths: [u32; 2]) -> Option<Write<'_>>
         gpu,
         target,
         widths,
+        packing: None,
         stage: 0,
         _list: std::marker::PhantomData,
     })
@@ -382,6 +392,21 @@ impl<'a> Write<'a> {
         };
         if values.len() != width as usize {
             return false;
+        }
+        if let Some(plan) = self.packing {
+            let words = plan.width as usize;
+            // SAFETY: packed reservations borrow only the caller's aligned
+            // stack block. Initialize the entire joint root before creating
+            // its first slice. Both independent scatters preserve padding.
+            let target = unsafe {
+                if self.stage == 0 {
+                    self.target.cast::<u32>().write_bytes(0, words);
+                }
+                std::slice::from_raw_parts_mut(self.target.cast::<u32>(), words)
+            };
+            plan.fill(self.stage, values, target);
+            self.stage += 1;
+            return true;
         }
         let offset = if self.stage == 0 {
             0
@@ -415,7 +440,7 @@ impl<'a> Write<'a> {
         if self.gpu != 0 {
             return Some(Publication::Cbv(self.gpu));
         }
-        let words = self.widths.iter().sum::<u32>() as usize;
+        let words = self.packing.map_or_else(|| self.widths.iter().sum::<u32>(), |p| p.width) as usize;
         // SAFETY: only the stack variant has address zero. Its exclusive
         // borrow outlives the slice and both append calls initialized the
         // complete span, including both stages' padding.
@@ -622,10 +647,33 @@ pub(super) fn build(
     }
     STATS[0].fetch_add(1, Relaxed);
     let fixed = mode == Mode::Fixed;
-    let geometry = compile(m, code_bytes(&ms), 0, link, fixed, None)?;
+    let packed = if mode == Mode::Packed {
+        if link.is_some() {
+            return None;
+        }
+        let pair = packed::compile([m, p], [code_bytes(&ms), code_bytes(&ps)], layout.widths)?;
+        #[cfg(test)]
+        if let Some(dir) = std::env::var_os("LARP_TEST_INLINE_DIR") {
+            let stem = format!("{}.{}", m.shader.hash, p.shader.hash);
+            for (i, (tag, ordinary)) in [("ms", code_bytes(&ms)), ("ps", code_bytes(&ps))].into_iter().enumerate() {
+                for (arm, bytes) in [("base", ordinary), ("packed", pair.code[i].as_ref())] {
+                    let path = std::path::Path::new(&dir).join(format!("{stem}.{tag}.{arm}.dxil"));
+                    assert!(std::fs::read(&path).unwrap() == bytes, "different packed shader at {path:?}");
+                }
+            }
+            eprintln!("inline shaders matched {stem} widths={:?} packed={}", layout.widths, pair.plan.width);
+        }
+        Some(pair)
+    } else {
+        None
+    };
+    let geometry = match &packed {
+        Some(pair) => Product::Code(pair.code[0].clone()),
+        None => compile(m, code_bytes(&ms), 0, link, fixed, None)?,
+    };
     let ms = match &geometry {
         Product::Verified if !fixed => ms,
-        Product::Code(bytes) if fixed => D3D12_SHADER_BYTECODE {
+        Product::Code(bytes) if fixed || packed.is_some() => D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         },
@@ -654,11 +702,18 @@ pub(super) fn build(
     } else {
         None
     };
-    let Product::Code(data) = compile(p, code_bytes(&ps), widths[0], link, fixed, None)? else {
-        return None;
+    let (data, mut args) = if let Some(pair) = &packed {
+        (pair.code[1].clone(), pair.plan.signature(&layout, params)?)
+    } else {
+        let Product::Code(data) = compile(p, code_bytes(&ps), widths[0], link, fixed, None)? else {
+            return None;
+        };
+        (data, layout.params(params, mode)?)
     };
-    let mut args = layout.params(params, mode)?;
     let selection = raw::Selection::new(mode, &stages[1], flags, widths);
+    if packed.is_some() && selection.is_some() {
+        return None;
+    }
     if projection.is_some() && selection.is_none() {
         return None;
     }
@@ -742,6 +797,7 @@ pub(super) fn build(
     STATS[1].fetch_add(1, Relaxed);
     Some(Box::new(Pair {
         raw,
+        packing: packed.map(|s| s.plan),
         widths,
         mode,
         pipeline: HostPipeline {
@@ -799,6 +855,10 @@ mod tests {
             Some(Mode::Joint)
         );
         assert_eq!(select(&format!("pages:{hash}+{pixel}"), hash), Some(Mode::Pages));
+        assert_eq!(select(&format!("packed:{hash}+{pixel}"), hash), Some(Mode::Packed));
+        for bad in ["packed", "packed:1", "packed:fedcba9876543210", "packed:+abababababababab"] {
+            assert_eq!(select(bad, hash), None);
+        }
         for bad in ["joint", "joint:1", "joint:fedcba9876543210", "pages", "pages:1", "pages:fedcba9876543210"] {
             assert_eq!(select(bad, hash), None);
         }
@@ -897,6 +957,7 @@ mod tests {
                 let mut storage = [0xfefefefe_u32; 66];
                 let mut packet = Write {
                     gpu: 256,
+                    packing: None,
                     target: storage[1..65].as_mut_ptr().cast(),
                     widths: [n as u32, m as u32],
                     stage: 0,
@@ -916,6 +977,7 @@ mod tests {
                 let mut temp = std::mem::MaybeUninit::<[u32; 64]>::uninit();
                 let mut inline = Write {
                     gpu: 0,
+                    packing: None,
                     target: temp.as_mut_ptr().cast(),
                     widths: [n as u32, m as u32],
                     stage: 0,
