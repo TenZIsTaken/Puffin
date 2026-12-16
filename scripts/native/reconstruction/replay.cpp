@@ -12,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -155,6 +156,14 @@ struct Pack {
 
 struct Replay {
     const Pack& p;
+    // Diagnostic mode uses a distinct UAV table. It never participates
+    // in the five-guide comparison or supplies values to the candidates.
+    static constexpr U32 transferStride[] = {16, 8, 16, 1, 1};
+    static constexpr DXGI_FORMAT transferFormats[] = { DXGI_FORMAT_R32G32B32A32_UINT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R8_UNORM };
+    const U32* sizes;
+    const DXGI_FORMAT* formatsOut;
     ComPtr<IDXGIAdapter3> adapter;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -170,7 +179,8 @@ struct Replay {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
 
-    explicit Replay(const Pack& pack) : p(pack) {
+    explicit Replay(const Pack& pack, bool diagnostic = false) : p(pack),
+        sizes(diagnostic ? transferStride : stride), formatsOut(diagnostic ? transferFormats : outputs) {
         ComPtr<IDXGIFactory6> factory;
         ok(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "DXGI factory");
         ok(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)), "adapter");
@@ -309,14 +319,14 @@ struct Replay {
                 U64 rowBytes{};
                 device->GetCopyableFootprints(&d, 0, 1, 0, &fp, nullptr, &rowBytes, nullptr);
                 copyIn(input[i], fp, p.data[i], U32(rowBytes));
-                const auto out = image(width, height, outputs[i], true);
+                const auto out = image(width, height, formatsOut[i], true);
                 target[i] = alloc(out, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
                 device->GetCopyableFootprints(&out, 0, 1, 0, &footprint[i], nullptr, &rowBytes, nullptr);
-                require(rowBytes == width * stride[i], "unexpected output footprint");
+                require(rowBytes == width * sizes[i], "unexpected output footprint");
                 back[i] = buffer(height * footprint[i].Footprint.RowPitch, D3D12_HEAP_TYPE_READBACK);
             }
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = outputs[i];
+            u.Format = formatsOut[i];
             u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(target[i].Get(), nullptr, &u, handle(6 + i));
         }
@@ -361,11 +371,11 @@ struct Replay {
             // A maintained output from a preceding dispatch must never
             // stand in for a missing write. Use distinct quiet NaNs and
             // masks outside the maximum round(0.85 * 255).
-            Bytes bytes(area * stride[i], poison);
-            if (i != 4) {
+            Bytes bytes(area * sizes[i], poison);
+            if (sizes[i] > 1) {
                 for (size_t n = 1; n < bytes.size(); n += 2) bytes[n] = 0x7e;
             }
-            copyIn(target[i], footprint[i], bytes, width * stride[i]);
+            copyIn(target[i], footprint[i], bytes, width * sizes[i]);
         }
         dispatch(program);
         transition(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -379,8 +389,8 @@ struct Replay {
         Planes output;
         for (U32 i = 0; i < 5; ++i) if (target[i]) {
             const auto pitch = footprint[i].Footprint.RowPitch;
-            const auto row = stride[i] * width;
-            output[i].resize(area * stride[i]);
+            const auto row = sizes[i] * width;
+            output[i].resize(area * sizes[i]);
             void* data{};
             ok(back[i]->Map(0, nullptr, &data), "readback");
             for (U32 y = 0; y < height; ++y)
@@ -429,6 +439,20 @@ bool inspect(const Pack& p, const Program& program, const Planes& planes, const 
             continue;
         }
         auto changed = differences(result, reference[slot], slot);
+        if (changed) {
+            U32 seen = 0;
+            for (U32 pixel = 0; pixel < area && seen < 8; ++pixel) {
+                const auto offset = pixel * stride[slot];
+                if (!memcmp(result.data() + offset, reference[slot].data() + offset, stride[slot])) continue;
+                U64 a{}, b{};
+                memcpy(&a, reference[slot].data() + offset, stride[slot]);
+                memcpy(&b, result.data() + offset, stride[slot]);
+                std::cout << "diff " << program.name << " u" << slot << " x=" << pixel % width
+                          << " y=" << pixel / width << " control=0x" << std::hex << a
+                          << " candidate=0x" << b << std::dec << '\n';
+                ++seen;
+            }
+        }
         U32 outside = 0, invalid = 0;
         if (slot == 4) {
             for (auto b : result) if (b > 217) ++invalid;
@@ -455,8 +479,22 @@ bool inspect(const Pack& p, const Program& program, const Planes& planes, const 
 }
 
 int wmain(int argc, wchar_t** argv) try {
-    require(argc == 3, "usage: guide.exe --cpu|--gpu pack.bin");
+    require(argc == 3, "usage: guide.exe --cpu|--gpu|--transfer pack.bin");
     const Pack p(argv[2]);
+    if (!wcscmp(argv[1], L"--transfer")) {
+        require(p.root[15] == 15 && p.root[3] == 1 && p.hitFormat == 54, "wrong transfer profile");
+        Replay replay(p, true);
+        const auto planes = replay.render({"transfer", transferCode, 0}, 0xee);
+        FILE* data = nullptr;
+        require(!fopen_s(&data, "transfer.bin", "wbx") && data, "require a new transfer.bin");
+        bool good = true;
+        for (const auto& plane : planes) {
+            std::cout << "transfer bytes=" << plane.size() << " sha256=" << hex(digest(plane)) << '\n';
+            good &= fwrite(plane.data(), 1, plane.size(), data) == plane.size();
+        }
+        require(fclose(data) == 0 && good, "transfer write failed");
+        return 0;
+    }
     ComPtr<ID3DBlob> compiled, errors;
     HRESULT result = D3DCompile(control, sizeof(control) - 1, "larp", nullptr, nullptr, "main",
         "cs_5_1", 0, 0, &compiled, &errors);

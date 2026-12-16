@@ -107,3 +107,24 @@ if ($LASTEXITCODE) { throw 'Inspect per-program refusals and device errors' }
 [build.py](build.py) checks the normalized control source against bfe75e4. It embeds the exact control string and six independently compiled native kernels. The executable accepts data only. Its CPU path checks the header, digest, samples, control compilation with D3DCompile and detection of a one-byte change in the final pixel of each output. The Python regeneration check independently binds the expected input planes and sample answers to the seed.
 
 [replay.cpp](replay.cpp) uses one physical adapter and a direct queue. Each dispatch starts with distinct invalid values in the outputs and brackets its writes with shader-resource to UAV transitions and the reverse. Fence completion protects staging, readback and object lifetimes. The reader strips pitch padding, rejects nonfinite half channels and mask bytes above 217, and counts mismatching pixels by plane. Exit 3 means at least one comparison refused a program. Exit 1 means a precondition or device call failed. Exit 2 means completion could not be established. No timing or live presentation occurs.
+
+## Ordered arithmetic and conversion evidence on 16 December
+
+The initial run in `tests/guide-01` rejected all six programs. Ordered polynomial layouts changed 241 specular pixels each and refactored layouts changed 522 each. Every layout changed two normal pixels. Diffuse, mask and hit bytes matched. The control itself exceeded the independent bands in 47 diffuse channels and seven mask samples. There were no nonfinite outputs or residual mask sentinels.
+
+The [second implementation](guides_ordered.hlsl) follows the observed FXC instruction order including the oct fold's lower clamp and the distinct multiply and fused subtract in squared F0. Add `--ordered` to the build command, using a fresh directory. In `tests/guide-02` each layout produced byte-for-byte identical contents to the control across all five 1712 × 960 planes. Each reproduced the control outliers. Exit 3 and zero accepted programs remain the recorded result. No performance comparison was attempted.
+
+The [transfer dispatch](transfer.hlsl) uses the same input views with separate outputs. It reads back the unrounded colors and luma, the stored half colors, the unrounded HDR inputs and mask, the stored mask and a repeated 2⁻²⁰ grid from zero through one. From a new working directory run the following with the existing absolute build and fixture paths.
+
+~~~powershell
+& "$out\guide.exe" --transfer $pack > transfer.log
+if ($LASTEXITCODE) { throw 'Transfer dispatch failed' }
+& $py -IB "$src\transfer.py" $pack transfer.bin --log transfer.log
+~~~
+
+The [independent reader](transfer.py) reproduced both archived output hashes after accounting for unwritten geometry. Report `tests/guide-02/analysis-02.json` has SHA-256 `1c5404ba2d2feb0577ec4f6610b0ddbfd51d773de5e852e8b1d645327daa57db`.
+
+* The 47 diffuse outliers occurred at sRGB codes 250–253. The decoded values already exceeded the diagnostic band before the half store. Every half conversion matched nearest rounding.
+* The seven mask outliers exceeded the band only after storage. Maximum pre-store disagreement from the binary64 luminance reference over the full image was 1.497 × 10⁻⁷ or less. The device produced 10,134 bytes different from ideal nearest-even conversion. Empirically, truncating the nonnegative input to 12 fractional bits then scaling by 255 and rounding nearest with ties down matched all 1,048,577 distinct sweep points and all 1,643,520 stored masks.
+
+This is an observation about one fixture on this adapter and driver. Keep the original CPU diagnostic results. Further testing should use independent held-out inputs and verify a proposed device model without fitting to them. Do not change the game, substitute a fitted approximation for hardware conversion or infer anything about temporal reconstruction quality from these tests.

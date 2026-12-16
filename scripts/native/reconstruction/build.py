@@ -35,6 +35,7 @@ def main():
     ap.add_argument("new_directory", type=Path)
     ap.add_argument("--flags", type=int, required=True, choices=(0, 1, 2, 3, 5, 7, 13, 15))
     ap.add_argument("--camera", type=int, required=True, choices=(0, 1))
+    ap.add_argument("--ordered", action="store_true", help="compile the three operation-order variants")
     options = ap.parse_args()
     out = options.new_directory.resolve()
     source = control()
@@ -45,8 +46,9 @@ def main():
     manifest = {"flags": options.flags, "camera": options.camera, "commands": [],
                 "control_source": sha(source.encode()), "sha256": {}}
     cpp = HERE / "replay.cpp"
-    hlsl = HERE / "guides.hlsl"
-    for path in (Path(dxc), Path(cl), Path(__file__), cpp, hlsl):
+    hlsl = HERE / ("guides_ordered.hlsl" if options.ordered else "guides.hlsl")
+    transfer = HERE / "transfer.hlsl"
+    for path in (Path(dxc), Path(cl), Path(__file__), cpp, hlsl, transfer):
         manifest["sha256"][path.name] = sha(path.read_bytes())
 
     def run(*args):
@@ -56,19 +58,25 @@ def main():
 
     header = [f'constexpr char control[] = R"FXC({source})FXC";',
               f'constexpr unsigned profileFlags={options.flags}, profileCamera={options.camera};']
+    def embed(name, path):
+        code = path.read_bytes()
+        manifest["sha256"][path.name] = sha(code)
+        header.append(f"constexpr unsigned char {name}[]={{")
+        header.extend(",".join(map(str, code[i:i+32])) + "," for i in range(0, len(code), 32))
+        header.append("};")
+
+    diagnostic = out / "transfer.dxil"
+    run(dxc, "-E", "main", "-T", "cs_6_6", "-O3", "-Ges", "-WX", "-Fo", diagnostic, transfer)
+    embed("transferCode", diagnostic)
     programs = []
-    for poly in range(2):
+    for poly in range(1 if options.ordered else 2):
         for layout in range(3):
-            name = f"native_{poly}_{layout}"
+            name = f"ordered_{layout}" if options.ordered else f"native_{poly}_{layout}"
             path = out / (name + ".dxil")
             run(dxc, "-E", "main", "-T", "cs_6_6", "-O3", "-Ges", "-WX",
                 "-D", f"GUIDE_FLAGS={options.flags}", "-D", f"GUIDE_CAMERA={options.camera}",
                 "-D", f"GUIDE_LAYOUT={layout}", "-D", f"GUIDE_POLY={poly}", "-Fo", path, hlsl)
-            code = path.read_bytes()
-            manifest["sha256"][path.name] = sha(code)
-            header.append(f"constexpr unsigned char {name}[]={{")
-            header.extend(",".join(map(str, code[i:i+32])) + "," for i in range(0, len(code), 32))
-            header.append("};")
+            embed(name, path)
             programs.append(f'{{"{name}",{name},{layout}}}')
     header.append("constexpr Program candidates[]={" + ",".join(programs) + "};")
     (out / "programs.hpp").write_bytes(("\n".join(header)+"\n").encode("ascii"))
