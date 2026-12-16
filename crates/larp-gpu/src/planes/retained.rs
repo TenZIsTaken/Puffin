@@ -8,6 +8,9 @@ use std::sync::{Once, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+#[cfg(test)]
+mod device;
+
 const _: () = assert!(VIEWS == u64::BITS);
 static OCCUPIED: AtomicU64 = AtomicU64::new(0);
 static PAGE: OnceLock<Option<Page>> = OnceLock::new();
