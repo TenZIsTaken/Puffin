@@ -56,6 +56,8 @@ use crate::object::This;
 
 mod bias_mask;
 pub mod nr;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod reconstruction;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
