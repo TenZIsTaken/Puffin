@@ -1,0 +1,2 @@
+# Literal include_str! source is shared with the pinned D3DCompile replay.
+heap_tiles.hlsl text eol=lf

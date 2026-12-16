@@ -476,6 +476,7 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 }
 
 mod copy_stream;
+mod heap_tiles;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod copy_frontier;
 #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
@@ -3084,6 +3085,9 @@ impl<'a> TitleCloses<'a> {
             late_heap_pairs = LATE_HEAP_PAIRS.swap(0, Ordering::Relaxed),
             "submission title close totals"
         );
+        if scatter_mode() == ScatterMode::Tiled {
+            heap_tiles::report(frames);
+        }
         if streaming_close() {
             let [worker, worker_ns, declined, reclaimed, wait_ns, synchronous_ns] =
                 STREAM_CLOSE_TOTALS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
@@ -4494,28 +4498,82 @@ struct HeapScatter {
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
-fn heap_scatter_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScatterMode { Off, Scalar, Tiled }
+
+fn scatter_mode() -> ScatterMode {
+    static MODE: OnceLock<ScatterMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_SCATTER").unwrap_or_default();
+        let mode = match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => ScatterMode::Scalar,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            "tiled" if !on_wine() => ScatterMode::Tiled,
+            _ => ScatterMode::Off,
+        };
+        if mode != ScatterMode::Off && std::env::var_os("LARP_COPY_REPLAY_CAPTURE").is_some() {
+            // PFCP0001 describes COPY-queue work only. Graphics scatter
+            // bypasses that recorder and would leave a plausible hole.
+            tracing::warn!("heap scatter disabled for COPY replay capture");
+            return ScatterMode::Off;
+        }
+        if mode == ScatterMode::Tiled && crate::heapfeed::direct_wanted() {
+            tracing::warn!("heap scatter disabled for a directly mapped heap");
+            return ScatterMode::Off;
+        }
+        mode
     })
+}
+
+fn heap_scatter_on() -> bool {
+    scatter_mode() != ScatterMode::Off
+}
+
+// A pending graphics write cannot precede a paired copy until its list
+// is flushed. Otherwise keep the original late pairing opportunity and
+// make the copy queue wait on already submitted graphics work below.
+fn scatter_allows_pair(pending: bool) -> bool {
+    match scatter_mode() {
+        ScatterMode::Off => true,
+        ScatterMode::Scalar => false,
+        ScatterMode::Tiled => {
+            if pending {
+                heap_tiles::note(heap_tiles::Event::PendingPair, 1);
+            }
+            !pending
+        }
+    }
 }
 
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
             use windows::core::s;
-            let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
-            let root = root_signature_from_params(
-                &host.device,
-                &[
+            let tiled = scatter_mode() == ScatterMode::Tiled;
+            let source = if tiled { heap_tiles::SOURCE } else { HEAP_SCATTER_HLSL };
+            let bytes = compile(source, s!("main"), s!("cs_5_1"))?;
+            if tiled && !heap_tiles::matches_kernel(&bytes) {
+                tracing::warn!("heap scatter: unverified tiled shader, retaining the copy path");
+                return Err(windows::core::Error::empty());
+            }
+            let root = if tiled {
+                root_signature_from_params(&host.device, &[
+                    root_param_constants(0, 2),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 3),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 4),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                ])?
+            } else {
+                root_signature_from_params(&host.device, &[
                     root_param_constants(0, 2),
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-                ],
-            )?;
+                ])?
+            };
             // SAFETY: compiled bytecode and root signature live through the call.
             unsafe {
                 let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -4539,7 +4597,7 @@ impl HeapScatter {
         })();
         match made {
             Ok(s) => {
-                tracing::info!("heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
+                tracing::info!(tiled = scatter_mode() == ScatterMode::Tiled, "heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
                 Some(s)
             }
             Err(e) => {
@@ -4582,6 +4640,28 @@ impl HeapScatter {
         if let Some(buf) = bufs.iter_mut().find(|b| b.until <= finished && b.cap_bytes >= need_bytes) {
             buf.until = number;
             return Some((buf.gpu_va, buf.data as *mut u8));
+        }
+        if scatter_mode() == ScatterMode::Tiled {
+            // Host::submit serializes acquires. A full arena falls back to COPY.
+            let offsets = heap_tiles::slot_offsets(need_bytes, bufs.len())?;
+            drop(bufs);
+            let cap = heap_tiles::SLOTS * heap_tiles::STRIDE;
+            let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+            name(&buffer, || "tiled heap scatter entries".into());
+            // SAFETY: offsets are disjoint, aligned, and within this buffer.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            if !bufs.is_empty() { return None; }
+            for offset in offsets {
+                bufs.push(ScatterBuf {
+                    until: if offset == 0 { number } else { 0 },
+                    _buffer: buffer.clone(),
+                    gpu_va: gpu_va + offset,
+                    data: data as usize + offset as usize,
+                    cap_bytes: heap_tiles::STRIDE,
+                });
+            }
+            return Some((gpu_va, data));
         }
         if bufs.len() >= 8 {
             bufs.retain(|b| b.until > finished || b.cap_bytes >= need_bytes);
@@ -8709,7 +8789,7 @@ impl Host {
             self.copies_behind_tiles();
             // No other queue work between these two late sends. Only the
             // ordinary graphics prelude qualifies, never a present, early
-            // drain, readback, scatter, or direct heap write. Keep both sets
+            // drain, readback, pending scatter, or direct heap write. Keep both sets
             // of resources alive through execute and their usual retirement.
             let mut sent = false;
             #[cfg(feature = "replay")]
@@ -8720,8 +8800,8 @@ impl Host {
                 && crate::heapfeed::queued()
                 && cfg!(windows)
                 && !on_wine()
-                && !heap_scatter_on()
                 && !crate::heapfeed::direct_wanted()
+                && scatter_allows_pair(coalesce.as_ref().is_some_and(|b| b.heap_scatter.is_some()))
             {
                 // Close the nested Tracy zone before ending its parent stage.
                 drop(_zone);
@@ -8735,6 +8815,9 @@ impl Host {
                     // recording the heap list. Only prepare a single pair.
                     pairable(heap).then(|| self.record_copy_batches([copies.as_slice(), heap]))
                 }, |heap, recorded| {
+                    if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
+                        scatter.before_heap_copy(self);
+                    }
                     if recorded.is_some() || pairable(heap) {
                         if let Some(list) = recorded {
                             self.execute_recorded_copies(number, list);
@@ -8898,6 +8981,20 @@ impl Host {
         if copies.len() < 64 || !heap_scatter_on() {
             return false;
         }
+        // The tiled fixture includes an aliasing barrier after the UAV
+        // transition. Only the graphics prelude has this publication order.
+        use heap_tiles::Event;
+        let tiled = scatter_mode() == ScatterMode::Tiled;
+        let decline = |why| {
+            if tiled { heap_tiles::note(why, 1); }
+            false
+        };
+        if tiled && prelude.is_none() {
+            return decline(Event::NoPrelude);
+        }
+        if tiled && !larp_shader::emit::host_nvidia() {
+            return decline(Event::Ineligible);
+        }
         let dst = copies[0].to;
         if copies.iter().any(|copy| {
             !matches!(copy.class, CopyClass::Heap)
@@ -8907,51 +9004,61 @@ impl Host {
                 || copy.at.saturating_add(copy.len) > u64::from(u32::MAX)
                 || copy.offset.saturating_add(copy.len) > u64::from(u32::MAX)
         }) {
-            return false;
+            return decline(Event::Ineligible);
         }
-        let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
-            return false;
-        };
         let _zone = larp_tracy::zone!("heap scatter upload");
         const CHUNK_BYTES: u64 = 16 * 1024;
         let upload = |index: usize| copies[index].upload();
         let plan = copy_stream::prepare(copies.len(), upload);
+        let packed = if tiled {
+            let Some(packet) = heap_tiles::prepare(&plan, copies) else { return decline(Event::Plan) };
+            Some(packet)
+        } else { None };
+        let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
+            return decline(Event::Unavailable);
+        };
         let mut sources = FastMap::default();
         let mut groups: Vec<(&ID3D12Resource, Vec<ScatterEntry>)> = Vec::new();
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
-        plan.emit(upload, |index, at, offset, len| {
-            let source = copies[index].from;
-            let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
-                let group = groups.len();
-                groups.push((source, Vec::new()));
-                group
-            });
-            let entries = &mut groups[group].1;
-            let mut done = 0;
-            while done < len {
-                let chunk = (len - done).min(CHUNK_BYTES);
-                entries.push(ScatterEntry {
-                    src_off: (offset + done) as u32,
-                    dst_off: (at + done) as u32,
-                    len_dw: (chunk / 4) as u32,
-                    _pad: 0,
+        let entries_len = if let Some(packet) = &packed {
+            sent_copies = packet.copies;
+            sent_bytes = packet.bytes;
+            packet.count()
+        } else {
+            plan.emit(upload, |index, at, offset, len| {
+                let source = copies[index].from;
+                let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
+                    let group = groups.len();
+                    groups.push((source, Vec::new()));
+                    group
                 });
-                done += chunk;
-            }
-            sent_copies += 1;
-            sent_bytes += len;
-        });
-        let entries_len: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
+                let entries = &mut groups[group].1;
+                let mut done = 0;
+                while done < len {
+                    let chunk = (len - done).min(CHUNK_BYTES);
+                    entries.push(ScatterEntry {
+                        src_off: (offset + done) as u32,
+                        dst_off: (at + done) as u32,
+                        len_dw: (chunk / 4) as u32,
+                        _pad: 0,
+                    });
+                    done += chunk;
+                }
+                sent_copies += 1;
+                sent_bytes += len;
+            });
+            groups.iter().map(|(_, entries)| entries.len()).sum()
+        };
         if entries_len == 0 || entries_len > MAX_SCATTER_ENTRIES {
-            return false;
+            return decline(Event::Plan);
         }
         let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
         let Some((entries_va, data)) = scatter.acquire(self, number, need_bytes) else {
-            return false;
+            return decline(Event::Full);
         };
         let Some((lease, list)) = self.small_list() else {
-            return false;
+            return decline(Event::Unavailable);
         };
         let ahead = prelude.is_none();
         self.graphics_send(crate::queues::SEND_COPIES, |_| true);
@@ -8969,22 +9076,26 @@ impl Host {
                 list.SetComputeRootSignature(&scatter.root);
                 list.SetPipelineState(&scatter.pso);
                 list.SetComputeRootShaderResourceView(1, entries_va);
-                list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
-                let mut entry = 0;
-                for (source, entries) in &groups {
-                    let end = entry + entries.len();
-                    let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
-                    std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
-                    list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
-                    let mut dispatched = 0;
-                    while dispatched < count {
-                        let chunk = (count - dispatched).min(65_535);
-                        let constants = [base + dispatched, base + count];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(chunk, 1, 1);
-                        dispatched += chunk;
+                if let Some(packet) = &packed {
+                    heap_tiles::record(packet, &list, copies, data);
+                } else {
+                    list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+                    let mut entry = 0;
+                    for (source, entries) in &groups {
+                        let end = entry + entries.len();
+                        let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
+                        std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
+                        list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                        let mut dispatched = 0;
+                        while dispatched < count {
+                            let chunk = (count - dispatched).min(65_535);
+                            let constants = [base + dispatched, base + count];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(chunk, 1, 1);
+                            dispatched += chunk;
+                        }
+                        entry = end;
                     }
-                    entry = end;
                 }
                 list.ResourceBarrier(&[transition(
                     dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
@@ -9018,6 +9129,10 @@ impl Host {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
         }
         keep_small(number, (lease, list), Vec::new());
+        if tiled {
+            heap_tiles::note(Event::Issued, 1);
+            heap_tiles::note(Event::Bytes, sent_bytes);
+        }
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(sent_bytes, Ordering::Relaxed);
         true
