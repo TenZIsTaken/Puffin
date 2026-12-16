@@ -44,9 +44,11 @@ cargo test --locked -p larp-gpu --features replay --lib list::thin::work_trace::
 
 The Python fixture generates synthetic submissions. It checks both directions of
 the comparison, repeated submission, abandonment, a previously empty external
-flush, missing and contradictory events and resealed mutations. The four Rust
+flush, missing and contradictory events and resealed mutations. The five Rust
 tests exercise header-only traversal, malformed and oversized event sets,
-publication ordering, the classification table and request parsing. Neither
+publication ordering, the classification table and request parsing. Both
+languages independently reproduce the same sealed bytes for a setter and
+draw sequence with each policy, including the integrity trailer. Neither
 suite needs a title, graphics device, clock measurements or recorded arguments.
 
 ## Optional future capture

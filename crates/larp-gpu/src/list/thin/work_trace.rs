@@ -473,6 +473,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wire_format_matches_independent_python_reader() {
+        // The companion test creates these events from its own shape tags.
+        // Use real opcodes here, with unrelated payloads and no call into Python.
+        use super::super::{CLOSE, RESET, TABLE};
+        let log = Log::new(4, 5).unwrap();
+        let mut stream = Vec::new();
+        for (op, n) in [
+            (RESET, 1),
+            (TABLE, 3),
+            (Plain::QUAD_MASK as u64, 1),
+            (Plain::DRAW as u64, 4),
+            (CLOSE, 0),
+        ] {
+            stream.push(op | (n as u64) << 16);
+            stream.extend(std::iter::repeat_n(u64::MAX, n));
+        }
+        let (start, count) = log.shapes(&stream, 5, true).unwrap();
+        for (ns, kind, flags) in [
+            (1, BEGIN, 0),
+            (10, PUBLISH, 2),
+            (11, EXECUTE, 1),
+            (14, SUBMIT, 1),
+        ] {
+            let index = log.reserve().unwrap();
+            log.put(
+                index,
+                Event {
+                    ns,
+                    id: 1,
+                    ordinal: 1,
+                    kind,
+                    flags,
+                    elapsed: u64::from(kind == EXECUTE),
+                    start,
+                    count: if kind == EXECUTE { count } else { 0 },
+                },
+            );
+        }
+        let n = log.seal().unwrap();
+        for (weighted, digest) in [
+            (
+                false,
+                "4644e9ad00e0ad5e17027798c85bd6e784d9d2a10acdc9eaa5f6f293fe6e84b2",
+            ),
+            (
+                true,
+                "fc723a502216825a3db982bac968a4d459de1ce7f37a5fefab5a3e3a88e512ea",
+            ),
+        ] {
+            let bytes = log.encode(n, 1077, 77, weighted).unwrap();
+            assert_eq!(bytes.len(), 268);
+            assert_eq!(blake3::hash(&bytes).to_hex().as_str(), digest);
+        }
+    }
+
+    #[test]
     fn only_anchored_bounded_absolute_private_targets() {
         let path = std::env::current_dir().unwrap().join("example.twt");
         let path = path.to_str().unwrap();

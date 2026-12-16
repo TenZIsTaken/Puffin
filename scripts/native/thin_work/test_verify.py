@@ -65,6 +65,18 @@ def submitted(chunks,external=()):
 
 
 class Tests(unittest.TestCase):
+    def test_rust_wire_format(self):
+        # Paired with work_trace::tests::wire_format_matches_independent_python_reader.
+        rows = submitted([(2,[reset,table,setter,draw,close])])
+        for weighted,digest in [
+                (False,"4644e9ad00e0ad5e17027798c85bd6e784d9d2a10acdc9eaa5f6f293fe6e84b2"),
+                (True,"fc723a502216825a3db982bac968a4d459de1ce7f37a5fefab5a3e3a88e512ea")]:
+            payload = encode(rows,weighted)
+            self.assertEqual(len(payload),268)
+            self.assertEqual(blake3(payload).hexdigest(),digest)
+            self.assertEqual(check(rows,weighted)["setter_terminal_same_trace"],
+                             dict(both=1,words_only=0,weighted_only=0))
+
     def test_direct_terminal_opcode_widths_immediate_only(self):
         widths = [5,6,4,5,4,5]
         cmds = [reset]
