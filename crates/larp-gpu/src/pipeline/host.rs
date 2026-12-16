@@ -1412,13 +1412,6 @@ impl HostPipeline {
             // The promoted table SRVs with a table each, then the bundle's
             // (`HostShader::table_srv_split`).
             let (own_tables, bundled) = t.table_srv_split();
-            // The logical register still determines the raw bias lane,
-            // including holes in a former bundle. Do not create a range or
-            // advance params for indices already carried in b0.
-            for (word, &(reg, slot, entry, shape)) in t.indexed_srv_inputs()?.iter().zip(&t.promoted_table_srvs) {
-                let shift = if shape == 11 { 15 - reg } else { 0xff };
-                stage.promoted_table_srvs.push((shift, slot, entry, shape, SrvTarget::Word(word.index as u8)));
-            }
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
                 let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
                 ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -1448,6 +1441,14 @@ impl HostPipeline {
                     },
                     ShaderVisibility: visibility,
                 });
+            }
+            // Resolve in original register order, including any leading
+            // fixed raw tables. The logical register still selects the
+            // original raw shift lane. An index consumes no root parameter.
+            let indexed = &t.promoted_table_srvs[own_tables.len()..];
+            for (word, &(reg, slot, entry, shape)) in t.indexed_srv_inputs()?.iter().zip(indexed) {
+                let shift = if shape == 11 { 15 - reg } else { 0xff };
+                stage.promoted_table_srvs.push((shift, slot, entry, shape, SrvTarget::Word(word.index as u8)));
             }
             // The bundle: one range over the registers of its views.
             if let Some((first_reg, count)) = t.bundle_range() {

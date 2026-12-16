@@ -30,6 +30,41 @@ fn sample(n: u32, counts: [u32; 3], connected: bool) -> (Shader, Vec<UserData>) 
 }
 
 #[test]
+fn keep_a_hot_prefix_and_shift_the_remaining_words_without_renumbering_views() {
+    for (counts, expected) in [([8, 4, 2], 2), ([13, 1, 7], 1), ([3, 60, 60], 0), ([7, 8, 9], 3)] {
+        let (mut s, mut words) = sample(6, counts, true);
+        let before = words.clone();
+        let changed = s.index_partition(&mut words, &TABLES, 0, 12, true, true, true);
+        assert_eq!(changed, expected != 3);
+        assert_eq!(s.m.loop_raw_count as usize, expected);
+        assert_eq!(s.user_data as usize, 6 + 3 - expected);
+        assert_eq!(&words[..6], before);
+        assert_eq!(s.table_srvs.len(), expected);
+        for i in 0..3 {
+            if i < expected {
+                assert!(s.promoted_binding(i as u8, 11).is_some());
+            } else {
+                let w = words[6 + i - expected];
+                assert_eq!(w.root, INDEX);
+                assert_eq!(w.dword, i as u32 | ((expected as u32) << 9));
+                assert_eq!(w.index as usize, 6 + i - expected);
+                assert_eq!(w.slot, TABLES[i].1);
+            }
+        }
+    }
+}
+
+#[test]
+fn never_cherry_pick_a_bundled_member_or_an_unreachable_use() {
+    for (bundle, connected, expected) in [(2, true, 1), (3, true, 0), (0, false, 0)] {
+        let (mut s, mut words) = sample(6, [14, 14, 14], connected);
+        assert!(s.index_partition(&mut words, &TABLES, bundle, 12, true, true, true));
+        assert_eq!(s.m.loop_raw_count, expected);
+        assert_eq!(s.table_srvs.len(), usize::from(expected));
+    }
+}
+
+#[test]
 fn regroup_only_after_admission_preserving_all_handles() {
     assert!(crate::SWITCHES.contains(&"LARP_MESH_BIND"));
     let (s, words) = sample(6, [6, 4, 2], true);

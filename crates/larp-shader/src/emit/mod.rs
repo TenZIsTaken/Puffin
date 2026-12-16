@@ -592,15 +592,15 @@ impl HostShader {
             &self.root_uavs,
             promoted_tables_of(
                 single.len() + bundle.len(),
-                self.promoted_bundle,
+                bundle.len() as u8,
                 self.promoted_samplers.len(),
                 self.promoted_table_uavs.len(),
             ),
         )
     }
 
-    /// All individual tables move together. A bundle either moves in
-    /// full or stays in its original contiguous descriptor range.
+    /// A dense leading group of raw tables may stay fixed. A bundle
+    /// either moves in full or stays in its original descriptor range.
     /// The promoted records remain the source of the shape and lookup plan.
     pub fn indexed_srvs(&self) -> bool {
         self.user_data.iter().any(|u| u.root == crate::RootType::Other(USER_INDEXED_SRV))
@@ -616,12 +616,18 @@ impl HostShader {
         let words = &self.user_data[first..];
         let tables = &self.promoted_table_srvs;
         let kept = words[0].dword & shader::INDEXED_KEEP_BUNDLE;
+        let head = (words[0].dword >> shader::INDEXED_HEAD_SHIFT) as usize;
         let bundled = bundle_len(tables.len(), self.promoted_bundle);
-        if kept != 0 && bundled == 0 {
+        if (kept != 0 && bundled == 0)
+            || head > shader::MAX_FIXED_HEAD
+            || head > tables.len() - bundled
+            || tables[..head].iter().enumerate().any(|(i, &(reg, _, _, shape))|
+                usize::from(reg) != i || shape != 11)
+        {
             return None;
         }
         let expected = if kept != 0 { tables.len() - bundled } else { tables.len() };
-        if first == 0 || words.len() != expected || usize::from(self.promoted_bundle) > tables.len()
+        if first == 0 || words.len() != expected - head || usize::from(self.promoted_bundle) > tables.len()
             || self.user_data.last()?.index >= 64
             || self.user_data.windows(2).any(|u| u[0].index >= u[1].index)
             || tables.windows(2).any(|t| t[0].0 >= t[1].0)
@@ -629,9 +635,10 @@ impl HostShader {
             return None;
         }
         let start = self.user_data[first - 1].index + 1;
-        for (n, (u, &(reg, slot, _, shape))) in words.iter().zip(tables).enumerate() {
+        let flags = kept | ((head as u32) << shader::INDEXED_HEAD_SHIFT);
+        for (n, (u, &(reg, slot, _, shape))) in words.iter().zip(&tables[head..]).enumerate() {
             if u.root != tag || u.index != start + n as u32
-                || u.slot != slot || u.dword != (u32::from(reg) | kept)
+                || u.slot != slot || u.dword != (u32::from(reg) | flags)
                 || !matches!(shape & 0x7f, 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11)
                 || (shape & 0x7f == 11 && (reg >= 16 || shape != 11))
             {
@@ -644,10 +651,12 @@ impl HostShader {
     /// The entries of [`Self::promoted_table_srvs`] that have a root
     /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
     pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
-        let moved = self.indexed_srv_inputs().map_or(0, |s| s.len());
-        let remaining = &self.promoted_table_srvs[moved..];
-        let bundled = bundle_len(remaining.len(), self.promoted_bundle);
-        remaining.split_at(remaining.len() - bundled)
+        let tables = &self.promoted_table_srvs;
+        if let Some(words) = self.indexed_srv_inputs().filter(|s| !s.is_empty()) {
+            let head = (words[0].dword >> shader::INDEXED_HEAD_SHIFT) as usize;
+            return (&tables[..head], &tables[head + words.len()..]);
+        }
+        tables.split_at(tables.len() - bundle_len(tables.len(), self.promoted_bundle))
     }
 
     /// The bundle's range: its first register and its descriptor count.

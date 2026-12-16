@@ -1518,6 +1518,45 @@ mod tests {
     }
 
     #[test]
+    fn hot_table_partition_round_trips_with_each_bundle_choice() {
+        use larp_shader::emit::{UserData, USER_INDEXED_SRV};
+        let key = Fixture::key();
+        for keep in [false, true] {
+            let mut s = shader();
+            s.promoted_table_srvs = vec![(0, 3, 10, 11), (1, 3, 20, 11), (2, 0, 9, 2),
+                                         (3, 1, 5, 11), (4, 1, 6, 10), (6, 2, 8, 2)];
+            s.promoted_bundle = 2;
+            s.user_data.push(UserData { index: 0, slot: 0, root: RootType::Constants, dword: 1 });
+            let end = if keep { 4 } else { 6 };
+            for &(reg, slot, _, _) in &s.promoted_table_srvs[2..end] {
+                let flags = (2 << 9) | (u32::from(keep) << 8);
+                s.user_data.push(UserData { index: s.user_data.len() as u32, slot,
+                    root: RootType::Other(USER_INDEXED_SRV), dword: u32::from(reg) | flags });
+            }
+            assert_eq!(decode(&key, &encode(&key, &s)).as_ref(), Some(&s));
+            assert_eq!(s.table_srv_split(), (&s.promoted_table_srvs[..2], &s.promoted_table_srvs[end..]));
+            assert_eq!(s.indexed_srv_inputs().unwrap().len(), end - 2);
+            assert_eq!(s.bundle_range(), keep.then_some((4, 3)));
+            let fixed = larp_shader::emit::root_dwords_of(s.user_data_dwords(), &s.root_cbvs,
+                &s.root_srvs, &s.root_uavs, 2 + u32::from(keep));
+            assert_eq!(s.root_dwords(), fixed);
+            for corruption in 0..7 {
+                let mut t = s.clone();
+                match corruption {
+                    0 => t.promoted_table_srvs[0].3 = 2,
+                    1 => t.promoted_table_srvs[1].0 = 3,
+                    2 => t.user_data[1].dword ^= 1 << 9,
+                    3 => t.user_data[2].dword ^= 1 << 9,
+                    4 => t.user_data[1].dword |= 1 << 31,
+                    5 => t.user_data[1].slot = 3,
+                    _ => t.user_data[1..].iter_mut().for_each(|u| u.dword ^= 1 << 8),
+                }
+                assert!(decode(&key, &encode(&key, &t)).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn a_shader_with_promoted_bindings_round_trips() {
         let mut s = shader();
         s.promoted_cbvs = vec![(128, 0, 2), (129, 1, 5)];

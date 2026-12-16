@@ -1,8 +1,9 @@
 //! Put the physical indices of promoted SRVs in the stage's existing
 //! constant block. No change to view selection, addressing or annotation.
-//! Single tables move as a group. The original promotion records let
-//! the host resolve even sparse bundles without reconstructing registers.
+//! The original promotion records preserve lookup and shift order across
+//! fixed leading tables, indexed words and a possible intact bundle.
 
+mod hot;
 mod mesh_bind;
 
 use super::{Attr, Bin, Op, V};
@@ -98,6 +99,19 @@ impl Shader {
         dynamic: bool,
         adaptive: bool,
     ) -> bool {
+        self.index_partition(words, tables, bundle, original, dynamic, adaptive, adaptive && hot::enabled())
+    }
+
+    fn index_partition(
+        &mut self,
+        words: &mut Vec<UserData>,
+        tables: &[(u8, u8, u32, u8)],
+        bundle: u8,
+        original: u32,
+        dynamic: bool,
+        adaptive: bool,
+        hot: bool,
+    ) -> bool {
         // For a large bundle the indices can exceed the original budget.
         // Keep the entire suffix unchanged and try only the single tables.
         let singles = tables.len() - bundle_len(tables.len(), bundle);
@@ -122,7 +136,6 @@ impl Shader {
         if zero.is_some() != dynamic || zero_words.next().is_some() {
             return false;
         }
-        let moved = &tables[..count];
         let Some(bindings) = tables
             .iter()
             .map(|&(reg, _, _, shape)| self.promoted_binding(reg, shape))
@@ -131,6 +144,23 @@ impl Shader {
             return false;
         };
 
+        let head = if hot && adaptive {
+            let charge = promoted_tables_of(count, if kept == 0 { bundle } else { 0 }, 0, 0);
+            self.hot_head(&tables[..singles], count, original + charge)
+        } else {
+            0
+        };
+        if head != 0 {
+            // These and only these direct handles must retain the projected
+            // heap's address model through the original late optimizer.
+            self.m.loop_raw_count = head as u8;
+        }
+        if head == count {
+            return false;
+        }
+        let moved = &tables[head..count];
+        let flags = kept | ((head as u32) << crate::emit::shader::INDEXED_HEAD_SHIFT);
+
         // Some handles precede the original b0 setup. Make the new reads
         // independent of that order and put only these pure instructions at
         // entry. finish fixes both annotations and may CSE equal reads.
@@ -138,7 +168,7 @@ impl Shader {
         let h = self.user_data_handle();
         let z = zero.map(|i| self.index_input(h, i, None));
         let no = self.m.bool(false);
-        for (&(reg, slot, _, _), binding) in moved.iter().zip(bindings) {
+        for (&(reg, slot, _, _), &binding) in moved.iter().zip(&bindings[head..count]) {
             let index = self.user_data;
             let value = self.index_input(h, index, z);
             // This value is the shape-checked, live host heap slot itself,
@@ -160,7 +190,7 @@ impl Shader {
                 index,
                 slot,
                 root: INDEX,
-                dword: u32::from(reg) | kept,
+                dword: u32::from(reg) | flags,
             });
             self.user_data += 1;
         }
@@ -168,8 +198,8 @@ impl Shader {
         self.flags |= flags::RESOURCE_HEAP;
         // The raw-buffer declaration flag tracks statically bound resources.
         // A heap handle keeps its raw annotation but supplies no declaration.
-        let last = moved[count - 1].0;
-        self.table_srvs.retain(|e| e.0 > last);
+        let (first, last) = (tables[head].0, tables[count - 1].0);
+        self.table_srvs.retain(|e| e.0 < first || e.0 > last);
         if moved.iter().any(|e| e.3 == 11)
             && !self.table_srvs.iter().any(|e| e.1 == 11)
             && self.root_srvs.is_empty()
