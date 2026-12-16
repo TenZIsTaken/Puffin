@@ -15,6 +15,8 @@
 //! On Windows, `LARP_SEND_AS_PREPARED_BACKLOG=1` can keep a moderate two-part
 //! call together when the graphics queue already has several signals pending.
 
+pub(crate) mod prefix;
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -552,6 +554,7 @@ fn cut_for_queue(
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
+    prefix: Option<Box<prefix::Trial>>,
     mode: u8,
     bounds: Vec<usize>,
     summaries: Vec<Summary>,
@@ -618,7 +621,7 @@ fn keep_together(
 /// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, readiness: Option<prefix::Drain>) -> bool {
     let m = mode();
     if m == OFF {
         return false;
@@ -697,6 +700,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         if at == order.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
+                    prefix: None,
                     mode: m,
                     bounds,
                     summaries: Vec::new(),
@@ -716,6 +720,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
+            prefix: prefix::plan(queue, readiness, &bounds),
             mode: m,
             bounds: bounds.clone(),
             summaries: plan.summaries,
@@ -737,7 +742,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
-    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+    let (sends, trial) = CALL.with(|c| {
+        c.borrow_mut().as_mut().map(|call| (std::mem::take(&mut call.sends), call.prefix.take()))
+    }).unwrap_or_default();
+    if let Some(trial) = trial {
+        prefix::commit(trial);
+    }
     add(GROUPS, sends.len() as u64);
     if sends.len() > 1 {
         if quarter && super::close_timings() {
@@ -760,6 +770,9 @@ pub(super) fn begin() {
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
             call.begun = Some(Instant::now());
+            if let Some(trial) = call.prefix.as_mut() {
+                trial.begin(call.group);
+            }
             call.prepared.clear();
         }
     });
@@ -787,10 +800,13 @@ pub(super) fn blocked() {
         return;
     }
     CALL.with(|c| {
-        if let Some(call) = c.borrow().as_ref()
-            && call.group > 0
-        {
-            add(LATER_BLOCKED, 1);
+        if let Some(call) = c.borrow_mut().as_mut() {
+            if let Some(trial) = call.prefix.as_mut() {
+                trial.blocked(call.group);
+            }
+            if call.group > 0 {
+                add(LATER_BLOCKED, 1);
+            }
         }
     });
 }
@@ -834,6 +850,9 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         // Live: in order, above the group before.
         let g = call.group;
+        if let Some(trial) = call.prefix.as_mut() {
+            trial.finish(g, *fence, *queue);
+        }
         if let Some((before, value)) = call.last_sent
             && (g <= before || *fence <= value)
         {
@@ -866,6 +885,9 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut p.by_copy, more);
         if let Some(why) = rest_reason(&p, rest) {
+            if let Some(trial) = call.prefix.as_mut() {
+                trial.failed = true;
+            }
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
         }

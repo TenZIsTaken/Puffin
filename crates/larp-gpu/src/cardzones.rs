@@ -587,11 +587,17 @@ impl Sending {
     fn now(host: &crate::host::Host, queue: usize, title: bool) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let probe = title && queue == crate::queues::GRAPHICS && crate::list::prefix_times_enabled();
+        let before = if probe { crate::host::now_us() } else { 0 };
         let (clock, hz, cpu) = host.queue_calibration(queue).unwrap_or_default();
+        let behind = WAITS[queue].swap(0, Ordering::Relaxed);
+        if probe {
+            crate::host::sendprep::prefix::sending(submission, clock, hz, behind, before, crate::host::now_us());
+        }
         Sending {
             submission,
             clock,
-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            behind,
             ages: if title && queue == crate::queues::GRAPHICS && clock != 0 && hz != 0 {
                 let ages = unsent::at_send(cpu);
                 if ages.is_some() && crate::list::thin_gaps::enabled() {
@@ -936,6 +942,14 @@ fn between_spans(queue: usize, hz: u64, spans: &mut Spans) -> Gaps {
     let late = hz * SENT_LATE_MS / 1000;
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
+    if queue == crate::queues::GRAPHICS && crate::list::prefix_times_enabled() {
+        let mut reach = spans.reach;
+        crate::host::sendprep::prefix::observe(hz, landed.iter().map(|s| {
+            let before = reach;
+            reach = reach.max(s.end);
+            (s.sent.submission, s.sent.clock, before, s.start, s.end)
+        }));
+    }
     let mut gaps = Gaps::default();
     for s in landed {
         if spans.reach != 0 && s.start > spans.reach {
@@ -1004,6 +1018,9 @@ pub(crate) fn report() {
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.unwrap_or(0));
+        if queue == crate::queues::GRAPHICS {
+            crate::host::sendprep::prefix::report();
+        }
         let Some(Window { sums, statistics }) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };

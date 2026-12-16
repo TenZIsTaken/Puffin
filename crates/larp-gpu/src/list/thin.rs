@@ -97,6 +97,7 @@ pub(crate) fn on() -> bool {
 mod adapt;
 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
 mod plans;
+pub(crate) mod prefix;
 mod trace;
 use trace::RecordingTrace;
 pub(crate) use trace::gaps;
@@ -1003,6 +1004,8 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Optional observation of this recording's CLOSE publication.
+    prefix: prefix::Stamp,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1122,6 +1125,7 @@ impl Recording {
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
+            prefix: prefix::Stamp::default(),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1318,6 +1322,7 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        self.prefix.published(worker, next_chunk.is_none());
                         // Completion has already been published. A sleeping
                         // submitter need not wait for recycling or COM cleanup.
                         if wake {
@@ -1708,6 +1713,10 @@ fn steal_next(
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submitted_impl::<false>(lists, None)
+}
+
+fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut prefix::Batch>) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -1749,6 +1758,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             r.required.store(true, Release);
         }
         front.close();
+        if TIMED && front.submitted && let Some(batch) = sample.as_deref_mut() {
+            batch.invalidate();
+        }
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
@@ -1838,11 +1850,19 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut written = 0;
     for (i, slot) in slots.into_iter().enumerate() {
         let list = match slot {
-            None => out[i],
+            None => {
+                if TIMED && let Some(batch) = sample.as_deref_mut() {
+                    batch.direct(i, lists.get(i).copied(), out[i]);
+                }
+                out[i]
+            }
             Some(recording) => {
                 let back = recording.back();
                 if back.is_null() {
                     continue;
+                }
+                if TIMED && let Some(batch) = sample.as_deref_mut() {
+                    batch.translated(i, lists.get(i).copied(), &recording, back);
                 }
                 back
             }

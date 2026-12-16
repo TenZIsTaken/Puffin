@@ -233,7 +233,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut<const TIMED: bool>(this: This, lists: &[This]) {
+fn submit_cut<const TIMED: bool>(this: This, lists: &[This], readiness: Option<crate::host::sendprep::prefix::Drain>) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -275,7 +275,7 @@ fn submit_cut<const TIMED: bool>(this: This, lists: &[This]) {
     }
     // A concurrent signal or wait on this title queue goes after every
     // group of the immediate submission.
-    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind), readiness);
     drop(held);
     if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
@@ -817,8 +817,14 @@ fn execute_now<const TIMED: bool>(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
+        let mut readiness = None;
         let lists = if crate::list::thin_on() {
-            made = if TIMED {
+            made = if TIMED && crate::list::prefix_times_enabled() {
+                let entry = crate::host::now_us();
+                let (made, slots) = crate::cardzones::unsent::thin(|| crate::list::thin_submitted_timed(lists));
+                readiness = Some(crate::host::sendprep::prefix::Drain { entry, finished: crate::host::now_us(), slots });
+                made
+            } else if TIMED {
                 crate::cardzones::unsent::thin(|| crate::list::thin_submitted(lists))
             } else {
                 crate::list::thin_submitted(lists)
@@ -836,7 +842,7 @@ fn execute_now<const TIMED: bool>(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut::<TIMED>(this, lists);
+            submit_cut::<TIMED>(this, lists, readiness);
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);
