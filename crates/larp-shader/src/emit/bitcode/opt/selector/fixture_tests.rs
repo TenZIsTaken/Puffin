@@ -32,7 +32,7 @@ struct Pending {
 thread_local! {
     // The source archive test translates exactly one ordered selection
     // on one thread. An incomplete selection never produces a fixture.
-    static PENDING:RefCell<Option<Pending>>=const {RefCell::new(None)};
+    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
 pub(super) fn capture(m: &Module, hash: u64) {

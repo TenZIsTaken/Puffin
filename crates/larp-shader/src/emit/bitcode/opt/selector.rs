@@ -6,6 +6,7 @@ use super::{Bin, Module, Op, Term, V, for_each_operand, pred, successors};
 use std::sync::OnceLock;
 
 #[cfg(all(test, feature = "host"))]
+#[path = "selector/fixture_tests.rs"]
 mod fixture;
 mod routes;
 #[cfg(test)]

@@ -15,7 +15,7 @@ Use a clean PowerShell with the Windows SDK tools on PATH and `$lab` pointing
 at the private lab. Keep all output there. The three-line ASCII ID file
 contains `5cf00dc39042edaf`, `940c2635dc1312f4`, `be6ce5d849d51127` in that
 order. Leave both selector switches unset. The ignored test calls the
-[exporter](../crates/larp-shader/src/emit/bitcode/opt/selector/fixture.rs)
+[exporter](../crates/larp-shader/src/emit/bitcode/opt/selector/fixture_tests.rs)
 before the ordinary switch checks.
 
 ```powershell
