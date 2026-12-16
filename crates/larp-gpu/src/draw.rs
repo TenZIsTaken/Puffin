@@ -3861,12 +3861,38 @@ impl RootArgs {
 struct Sent {
     args: [RootArgs; 2],
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    view_order: [u32; 2],
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     raw_comparison: crate::pipeline::host::draw_record::raw::Comparison,
     #[cfg(feature = "replay")]
     probe: Option<Box<root_replay::Probe>>,
 }
 
 impl Sent {
+    /// Keep CPU uploads and GPU writes visible when two formerly distinct
+    /// root signatures now share a native object. An identical address alone
+    /// is insufficient to retain static data across the old boundary.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    fn transition(&mut self, compute: bool, root_changed: bool, order: crate::pipeline::host::root_order::History) {
+        let at = usize::from(compute);
+        if !order.switch(&mut self.view_order[at]) || root_changed {
+            return;
+        }
+        let args = &mut self.args[at];
+        for (index, held) in args.params.iter_mut().enumerate() {
+            if held.kind == Arg::Constants as u8 || held.generation != args.generation {
+                continue;
+            }
+            let direct = held.kind == Arg::Srv as u8 || held.kind == Arg::Uav as u8;
+            if !direct || index >= 64 || order.volatile & (1 << index) == 0 {
+                held.kind = 0;
+            }
+        }
+        if !compute {
+            self.raw_comparison.reset();
+        }
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
@@ -3961,6 +3987,38 @@ impl Sent {
 #[cfg(test)]
 mod root_argument_tests {
     use super::{Arg, Had, Sent};
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn same_root_after_permutation_refreshes_static_addresses_and_tables() {
+        use crate::pipeline::host::root_order::History;
+        let mut s = Sent::default();
+        let order = History { class: 17, volatile: (1 << 3) | (1 << 4) };
+        s.transition(false, true, order);
+        s.begin(false);
+        let views = [Arg::Srv, Arg::Cbv, Arg::Table, Arg::Srv, Arg::Uav];
+        for (i, kind) in views.into_iter().enumerate() {
+            assert!(s.args[0].change(i as u32, kind, 4096));
+        }
+        assert!(s.args[0].changed_words(5, &[17, 33]).is_some());
+        assert!(s.args[1].change(0, Arg::Srv, 4096));
+        s.transition(false, false, order);
+        for (i, kind) in views.into_iter().enumerate() {
+            assert!(!s.args[0].change(i as u32, kind, 4096));
+        }
+        s.transition(false, false, History { class: 0, ..order });
+        for (i, kind) in views.into_iter().enumerate() {
+            assert_eq!(s.args[0].change(i as u32, kind, 4096), i < 3);
+        }
+        assert_eq!(s.args[0].changed_words(5, &[17, 33]), None);
+        assert!(s.args[0].change(3, Arg::Srv, 8192));
+        assert!(!s.args[1].change(0, Arg::Srv, 4096));
+        let saturated = History { class: u32::MAX, ..order };
+        for _ in 0..2 {
+            s.transition(false, false, saturated);
+            assert!(s.args[0].change(2, Arg::Table, 4096));
+        }
+    }
 
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     #[test]
@@ -5460,6 +5518,8 @@ impl State {
         let root = p.root.as_raw() as usize;
         let pipeline = p.pso.as_raw() as usize;
         let root_changed = self.host_roots[usize::from(compute)] != root;
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.sent.transition(compute, root_changed, p.view_history);
         let pipeline_changed = self.host_pipeline != pipeline;
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         let deferred = raw.is_some() || (_mesh_bind == MeshBind::Direct && p.mesh && !compute && p.table_sibling.is_some());

@@ -32,6 +32,8 @@ pub(crate) mod table_sibling;
 pub(crate) mod draw_record;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod mesh_batch;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod root_order;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -967,6 +969,8 @@ impl BindTrace {
 
 pub(crate) struct HostPipeline {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) view_history: root_order::History,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     pub(crate) record: Option<Box<draw_record::Pair>>,
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     pub(crate) batch: Option<Box<mesh_batch::Batch>>,
@@ -1219,6 +1223,8 @@ impl HostPipeline {
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut view_order = root_order::enabled().then(root_order::Builder::new);
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -1286,6 +1292,8 @@ impl HostPipeline {
                     &mut stage.root_uavs,
                 ),
             ] {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                let first = params.len();
                 for &slot in slots {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // A one-view table: the title's root UAVs, a view of
@@ -1413,6 +1421,15 @@ impl HostPipeline {
                         },
                         ShaderVisibility: visibility,
                     });
+                }
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(order) = &mut view_order {
+                    // All destinations for this group are now known. The subsequent
+                    // stages and per-PSO binding programs see the new indices.
+                    order.canonicalize(
+                        &mut params, first, slots, kind == D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        out, &mut stage.promoted_cbvs, &mut stage.promoted_srvs, &mut shared_sys_srvs,
+                    );
                 }
             }
             // The promoted table SRVs with a table each, then the bundle's
@@ -1656,6 +1673,8 @@ impl HostPipeline {
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let view_history = view_order.map(|order| order.finish(&params)).unwrap_or_default();
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -1766,6 +1785,8 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                view_history,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 batch: None,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -1896,6 +1917,8 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             #[cfg_attr(not(all(windows, feature = "replay", not(feature = "diagnostics"))), allow(unused_mut))]
             let mut result = HostPipeline {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                view_history,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 batch: None,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -2066,6 +2089,8 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            view_history,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             batch: None,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]

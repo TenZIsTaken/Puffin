@@ -804,6 +804,7 @@ pub(super) fn build(
         widths,
         mode,
         pipeline: HostPipeline {
+            view_history: Default::default(),
             batch: None,
             record: None,
             table_sibling: None,
