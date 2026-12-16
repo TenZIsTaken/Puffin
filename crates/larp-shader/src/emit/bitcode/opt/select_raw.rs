@@ -20,6 +20,9 @@ use super::{
 use crate::emit::{lower, shader::PROMOTED_TABLE_SRV_SPACE};
 use std::sync::OnceLock;
 
+#[cfg(all(test, windows))]
+mod fixture_tests;
+
 #[cfg(test)]
 thread_local! {
     pub(in crate::emit) static TEST_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -196,6 +199,80 @@ struct Group {
     source: Source,
     selector: V,
     tests: [u32; 7],
+}
+
+// Equal SSA names are sufficient for all defined values, including
+// wrapping and exceptional bit patterns. A literal undef can instead
+// choose a different value for each use. Reject one anywhere upstream of
+// a reused selector or address. Only ignore known non-data operands of
+// our pixel intrinsics, including unused dimensions of Texture2D.
+fn defined_inputs(m: &Module, group: Group) -> bool {
+    let mut todo = vec![group.selector, group.source.base, group.source.shift];
+    let mut seen = FxHashSet::default();
+    while let Some(value) = todo.pop() {
+        if m.undef_value(value) {
+            return false;
+        }
+        let V::Inst(i) = value else { continue };
+        if !seen.insert(i) {
+            continue;
+        }
+        if seen.len() > 512 {
+            return false;
+        }
+        match &m.insts[i as usize].op {
+            Op::Call(f, args) => {
+                let name = m.funcs[*f as usize].name.as_str();
+                let code = args.first().and_then(|&v| literal(m, v));
+                for (n, &arg) in args.iter().enumerate() {
+                    if !m.undef_value(arg) {
+                        todo.push(arg);
+                        continue;
+                    }
+                    match (name, code, args.len(), n) {
+                        ("dx.op.loadInput.f32" | "dx.op.loadInput.i32", Some(4), 5, 4) => (),
+                        (
+                            "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32",
+                            Some(139),
+                            6,
+                            3,
+                        ) if m.raw_srv_load(i).is_some() => (),
+                        ("dx.op.sampleBias.f32", Some(61), 12, 5 | 6 | 9 | 11) => {
+                            let Some([_, _, V::Const(c)]) =
+                                m.call_args(args[1], "dx.op.annotateHandle")
+                            else {
+                                return false;
+                            };
+                            let Const::Aggregate(props) = &m.consts[*c as usize].1 else {
+                                return false;
+                            };
+                            if !props
+                                .first()
+                                .is_some_and(|&v| literal(m, V::Const(v)) == Some(2))
+                            {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Op::Extract(x @ V::Inst(src), lane) => {
+                if let Some((_, args, _)) = m.raw_srv_load(*src)
+                    && (*lane > 3
+                        || !args
+                            .get(4)
+                            .and_then(|&v| m.int_k(v))
+                            .is_some_and(|(width, mask)| width == 8 && (mask & (1 << *lane)) != 0))
+                {
+                    return false;
+                }
+                todo.push(*x);
+            }
+            op => for_each_operand(op, |v| todo.push(v)),
+        }
+    }
+    true
 }
 
 struct Chain {
@@ -442,7 +519,7 @@ fn plan(m: &Module, b: usize, uses: &[u32]) -> Option<Plan> {
         roots.insert(c.root, c.keep);
     }
     let g = group?;
-    if roots.len() < MIN_CHAINS {
+    if roots.len() < MIN_CHAINS || !defined_inputs(m, g) {
         return None;
     }
     // All predicates must be private to this family. A malformed chain
@@ -907,6 +984,80 @@ mod tests {
                 body.insert(n, new);
             }
             decline(&mut f);
+        }
+    }
+
+    #[test]
+    fn legal_different_singleton_or_external_predicate_observer_vetoes_bank() {
+        let mut f = fixture();
+        let raw = f.paths[16][3];
+        let &[annotation, original, props] =
+            f.m.call_args(f.handle, "dx.op.annotateHandle").unwrap()
+        else {
+            unreachable!()
+        };
+        let &[create, bind, _, flag] =
+            f.m.call_args(original, "dx.op.createHandleFromBinding")
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        let other = f.m.i32(18);
+        let space = f.m.i32(PROMOTED_TABLE_SRV_SPACE);
+        let class = f.m.i8(0);
+        let ty = f.m.type_of(bind);
+        let binding = f.m.aggregate(ty, &[other, other, space, class]);
+        let Op::Call(create_fn, _) = f.m.insts[id(original).unwrap() as usize].op else {
+            unreachable!()
+        };
+        let Op::Call(annotate_fn, _) = f.m.insts[id(f.handle).unwrap() as usize].op else {
+            unreachable!()
+        };
+        let bare =
+            f.m.call(0, V::Func(create_fn), vec![create, binding, other, flag]);
+        let alternate =
+            f.m.call(0, V::Func(annotate_fn), vec![annotation, bare, props]);
+        assert!(singleton(&f.m, alternate).is_some());
+        f.m.blocks[0].body.rotate_right(2);
+        let Op::Call(_, ref mut args) = f.m.insts[raw as usize].op else {
+            unreachable!()
+        };
+        args[1] = alternate;
+        decline(&mut f);
+
+        let mut f = fixture();
+        let Op::Select(test, ..) = f.m.insts[f.roots[0] as usize].op else {
+            unreachable!()
+        };
+        let x = f.m.new_block();
+        let y = f.m.new_block();
+        f.m.terminate(0, Term::CondBr(test, x, y));
+        f.m.terminate(x, Term::Ret);
+        f.m.terminate(y, Term::Ret);
+        decline(&mut f);
+    }
+
+    #[test]
+    fn selector_requires_defined_input_even_when_the_clamp_is_present() {
+        for unknown in [false, true] {
+            let mut f = fixture();
+            let t = f.m.int(32);
+            let k = id(f.selector).unwrap();
+            let other = if unknown { f.m.undef(t) } else { f.inputs[0] };
+            let choose = f.m.cmp(0, pred::EQ, f.inputs[0], f.inputs[1]);
+            let input = f.m.select(0, choose, f.inputs[2], other);
+            let body = &mut f.m.blocks[0].body;
+            let pos = body.iter().position(|v| *v == k).unwrap();
+            body[pos..].rotate_right(2);
+            let Op::Call(_, ref mut args) = f.m.insts[k as usize].op else {
+                unreachable!()
+            };
+            args[2] = input;
+            if unknown {
+                decline(&mut f);
+            } else {
+                assert!(transform(&mut f.m).is_ok());
+            }
         }
     }
 }
