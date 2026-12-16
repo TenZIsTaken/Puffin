@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+use crate::shader_cache::TranslationMode;
+use larp_shader::emit::HostShader;
 
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
@@ -125,16 +127,11 @@ fn shed_dxil_enabled() -> bool {
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
-fn reload_dxil(container: &[u8], quad: bool) -> Option<Dxil> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
-    };
-    match reloaded {
-        Ok(host) => Some(Dxil::from(host.dxil)),
+fn reload_dxil(container: &[u8], mode: TranslationMode) -> Option<HostShader> {
+    match mode.translate(container) {
+        Ok(host) => Some(host),
         Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+            tracing::warn!(error = %e, ?mode, "shader: shed DXIL could not be reloaded from shader cache");
             None
         }
     }
@@ -284,6 +281,9 @@ impl std::ops::Deref for Dxil {
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Selected before trying a replacement. Neither its acceptance nor
+    /// the pipeline's fallback flag identifies this stage's cache entry.
+    mode: TranslationMode,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -326,6 +326,13 @@ impl std::ops::Deref for StagePlan {
 }
 
 impl Translated {
+    /// The retained plan still describes the original translation. Never
+    /// pair it with bytes from a different physical shader interface.
+    fn matching_dxil(&self, mut candidate: HostShader) -> Option<Vec<u8>> {
+        let bytes = std::mem::take(&mut candidate.dxil);
+        (!bytes.is_empty() && candidate == self.host).then_some(bytes)
+    }
+
     /// Moves `host.dxil` into the sheddable slot and records its bytes in `KEPT`.
     fn store_dxil(&mut self) {
         let bytes = Dxil::from(std::mem::take(&mut self.host.dxil));
@@ -376,44 +383,54 @@ impl Shader {
         }
         self.dxil_bytes(quad, fallback)
     }
-    fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Dxil>) -> Option<Dxil> {
-        let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
+    fn dxil_bytes_with(
+        &self,
+        quad: bool,
+        fallback: bool,
+        reload: &dyn Fn(&[u8], TranslationMode) -> Option<HostShader>,
+    ) -> Option<Dxil> {
+        let t = host::translation(self, quad, fallback, false)?;
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(bytes.clone());
         }
         if t.replaced || self.container.is_empty() {
             return None;
         }
-        reload(&self.container, quad)
+        let host = reload(&self.container, t.mode)?;
+        let Some(bytes) = t.matching_dxil(host) else {
+            tracing::warn!(hash = %self.hash, mode = ?t.mode, "shader: reloaded DXIL empty or metadata changed");
+            return None;
+        };
+        Some(bytes.into())
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+        self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_shader)
     }
     fn shed_dxil_if_safe_with(
         &self,
         quad: bool,
         enabled: bool,
-        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+        probe: &dyn Fn(&[u8], TranslationMode) -> Option<HostShader>,
     ) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
         }
         let slot = if quad { &self.quad } else { &self.translated };
-        shed_slot(slot, &self.container, quad, probe)
+        shed_slot(slot, &self.container, probe)
     }
     pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
+        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_shader)
     }
     fn shed_unreplaced_if_safe_with(
         &self,
         enabled: bool,
-        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+        probe: &dyn Fn(&[u8], TranslationMode) -> Option<HostShader>,
     ) -> Option<u64> {
         if !enabled || self.container.is_empty() {
             return None;
         }
-        shed_slot(&self.unreplaced, &self.container, false, probe)
+        shed_slot(&self.unreplaced, &self.container, probe)
     }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -692,8 +709,7 @@ impl Shader {
 fn shed_slot(
     slot: &TranslationCell,
     container: &[u8],
-    quad: bool,
-    probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
+    probe: &dyn Fn(&[u8], TranslationMode) -> Option<HostShader>,
 ) -> Option<u64> {
     let t = slot.get()?.as_ref()?;
     if t.replaced {
@@ -719,7 +735,7 @@ fn shed_slot(
         Probe { bytes: bytes.clone() }
     };
     let held = &claim.bytes;
-    if probe(container, quad).as_deref() != Some(&held[..]) {
+    if t.matching_dxil(probe(container, t.mode)?)?.as_slice() != &held[..] {
         return None;
     }
     take_dxil(t)
@@ -798,6 +814,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Arc::new(Translated {
         host,
+        mode: TranslationMode::default(), // synthetic, no source container to reload
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -909,7 +926,7 @@ fn untranslated(
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let stage = stage.or_else(|| crate::shader_replace::stage_name(native.stage))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, TranslationMode::default()))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -931,20 +948,13 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked && unpromoted {
-        crate::shader_cache::host_shader_quad_unpromoted(container)?
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else if unpromoted {
-        crate::shader_cache::host_shader_unpromoted(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    let mode = TranslationMode::selected(container, quad_masked, unpromoted);
+    let host = mode.translate(container)?;
+    Ok(native_half(host, programs, mode))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(host: HostShader, programs: Vec<larp_shader::NativeProgram>, mode: TranslationMode) -> Translated {
     use larp_shader::HwStage;
     let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
         (true, true, true)
@@ -974,7 +984,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, mode, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1800,7 +1810,8 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = native_half(host_shader(dxil), Vec::new(), TranslationMode::default());
+        t.replaced = replaced;
         t.store_dxil();
         t
     }
@@ -1808,7 +1819,10 @@ mod shed_tests {
         let translated = OnceLock::new();
         let _ = translated.set(normal.map(Arc::new));
         let quad_lock = OnceLock::new();
-        let _ = quad_lock.set(quad.map(Arc::new));
+        let _ = quad_lock.set(quad.map(|mut t| {
+            t.mode.quad = true;
+            Arc::new(t)
+        }));
         Shader {
             stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(),
             builder_spilled: OnceLock::new(), translated, compile_started: Default::default(),
@@ -1873,7 +1887,7 @@ mod shed_tests {
         assert_eq!(s.unreplaced_translated().unwrap().dxil.lock().unwrap().as_deref().unwrap(), &[9]);
         drop(second);
         let retry = Sweep::join(&active, &generation, snapshot);
-        assert_eq!(retry.remaining().next().unwrap().shed_unreplaced_if_safe_with(true, &|_, _| Some(vec![9])), Some(1));
+        assert_eq!(retry.remaining().next().unwrap().shed_unreplaced_if_safe_with(true, &|_, _| Some(host_shader(vec![9]))), Some(1));
     }
 
     #[test]
@@ -1906,7 +1920,7 @@ mod shed_tests {
             if lean {
                 rebalance(selected);
             } else {
-                let probe = |_: &[u8], _: bool| Some(vec![code]);
+                let probe = |_: &[u8], _: TranslationMode| Some(host_shader(vec![code]));
                 assert_eq!(shader.shed_dxil_if_safe_with(quad, true, &probe), Some(1));
             }
             assert!(plan.translation.dxil.lock().unwrap().is_none());
@@ -1929,6 +1943,34 @@ mod shed_tests {
     }
 
     #[test]
+    fn tier_guard_keeps_the_table_stage_and_its_replaced_sibling() {
+        let _guard = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let blocked = TranslationMode { indexed_disabled: true, ..Default::default() };
+        let mut ordinary = translated(vec![1], false);
+        ordinary.host.stage = larp_shader::HwStage::Ms;
+        ordinary.host.promoted_table_srvs.push((2, 3, 11, 2));
+        ordinary.mode = blocked;
+        let mut replacement = translated(vec![2], true);
+        replacement.mode = TranslationMode { unpromoted: true, ..blocked };
+        let ms = shader("mesh", b"table", Some(ordinary), None);
+        let ps = shader("pixel", b"replacement", Some(replacement), None);
+        let retry = [&ms, &ps].into_iter().any(|stage| {
+            let t = host::translation(stage, false, false, false).unwrap();
+            host::invalid_indexed_abi(&t.host, || false)
+        });
+        assert!(!retry);
+        let mesh = host::translation(&ms, false, false, retry).unwrap();
+        let pixel = host::translation(&ps, false, false, retry).unwrap();
+        assert!(!mesh.host.indexed_srvs());
+        assert_eq!(mesh.host.promoted_table_srvs, [(2, 3, 11, 2)]);
+        assert!(pixel.replaced);
+        assert!(ps.unreplaced.get().is_none());
+        assert!(ms.unpromoted[0].get().is_none() && ps.unpromoted[0].get().is_none());
+        rebalance(mesh);
+        rebalance(pixel);
+    }
+
+    #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));
         assert!(shed_dxil_enabled_from(Some("1")));
@@ -1940,7 +1982,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = native_half(host_shader(vec![1, 2, 3, 4]), Vec::new(), TranslationMode::default());
         let before = kept();
         let original = t.host.dxil.as_ptr();
         t.store_dxil();
@@ -1956,37 +1998,86 @@ mod shed_tests {
     fn shed_and_reload_round_trip_normal_and_quad_masked() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let s = shader("pixel", b"fake-container-normal", Some(translated(vec![1, 2, 3, 4], false)), None);
-        let reload = |_: &[u8], quad: bool| {
-            assert!(!quad);
-            Some(Dxil::from(vec![1, 2, 3, 4]))
+        let persisted = |_: &[u8], mode: TranslationMode| {
+            assert_eq!(mode, TranslationMode::default());
+            Some(host_shader(vec![1, 2, 3, 4]))
         };
-        let probe = |_: &[u8], quad: bool| {
-            assert!(!quad);
-            Some(vec![1, 2, 3, 4])
-        };
-        assert_eq!(s.shed_dxil_if_safe_with(false, true, &probe), Some(4));
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &persisted), Some(4));
         assert_eq!(s.container, b"fake-container-normal".to_vec(), "container must never be shed");
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
-        assert_eq!(s.dxil_bytes_with(false, false, &reload).as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        assert_eq!(s.dxil_bytes_with(false, false, &persisted).as_deref(), Some(&[1u8, 2, 3, 4][..]));
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
         let q = shader("pixel", b"fake-container-quad", None, Some(translated(vec![5, 6, 7], false)));
-        let reload_q = |_: &[u8], quad: bool| {
-            assert!(quad);
-            Some(Dxil::from(vec![5, 6, 7]))
+        let persisted_q = |_: &[u8], mode: TranslationMode| {
+            assert_eq!(mode, TranslationMode { quad: true, ..Default::default() });
+            Some(host_shader(vec![5, 6, 7]))
         };
-        let probe_q = |_: &[u8], quad: bool| {
-            assert!(quad);
-            Some(vec![5, 6, 7])
-        };
-        assert_eq!(q.shed_dxil_if_safe_with(true, true, &probe_q), Some(3));
+        assert_eq!(q.shed_dxil_if_safe_with(true, true, &persisted_q), Some(3));
         assert_eq!(q.container, b"fake-container-quad".to_vec(), "container must never be shed");
-        assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
+        assert_eq!(q.dxil_bytes_with(true, false, &persisted_q).as_deref(), Some(&[5u8, 6, 7][..]));
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }
+
+    #[test]
+    fn refused_replacement_and_masked_variant_keep_independent_modes_after_shedding() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let stock = TranslationMode { unpromoted: true, ..Default::default() };
+        let masked = TranslationMode { quad: true, ..Default::default() };
+        let mut base = translated(vec![1], false);
+        base.mode = stock;
+        base.replaced = select_replacement(false, false, || false).unwrap();
+        let s = shader("pixel", b"declined", Some(base), Some(translated(vec![2], false)));
+        for (mode, code) in [(stock, 1u8), (masked, 2)] {
+            let persisted = |container: &[u8], selected: TranslationMode| {
+                assert_eq!(container, b"declined");
+                assert_eq!(selected, mode);
+                Some(host_shader(vec![code]))
+            };
+            assert_eq!(s.shed_dxil_if_safe_with(mode.quad, true, &persisted), Some(1));
+            for fallback in [false, true] {
+                // A sibling can trigger fallback. This shader's replacement never took effect.
+                assert_eq!(host::translation(&s, mode.quad, fallback, false).unwrap().mode, mode);
+                assert_eq!(&*s.dxil_bytes_with(mode.quad, fallback, &persisted).unwrap(), &[code]);
+            }
+        }
+        assert!(s.unreplaced.get().is_none());
+    }
+
+    #[test]
+    fn shed_and_reload_check_full_metadata_and_effective_strips() {
+        use larp_shader::RootType;
+        use larp_shader::emit::{Strips, USER_INDEXED_SRV, UserData};
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let strips = Strips { vignette: true, gradient: true, ..Default::default() };
+        let mode = TranslationMode { strips, ..Default::default() };
+        let mut ordinary = host_shader(vec![42]);
+        ordinary.user_data.push(UserData { index: 0, slot: 0, root: RootType::Constants, dword: 3 });
+        ordinary.promoted_table_srvs.push((2, 3, 11, 2));
+        let mut indexed = ordinary.clone();
+        indexed.user_data.push(UserData { index: 1, slot: 3, root: RootType::Other(USER_INDEXED_SRV), dword: 2 });
+        assert_eq!(indexed.indexed_srv_inputs().unwrap().len(), 1);
+        let mut t = native_half(ordinary.clone(), Vec::new(), mode);
+        t.store_dxil();
+        let s = shader("pixel", b"stripped", Some(t), None);
+        let valid = |_: &[u8], selected: TranslationMode| {
+            assert_eq!(selected, mode);
+            Some(ordinary.clone())
+        };
+        // Matching code alone is insufficient, even for two valid ABIs.
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &|_, _| Some(indexed.clone())), None);
+        assert_eq!(s.shed_dxil_if_safe_with(false, true, &valid), Some(1));
+        assert!(s.dxil_bytes_with(false, false, &|_, _| Some(indexed.clone())).is_none());
+        let mut empty = ordinary.clone();
+        empty.dxil.clear();
+        assert!(s.dxil_bytes_with(false, false, &|_, _| Some(empty.clone())).is_none());
+        assert_eq!(&*s.dxil_bytes_with(false, false, &valid).unwrap(), &[42]);
+        assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
+    }
+
     #[test]
     fn shed_dxil_opt_out_replaced_and_unpersisted_are_not_shed() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let probe = |_: &[u8], _: bool| Some(vec![1u8, 2]);
+        let probe = |_: &[u8], _: TranslationMode| Some(host_shader(vec![1u8, 2]));
         let s = shader("pixel", b"fake-container-optout", Some(translated(vec![1, 2], false)), None);
         assert_eq!(s.shed_dxil_if_safe_with(false, false, &probe), None);
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_some());
@@ -2012,7 +2103,7 @@ mod shed_tests {
             let worker = scope.spawn(|| s.shed_dxil_if_safe_with(false, true, &|_, _| {
                 start.wait();
                 resume.wait();
-                Some(vec![1, 2])
+                Some(host_shader(vec![1, 2]))
             }));
             start.wait();
             let duplicate = std::cell::Cell::new(false);
@@ -2038,7 +2129,7 @@ mod shed_tests {
     #[test]
     #[ignore = "run alone with D3D12, LARP_TEST_PSO_CACHE and LARP_TEST_SHADER_CACHE"]
     fn replay_overlapping_cache_probes() {
-        use crate::shader_cache::{cached_dxil, prepare_host_for_cache, use_shader_cache};
+        use crate::shader_cache::{cached_shader, prepare_host_for_cache, use_shader_cache};
         use std::{fs::File, io::BufReader, path::PathBuf, sync::atomic::AtomicUsize};
 
         let _fixture = DXIL_FIXTURES.lock().unwrap();
@@ -2050,26 +2141,29 @@ mod shed_tests {
         let mut input = Vec::new();
         let file = File::open(pipelines.join(created::SHADERS_FILE)).unwrap();
         created::read_records_at(BufReader::new(file), created::SHADERS_TAG, |_, c| {
-            if let Some(dxil) = cached_dxil(c, false) {
-                input.push((c.clone(), dxil));
+            let mode = TranslationMode::selected(c, false, false);
+            if let Some(host) = cached_shader(c, mode) {
+                input.push((c.clone(), host, mode));
             }
             input.len() < 1024
         }).unwrap();
         assert!(!input.is_empty(), "no matching translations on this device");
-        let total = input.iter().map(|(_, d)| d.len() as u64).sum::<u64>();
+        let total = input.iter().map(|(_, h, _)| h.dxil.len() as u64).sum::<u64>();
         let before = kept();
         for trial in 0..5 {
             for claim in [trial % 2 == 1, trial % 2 == 0] {
-                let slots: Vec<_> = input.iter().map(|(c, d)| {
-                    shader("pixel", c, Some(translated(d.clone(), false)), None)
+                let slots: Vec<_> = input.iter().map(|(c, h, mode)| {
+                    let mut t = native_half(h.clone(), Vec::new(), *mode);
+                    t.store_dxil();
+                    shader("pixel", c, Some(t), None)
                 }).collect();
                 let probes = AtomicUsize::new(0);
                 let bytes = AtomicUsize::new(0);
-                let probe = |c: &[u8], quad| {
+                let probe = |c: &[u8], mode| {
                     probes.fetch_add(1, Ordering::Relaxed);
-                    let dxil = cached_dxil(c, quad)?;
-                    bytes.fetch_add(dxil.len(), Ordering::Relaxed);
-                    Some(dxil)
+                    let host = cached_shader(c, mode)?;
+                    bytes.fetch_add(host.dxil.len(), Ordering::Relaxed);
+                    Some(host)
                 };
                 let gate = std::sync::Barrier::new(3);
                 let sweep = || {
@@ -2081,7 +2175,7 @@ mod shed_tests {
                         // Reference implementation before per-blob claims.
                         let t = s.translated.get()?.as_ref()?;
                         let held = t.dxil.lock().unwrap().clone()?;
-                        if probe(&s.container, false).as_deref() != Some(&held[..]) {
+                        if t.matching_dxil(probe(&s.container, t.mode)?)?.as_slice() != &held[..] {
                             return None;
                         }
                         take_dxil(t)
@@ -2116,8 +2210,8 @@ mod shed_tests {
             Some(translated(vec![1], false)),
             Some(translated(vec![2], false)),
         );
-        let missing = |_: &[u8], _: bool| None;
-        let unexpected = |_: &[u8], _: bool| -> Option<Dxil> {
+        let missing = |_: &[u8], _: TranslationMode| None;
+        let unexpected = |_: &[u8], _: TranslationMode| -> Option<HostShader> {
             panic!("resident bytes should avoid gameplay reload")
         };
         for (quad, expected) in [(false, 1u8), (true, 2)] {
@@ -2131,12 +2225,14 @@ mod shed_tests {
         assert!(r.unreplaced.set(Some(Arc::new(translated(vec![4], false)))).is_ok());
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &missing), None);
         assert_eq!(r.dxil_bytes_with(false, true, &unexpected).unwrap().as_ref(), &[4]);
-        let persisted = |container: &[u8], quad: bool| {
+        let persisted = |container: &[u8], mode: TranslationMode| {
             assert_eq!(container, b"fallback");
-            assert!(!quad);
-            Some(vec![4])
+            assert_eq!(mode, TranslationMode::default());
+            Some(host_shader(vec![4]))
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
+        assert_eq!(r.dxil_bytes_with(false, true, &persisted).unwrap().as_ref(), &[4]);
+        assert_eq!(r.dxil_bytes_with(false, false, &unexpected).unwrap().as_ref(), &[3]);
         rebalance(r.translated().unwrap());
     }
 }

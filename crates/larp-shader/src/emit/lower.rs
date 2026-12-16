@@ -361,8 +361,21 @@ pub(super) enum IndexMode {
     Adaptive,
 }
 
+thread_local! {
+    static INDEXED_SRVS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep promoted table bindings on a device without tier 3. This override
+/// affects neither the dense user-data layout nor other ABI optimizations.
+pub fn with_indexed_srvs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&INDEXED_SRVS_DISABLED, true, f)
+}
+
 fn indexed_srvs() -> IndexMode {
     static ON: std::sync::OnceLock<IndexMode> = std::sync::OnceLock::new();
+    if INDEXED_SRVS_DISABLED.get() {
+        return IndexMode::Off;
+    }
     #[cfg(test)]
     if let Some(wanted) = TEST_INDEXED_SRVS.get() {
         return wanted;
@@ -372,6 +385,24 @@ fn indexed_srvs() -> IndexMode {
         Ok("adaptive") => IndexMode::Adaptive,
         _ => IndexMode::Off,
     })
+}
+
+#[test]
+fn device_index_override_preserves_dense_rows_and_other_promotions() {
+    for mode in [IndexMode::All, IndexMode::Adaptive] {
+        crate::with_translation_setting(&TEST_INDEXED_SRVS, Some(mode), || {
+            crate::with_translation_setting(&TEST_DENSE_ROWS, Some(true), || {
+                let before = (dense_user_data(), promote_bindings_enabled());
+                with_indexed_srvs_disabled(|| {
+                    assert!(indexed_srvs() == IndexMode::Off);
+                    with_indexed_srvs_disabled(|| assert!(indexed_srvs() == IndexMode::Off));
+                    assert!(indexed_srvs() == IndexMode::Off);
+                    assert_eq!((dense_user_data(), promote_bindings_enabled()), before);
+                });
+                assert!(indexed_srvs() == mode);
+            });
+        });
+    }
 }
 
 /// Replacements and the lean fallback have a fixed physical interface.

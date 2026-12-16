@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use larp_shader::emit::{self, HostShader};
 
 use super::{Shader, host::translation};
+use crate::shader_cache::TranslationMode;
 
 /// Both translated source and final DXIL matter. A lean retry must never
 /// inherit an earlier pair's promoted root ABI, even with identical DXIL.
@@ -31,6 +32,8 @@ struct Pair {
     mesh_source: Digest,
     pixel_source: Option<Digest>,
     variant: Variant,
+    mesh_mode: TranslationMode,
+    pixel_mode: Option<(TranslationMode, bool)>,
 }
 
 /// What a mesh pipeline is made with in place of its stages' base
@@ -70,6 +73,13 @@ pub(super) fn pruned_mesh(
     if !emit::mesh_declared_prune_enabled() && !over {
         return None;
     }
+    let ms_base = translation(ms, false, variant.fallback, variant.lean).filter(|t| !t.replaced)?;
+    let pixel_mode = if let Some(ps) = ps {
+        let t = translation(ps, variant.quad, variant.fallback, variant.lean)?;
+        Some((t.mode, t.replaced))
+    } else {
+        None
+    };
     let digest = |bytes: &[u8]| *blake3::hash(bytes).as_bytes();
     let pair = Pair {
         mesh: digest(ms_bytes),
@@ -77,19 +87,22 @@ pub(super) fn pruned_mesh(
         mesh_source: digest(&ms.container),
         pixel_source: ps.map(|p| digest(&p.container)),
         variant,
+        mesh_mode: ms_base.mode,
+        pixel_mode,
     };
     let cached = LINKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().get(&pair).cloned();
     let hit = cached.is_some();
     // Linked outside the lock: two threads may link the same pair, and both get the same result.
     let result = cached.unwrap_or_else(|| {
         let started = Instant::now();
-        let link = || {
-            let declared = link_pruned(ms, variant, ms_bytes, ps_bytes)
-                .map(|(dxil, savings)| Pruned { mesh: dxil.into(), pixel: None, savings });
-            let fits = declared.as_ref().is_some_and(|p| !emit::mesh_over_metal_limit(&p.mesh));
-            if over && !fits { link_read(ms, ps, variant, ms_bytes, ps_bytes, shaders).or(declared) } else { declared }
+        let declared = link_pruned(ms, ms_base, ms_bytes, ps_bytes)
+            .map(|(dxil, savings)| Pruned { mesh: dxil.into(), pixel: None, savings });
+        let fits = declared.as_ref().is_some_and(|p| !emit::mesh_over_metal_limit(&p.mesh));
+        let result = if over && !fits {
+            link_read(ms, ps, variant, ms_bytes, ps_bytes, shaders).or(declared)
+        } else {
+            declared
         };
-        let result = if variant.lean { emit::with_promote_cbvs_disabled(link) } else { link() };
         let stored = result.as_ref().map_or(0, |p| (p.mesh.len() + p.pixel.as_ref().map_or(0, |d| d.len())) as u64);
         let inserted = LINKED
             .lock()
@@ -138,9 +151,13 @@ fn link_read(
         }
         None
     };
-    let (mut mesh, mut pixel) = match emit::link_mesh_read(&ms.container, &ps.container, ps_bytes, quad) {
+    let linked = link_read_modes(ms_base.mode, ps_base.mode, |mode| {
+        mode.scoped(|| emit::link_mesh_read(&ms.container, &ps.container, ps_bytes, mode.quad))
+            .map_err(|e| e.to_string())
+    });
+    let (mut mesh, mut pixel) = match linked {
         Ok(linked) => linked,
-        Err(e) => return failed(&e.to_string()),
+        Err(e) => return failed(&e),
     };
     if !same_bindings(&mut mesh, &ms_base.host) || !same_bindings(&mut pixel, &ps_base.host) {
         return failed("a stage binds other root state than its base translation");
@@ -160,6 +177,39 @@ fn link_read(
         );
     }
     Some(Pruned { mesh: mesh.dxil.into(), pixel: Some(pixel.dxil.into()), savings: u64::from(before.saturating_sub(after)) })
+}
+
+/// The paired emitter has a single translation scope and takes the pixel
+/// mask explicitly. If the stages need different scopes, link twice against
+/// the same pixel inputs and keep only the correctly scoped halves. Require
+/// byte-identical interstage signatures before combining the validated pairs.
+fn link_read_modes(
+    mesh: TranslationMode,
+    pixel: TranslationMode,
+    link: impl Fn(TranslationMode) -> Result<(HostShader, HostShader), String>,
+) -> Result<(HostShader, HostShader), String> {
+    use larp_shader::{Container, FourCC};
+    let mesh_scope = TranslationMode { quad: pixel.quad, ..mesh };
+    let (ms, first_ps) = link(mesh_scope)?;
+    if mesh_scope == pixel {
+        return Ok((ms, first_ps));
+    }
+    let (second_ms, ps) = link(pixel)?;
+    let matches = |a: &[u8], b: &[u8], tag: FourCC, optional: bool| {
+        let (Ok(a), Ok(b)) = (Container::parse(a), Container::parse(b)) else { return false };
+        match (a.part(tag), b.part(tag)) {
+            (Some(x), Some(y)) => x.data == y.data,
+            (None, None) => optional,
+            _ => false,
+        }
+    };
+    if !matches(&ms.dxil, &second_ms.dxil, FourCC::OSG1, false)
+        || !matches(&ms.dxil, &second_ms.dxil, FourCC::PSG1, true)
+        || !matches(&first_ps.dxil, &ps.dxil, FourCC::ISG1, false)
+    {
+        return Err("mixed stage modes changed the paired link signatures".into());
+    }
+    Ok((ms, ps))
 }
 
 /// Mesh pipelines the layer refused because Metal counts their outputs over its limit, pruned
@@ -241,13 +291,12 @@ fn note_link_cache_lookup(hit: bool) {
 
 /// [`pruned_mesh`]'s work for one mesh and pixel pair: the linked code and
 /// the output bytes it saves.
-fn link_pruned(ms: &Shader, variant: Variant, ms_bytes: &[u8], ps_bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
-    let base = translation(ms, false, variant.fallback, variant.lean).filter(|t| !t.replaced)?;
+fn link_pruned(ms: &Shader, base: &super::Translated, ms_bytes: &[u8], ps_bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
     let savings = emit::mesh_declared_savings(ms_bytes, ps_bytes).unwrap_or(0);
     if savings == 0 {
         return None;
     }
-    let mut linked = emit::link_mesh_declared(&ms.container, ps_bytes).ok()?;
+    let mut linked = base.mode.scoped(|| emit::link_mesh_declared(&ms.container, ps_bytes)).ok()?;
     if !same_bindings(&mut linked, &base.host)
         || !emit::mesh_declared_contract(ms_bytes, &linked.dxil, ps_bytes).unwrap_or(false)
     {
@@ -263,7 +312,7 @@ fn link_pruned(ms: &Shader, variant: Variant, ms_bytes: &[u8], ps_bytes: &[u8]) 
 /// bundle sizes and packed shift fields) cannot silently bypass this check.
 fn same_bindings(linked: &mut HostShader, base: &HostShader) -> bool {
     let bytes = std::mem::take(&mut linked.dxil);
-    let compatible = *linked == *base;
+    let compatible = !bytes.is_empty() && *linked == *base;
     linked.dxil = bytes;
     compatible
 }
@@ -301,8 +350,10 @@ mod tests {
     #[test]
     fn metal_link_cache_separates_lean_fallback_and_quad() {
         let variant = Variant { quad: false, fallback: false, lean: false };
+        let ordinary = TranslationMode::default();
         let pair = Pair {
             mesh: [0; 32], pixel: [1; 32], mesh_source: [2; 32], pixel_source: Some([3; 32]), variant,
+            mesh_mode: ordinary, pixel_mode: Some((ordinary, false)),
         };
         let cache = LinkCache::from([(pair, None)]);
         for other in [
@@ -312,5 +363,43 @@ mod tests {
         ] {
             assert!(!cache.contains_key(&Pair { variant: other, ..pair }));
         }
+        let stock = TranslationMode { unpromoted: true, ..ordinary };
+        let stripped = TranslationMode { strips: emit::Strips { dof: true, ..Default::default() }, ..ordinary };
+        assert!(!cache.contains_key(&Pair { mesh_mode: stock, ..pair }));
+        for other in [(ordinary, true), (stock, false), (stripped, false)] {
+            assert!(!cache.contains_key(&Pair { pixel_mode: Some(other), ..pair }));
+        }
+    }
+
+    #[test]
+    fn paired_links_keep_selected_halves_only_with_identical_interstage_signatures() {
+        use super::super::{host::tests::dxbc_container, shed_tests::host_shader};
+        let mesh = TranslationMode { unpromoted: true, ..Default::default() };
+        let pixel = TranslationMode {
+            quad: true,
+            strips: emit::Strips { gradient: true, ..Default::default() },
+            ..Default::default()
+        };
+        let pair = |mode: TranslationMode, changed: Option<[u8; 4]>| {
+            assert!(mode.quad);
+            let sig = |tag| (tag, vec![u8::from(changed == Some(tag))]);
+            let code = (*b"DXIL", vec![u8::from(mode.unpromoted), u8::from(mode.strips.gradient)]);
+            let ms = host_shader(dxbc_container(&[sig(*b"OSG1"), sig(*b"PSG1"), code.clone()]));
+            let ps = host_shader(dxbc_container(&[sig(*b"ISG1"), code]));
+            (ms, ps)
+        };
+        let first = TranslationMode { quad: true, ..mesh };
+        let linked = link_read_modes(mesh, pixel, |mode| Ok(pair(mode, None))).unwrap();
+        assert_eq!(linked, (pair(first, None).0, pair(pixel, None).1));
+        for tag in [*b"OSG1", *b"PSG1", *b"ISG1"] {
+            let bad = link_read_modes(mesh, pixel, |mode| Ok(pair(mode, (mode == pixel).then_some(tag))));
+            assert!(bad.is_err());
+        }
+        let calls = std::cell::Cell::new(0);
+        link_read_modes(mesh, first, |mode| {
+            calls.set(calls.get() + 1);
+            Ok(pair(mode, None))
+        }).unwrap();
+        assert_eq!(calls.get(), 1);
     }
 }

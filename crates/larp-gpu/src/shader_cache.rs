@@ -98,11 +98,26 @@ pub fn prepare_host_for_cache() -> Result<(), &'static str> {
 
 // Offline preparation owns the process. Only a successful software device
 // selection isolates later cache lookups. The environment alone is not
-// sufficient since Fast and Play always use hardware.
-static OFFLINE_WARP: OnceLock<()> = OnceLock::new();
+// sufficient since Fast and Play always use hardware. The stored bit is
+// the selected software device's own tier-3 capability.
+static OFFLINE_WARP: OnceLock<bool> = OnceLock::new();
 
 pub(crate) fn offline_warp() -> bool {
     OFFLINE_WARP.get().is_some()
+}
+
+fn disable_indexing(requested: bool, warp: Option<bool>, hardware: impl FnOnce() -> bool) -> bool {
+    requested && !warp.unwrap_or_else(hardware)
+}
+
+/// Fast and hardware pipeline validation already opened the same hardware
+/// host as Play. Explicit software validation must never query that host.
+fn indexed_srvs_disabled() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
+        matches!(std::env::var("LARP_INDEXED_SRVS").as_deref(), Ok("1" | "adaptive"))
+    });
+    disable_indexing(requested, OFFLINE_WARP.get().copied(), crate::pipeline::host::indexed_srv_hardware)
 }
 
 /// Offline pipeline compilation must use the same adapter and translation
@@ -111,7 +126,7 @@ pub(crate) fn offline_warp() -> bool {
 pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
     if std::env::var_os("LARP_WARP").is_some_and(|v| v == "1") {
         let device = larp_shader::emit::host::Host::new()?;
-        let _ = OFFLINE_WARP.set(());
+        let _ = OFFLINE_WARP.set(crate::pipeline::host::indexed_srv_device(&device.device));
         return Ok(device);
     }
     let host = cache_hardware()?;
@@ -129,11 +144,8 @@ pub fn pipeline_host() -> Result<larp_shader::emit::host::Host, String> {
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
     let hex = blake3::hash(container).to_hex();
-    if replacement_abi(container, &hex[..16], None) {
-        host_shader_unpromoted(container)
-    } else {
-        host_shader(container)
-    }
+    let unpromoted = replacement_abi(container, &hex[..16], None);
+    TranslationMode::selected(container, false, unpromoted).translate(container)
 }
 
 /// Replacement code expects the original unpromoted bindings. A stripped
@@ -277,6 +289,15 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
 // Include the *effective* kill policy, which varies by Radeon generation
 // even when the environment is identical (vodka-rdna 48f5910).
 pub(crate) fn hash_host_settings(hash: &mut blake3::Hasher) {
+    hash_host_settings_for(hash, indexed_srvs_disabled());
+}
+
+fn hash_host_settings_for(hash: &mut blake3::Hasher, indexed_disabled: bool) {
+    // The same requested switch can produce different physical interfaces.
+    // Separate both the warm manifest and translation cache by the decision.
+    if indexed_disabled {
+        hash.update(b"indexed-srvs-disabled-by-device\0");
+    }
     if larp_shader::emit::host_is_amd() {
         hash.update(b"amd");
         // RDNA 2 needs per-lane descriptor indices in one additional program,
@@ -298,9 +319,9 @@ pub(crate) fn hash_host_settings(hash: &mut blake3::Hasher) {
     }
 }
 
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+fn build(indexed_disabled: bool) -> &'static [u8; 32] {
+    static BUILD: [OnceLock<[u8; 32]>; 2] = [const { OnceLock::new() }; 2];
+    BUILD[usize::from(indexed_disabled)].get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -326,7 +347,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        hash_host_settings(&mut hash);
+        hash_host_settings_for(&mut hash, indexed_disabled);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -344,41 +365,22 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, Variant::Base, translate)
+/// Exact inputs selected for one translation. A refused replacement still
+/// leaves the base program on the unpromoted ABI, independently of the PSO's
+/// root-budget fallback. Keep the effective strips even if no bindings change.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TranslationMode {
+    pub(crate) quad: bool,
+    pub(crate) unpromoted: bool,
+    pub(crate) strips: Strips,
+    pub(crate) indexed_disabled: bool,
 }
 
-/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
-/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
-/// replacements and 64-DWORD root-signature fallback pipelines.
-pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
-    };
-    translation(container, Variant::BaseUnpromoted, translate)
-}
-
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, Variant::Quad, translate)
-}
-
-/// Retain the per-pixel coverage test even when promotions were the
-/// reason the masked graphics pipeline exceeded the device root limit.
-/// Never share cache entries with the normal or promoted mask variants.
-pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
-            .map_err(|e| e.to_string())
-    };
-    translation(container, Variant::QuadUnpromoted, translate)
+impl std::hash::Hash for TranslationMode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Strips { vignette, gradient, dof, heat_haze } = self.strips;
+        std::hash::Hash::hash(&(self.quad, self.unpromoted, self.indexed_disabled, vignette, gradient, dof, heat_haze), state);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -398,52 +400,69 @@ fn variant_id(variant: Variant) -> &'static str {
     }
 }
 
-fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], mode: TranslationMode) -> CacheKey {
     cache_key(
-        variant_id(variant),
-        build(),
+        variant_id(mode.variant()),
+        build(mode.indexed_disabled),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(larp_shader::emit::rules_for(container), strips),
+        &postfx_key(larp_shader::emit::rules_for(container), mode.strips),
         container,
     )
 }
 
+impl TranslationMode {
+    pub(crate) fn selected(container: &[u8], quad: bool, unpromoted: bool) -> Self {
+        Self { quad, unpromoted, strips: postfx_strips(container), indexed_disabled: indexed_srvs_disabled() }
+    }
+
+    fn variant(self) -> Variant {
+        match (self.quad, self.unpromoted) {
+            (false, false) => Variant::Base,
+            (true, false) => Variant::Quad,
+            (false, true) => Variant::BaseUnpromoted,
+            (true, true) => Variant::QuadUnpromoted,
+        }
+    }
+
+    /// A correctly keyed hit cannot be indexed under either of these
+    /// policies. Reject any inconsistent entry before offline validation,
+    /// replacement binding or construction of a gameplay stage plan.
+    fn accepts(self, shader: &HostShader) -> bool {
+        !(self.indexed_disabled || self.unpromoted) || !shader.indexed_srvs()
+    }
+
+    /// Reproduce the translation's settings during a cache miss or a link.
+    pub(crate) fn scoped<R>(self, emit: impl FnOnce() -> R) -> R {
+        let stage = || {
+            if self.unpromoted { larp_shader::emit::with_promote_cbvs_disabled(emit) } else { emit() }
+        };
+        larp_shader::emit::with_postfx_strips(self.strips, || {
+            if self.indexed_disabled { larp_shader::emit::with_indexed_srvs_disabled(stage) } else { stage() }
+        })
+    }
+
+    pub(crate) fn translate(self, container: &[u8]) -> Result<HostShader, String> {
+        let variant = self.variant();
+        let out = CACHE.cached(
+            container,
+            self,
+            || translation_key(container, self),
+            |c| self.scoped(|| {
+                if self.quad { larp_shader::emit::translate_quad_masked(c) } else { larp_shader::emit::translate(c) }
+            }).map_err(|e| e.to_string()),
+        );
+        if self.strips.any() {
+            stripped(container, variant_id(variant), self.strips, &out);
+        }
+        out
+    }
+}
+
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
-pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    cached_dxil_variant(container, quad, false)
-}
-
-/// Variant-aware persistence probe (promoted vs unpromoted fallback).
-pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Vec<u8>> {
-    let variant = match (quad, unpromoted) {
-        (false, false) => Variant::Base,
-        (true, false) => Variant::Quad,
-        (false, true) => Variant::BaseUnpromoted,
-        (true, true) => Variant::QuadUnpromoted,
-    };
-    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
-}
-
-fn translation(
-    container: &[u8],
-    variant: Variant,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    // Use the same strips for the key and for translation on a miss,
-    // including an unreadable entry, or when no cache is available.
-    let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = CACHE.cached(
-        container,
-        || translation_key(container, variant, strips),
-        translate,
-    );
-    if strips.any() {
-        stripped(container, variant_id(variant), strips, &out);
-    }
-    out
+pub(crate) fn cached_shader(container: &[u8], mode: TranslationMode) -> Option<HostShader> {
+    CACHE.cached_shader(|| translation_key(container, mode)).filter(|s| mode.accepts(s))
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
@@ -623,24 +642,37 @@ fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
 }
 
 impl ShaderCache {
-    fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
+    fn cached_shader(&self, key: impl FnOnce() -> CacheKey) -> Option<HostShader> {
         let cache = self.disk.get()?;
         let key = key();
-        read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+        read_shader(&cache.path_for(&key), &key)
+    }
+
+    #[cfg(test)]
+    fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
+        self.cached_shader(key).map(|shader| shader.dxil)
     }
 
     fn cached(
         &self,
         container: &[u8],
+        mode: TranslationMode,
         key: impl FnOnce() -> CacheKey,
         translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
     ) -> Result<HostShader, String> {
+        let translate = |c: &[u8]| {
+            let shader = translate(c)?;
+            if !mode.accepts(&shader) {
+                return Err("indexed shader emitted for a translation with indexing disabled".to_owned());
+            }
+            Ok(shader)
+        };
         let Some(cache) = self.disk.get() else {
             return translate(container);
         };
         let key = key();
         let path = cache.path_for(&key);
-        if let Some(shader) = read_shader(&path, &key) {
+        if let Some(shader) = read_shader(&path, &key).filter(|s| mode.accepts(s)) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok(shader);
@@ -1004,6 +1036,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn translation_modes_preserve_cache_ids_and_restore_promotions() {
+        let before = larp_shader::emit::promote_bindings_enabled();
+        for (quad, unpromoted, id) in [
+            (false, false, "shader.dxil"),
+            (false, true, "shader-replace-base.dxil"),
+            (true, false, "shader-quad-mask.dxil"),
+            (true, true, "shader-quad-mask-lean.dxil"),
+        ] {
+            let mode = TranslationMode { quad, unpromoted, ..Default::default() };
+            assert_eq!(variant_id(mode.variant()), id);
+            assert_eq!(mode.scoped(larp_shader::emit::promote_bindings_enabled), before && !unpromoted);
+            assert_eq!(larp_shader::emit::promote_bindings_enabled(), before);
+        }
+    }
+
+    #[test]
+    fn unsupported_indexing_is_device_scoped_and_separates_cache_identities() {
+        assert!(!disable_indexing(false, None, || panic!("unrequested device query")));
+        for tier3 in [false, true] {
+            let hardware = disable_indexing(true, None, || tier3);
+            let software = disable_indexing(true, Some(tier3), || panic!("WARP opened hardware"));
+            assert_eq!(hardware, !tier3);
+            assert_eq!(software, hardware);
+        }
+        let settings = |disabled| {
+            let mut hash = blake3::Hasher::new();
+            hash_host_settings_for(&mut hash, disabled);
+            *hash.finalize().as_bytes()
+        };
+        let enabled = settings(false);
+        let blocked = settings(true);
+        assert_ne!(enabled, blocked);
+        let key = |build| cache_key("shader.dxil", build, true, false, &[7; 32], b"container");
+        assert_ne!(key(&enabled).as_bytes(), key(&blocked).as_bytes());
+    }
+
+    #[test]
+    fn device_policy_rebuilds_inconsistent_indexed_hits_without_a_lean_retry() {
+        use larp_shader::emit::USER_INDEXED_SRV;
+        let fixture = Fixture::new("tier");
+        let mut ordinary = shader();
+        ordinary.promoted_table_srvs.push((2, 3, 11, 2));
+        ordinary.user_data.push(UserData { index: 0, slot: 0, root: RootType::Constants, dword: 3 });
+        let mut indexed = ordinary.clone();
+        indexed.user_data.push(UserData { index: 1, slot: 3, root: RootType::Other(USER_INDEXED_SRV), dword: 2 });
+        assert_eq!(fixture.load(|| Ok(indexed.clone())).unwrap(), indexed);
+        assert_eq!(fixture.cache.cached_shader(Fixture::key).unwrap(), indexed);
+
+        // Simulate a valid entry under the wrong policy even though real keys differ.
+        let blocked = TranslationMode { indexed_disabled: true, ..Default::default() };
+        assert!(!blocked.accepts(&indexed));
+        assert!(!TranslationMode { unpromoted: true, ..Default::default() }.accepts(&indexed));
+        let result = fixture.cache.cached(b"container", blocked, Fixture::key, |_| {
+            let promotions = larp_shader::emit::promote_bindings_enabled();
+            assert_eq!(blocked.scoped(larp_shader::emit::promote_bindings_enabled), promotions);
+            Ok(ordinary.clone())
+        });
+        assert_eq!(result.unwrap(), ordinary);
+        assert_eq!(fixture.cache.cached_shader(Fixture::key).unwrap(), ordinary);
+        assert_eq!(fixture.cache.hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn preparation_and_live_translation_choose_the_same_binding_abi() {
         for actual in ["vertex", "pixel", "compute", "mesh"] {
             for replacement in [None, Some(actual), Some("compute")] {
@@ -1054,7 +1149,7 @@ mod tests {
             &self,
             translate: impl FnOnce() -> Result<HostShader, String>,
         ) -> Result<HostShader, String> {
-            self.cache.cached(b"container", Self::key, |bytes| {
+            self.cache.cached(b"container", TranslationMode::default(), Self::key, |bytes| {
                 assert_eq!(bytes, b"container");
                 translate()
             })
@@ -1105,7 +1200,7 @@ mod tests {
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 0);
         cache.open(blocked.clone());
         cache.open(blocked);
-        let result = cache.cached(b"container", no_key, |_| Ok(shader()));
+        let result = cache.cached(b"container", TranslationMode::default(), no_key, |_| Ok(shader()));
         assert_eq!(result.unwrap(), shader());
         assert_eq!(cache.cached_dxil(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
@@ -1169,10 +1264,10 @@ mod tests {
         let wave64 = || key(2, false);
         let wave32 = || key(2, true);
         for existing in [previous(), wave64()] {
-            cache.cached(b"container", || existing, |_| Ok(shader())).unwrap();
+            cache.cached(b"container", TranslationMode::default(), || existing, |_| Ok(shader())).unwrap();
         }
         assert_eq!(cache.cached_dxil(wave32), None);
-        let refused = cache.cached(b"container", wave32, |_| Err("lane pairs refused".into()));
+        let refused = cache.cached(b"container", TranslationMode::default(), wave32, |_| Err("lane pairs refused".into()));
         assert_eq!(refused.unwrap_err(), "lane pairs refused");
         assert_eq!(cache.cached_dxil(wave32), None);
         assert_eq!(cache.cached_dxil(wave64), Some(shader().dxil));
@@ -1228,7 +1323,7 @@ mod tests {
         assert_eq!(cache.cached_dxil(Fixture::key), None);
         assert_eq!(cache.cached_dxil(quad), None);
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
-        let rebuilt = cache.cached(b"container", quad, |_| Ok(masked.clone())).unwrap();
+        let rebuilt = cache.cached(b"container", TranslationMode::default(), quad, |_| Ok(masked.clone())).unwrap();
         assert_eq!(rebuilt, masked);
         assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
         assert_eq!(cache.cached_dxil(quad), Some(masked.dxil));

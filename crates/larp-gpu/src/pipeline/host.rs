@@ -636,22 +636,31 @@ pub(crate) enum SrvTarget {
     Word(u8),
 }
 
-// The process host owns a single device. Check this once and bail out to
-// the existing lean pipeline before allocating bindings on an unknown tier.
-fn indexed_srv_device(device: &ID3D12Device) -> bool {
+/// Probe the actual device. Software preparation has a separate device and
+/// must neither prime the hardware result nor cause a hardware device to open.
+pub(crate) fn indexed_srv_device(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: The feature, type and byte size agree. The call is synchronous.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            std::mem::size_of_val(&options) as u32,
+        )
+    };
+    ok.is_ok() && options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3
+}
+
+/// The process hardware host owns one device, shared by all translation workers.
+pub(crate) fn indexed_srv_hardware() -> bool {
     static TIER3: OnceLock<bool> = OnceLock::new();
-    *TIER3.get_or_init(|| {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        // SAFETY: The feature, type and byte size agree. The call is synchronous.
-        let ok = unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS,
-                (&raw mut options).cast(),
-                std::mem::size_of_val(&options) as u32,
-            )
-        };
-        ok.is_ok() && options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3
-    })
+    *TIER3.get_or_init(|| host().is_some_and(|h| indexed_srv_device(&h.device)))
+}
+
+/// A valid table-based stage must not trigger a pipeline-wide retry just
+/// because this device lacks tier 3. Its sibling may be a replacement.
+pub(super) fn invalid_indexed_abi(shader: &larp_shader::emit::HostShader, tier3: impl FnOnce() -> bool) -> bool {
+    shader.indexed_srvs() && (shader.indexed_srv_inputs().is_none() || !tier3())
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -1114,26 +1123,30 @@ impl HostPipeline {
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean)?;
             if !original.replaced && !ms.container.is_empty() {
-                let linked = larp_shader::emit::link_mesh(
-                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean,
-                );
+                // A declined replacement leaves this stage unpromoted even
+                // when the rest of the pipeline uses the ordinary ABI.
+                let (mesh_bytes, pixel_bytes) = (dxils[0].as_deref()?, dxils[1].as_deref()?);
+                // The scope already sets promotion and device policy. No
+                // additional pipeline-wide override is needed in the emitter.
+                let linked = original.mode.scoped(|| {
+                    larp_shader::emit::link_mesh(&ms.container, mesh_bytes, pixel_bytes, false)
+                });
                 match linked {
                     Ok(None) => {}
-                    Ok(Some(mut linked)) => {
-                        let bytes = std::mem::take(&mut linked.dxil);
-                        if linked != original.host {
+                    Ok(Some(linked)) => {
+                        let Some(bytes) = original.matching_dxil(linked) else {
                             return refuse("linked mesh binding ABI changed", shaders);
-                        }
+                        };
                         dxils[0] = Some(bytes.into());
                         let (ps, _, masked) = stages[1];
                         let pixel = translation(ps, masked, fallback, lean)?;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean)
-                                .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
-                            let bytes = std::mem::take(&mut compact.dxil);
-                            if compact != pixel.host {
+                            let compact = pixel.mode.scoped(|| {
+                                larp_shader::emit::link_pixel(&ps.container, pixel.mode.quad, false)
+                            }).map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
+                            let Some(bytes) = pixel.matching_dxil(compact) else {
                                 return refuse("linked pixel binding ABI changed", shaders);
-                            }
+                            };
                             dxils[1] = Some(bytes.into());
                         }
                     }
@@ -1150,7 +1163,9 @@ impl HostPipeline {
         let host = host()?;
         for &(shader, _, masked) in &stages {
             let t = &translation(shader, masked, fallback, lean)?.host;
-            if t.indexed_srvs() && (t.indexed_srv_inputs().is_none() || !indexed_srv_device(&host.device)) {
+            // Device selection already suppressed conversion before cache
+            // lookup. Only invalid compiler output should reach this rescue.
+            if invalid_indexed_abi(t, indexed_srv_hardware) {
                 return if lean { None } else { Self::build(shaders, g, quad, fallback, true) };
             }
         }
@@ -2437,7 +2452,7 @@ fn root_signature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
@@ -2755,7 +2770,7 @@ mod tests {
     }
 
     /// Builds a minimal DXBC container holding the given `(fourcc, data)` parts.
-    fn dxbc_container(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+    pub(in crate::pipeline) fn dxbc_container(parts: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
         let header_len = 32 + 4 * parts.len();
         let mut offsets = Vec::with_capacity(parts.len());
         let mut body = Vec::new();
