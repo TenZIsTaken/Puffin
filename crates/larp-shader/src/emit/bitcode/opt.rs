@@ -67,6 +67,7 @@ mod guarded;
 pub(in crate::emit) mod mesh_early_counts;
 pub(in crate::emit) mod mesh_schedule;
 pub(in crate::emit) mod mesh_shared_prefix;
+pub(in crate::emit) mod repeat_fuse;
 mod metal_interpolation;
 mod packed;
 mod predicate;
@@ -2343,6 +2344,7 @@ impl Module {
                 table_forward::run(self);
                 mesh_schedule::run(self);
                 mesh_early_counts::run(self);
+                repeat_fuse::run(self);
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
