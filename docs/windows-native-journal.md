@@ -426,6 +426,30 @@ archived-driver-records01 failed the requested count. All 19 original PSOs, 29 i
 
 packet-preflight-01 accepted all 21 synthetic programs with the Windows SDK. The next device gate compares inline constants, separate CBVs and shared CBVs on seven payload widths. Require exact words in 336 strips, 112 intentional mutations and 56 rebinds before any timing experiment. This checks the shared shader ABI and address reuse separately from archived driver creation and the production resolver.
 
+### 03:31 UTC • joint ABI proven on fixtures, native decision
+
+draw-archive-05 isolated a skipped request after pixel signature compaction. Apply the explicit check after input compaction and compare against the actual linked bytes. draw-archive-06 accepted 9/9 pairs including the four linked ones with the same binding metadata. The [separate audit](../scripts/translation_draw_packet.py) validated all nine with zero refusals (linked-packet-01 SHA-256 ea106054326836d8ac7776de7459d55f99dbaec6172a0d69198733d309c272c0). packet-device-01 verified all 21,504 DWORDs, 112 mutations and 56 rebinds. record-gpu-02 encountered a concurrent new module before the file existed. record-gpu-03 passed 66 checks, two gated. archived-driver-records02 accepted all 17 joint CBV PSOs as well as the 19 original states, 29 indexed stages, no fallback and one grading twin. These are creation and controlled ABI checks only. Keep deployment gated. A source audit identifies contention for list scratch with required work. Isolate those records before promotion.
+
+A separate inventory found NOBC instead of LLVM bitcode in all 19,044 distinct archived shader containers and all 81 shader inputs to the heaviest stats01 programs. The first isolated Python command lacked its import path. seed-inventory-02 passed with the standalone import fix. See [the inventory](../scripts/translation_shader_inventory.py). Continue lowering native GFX10 inputs where original high-level programs are unavailable.
+
+The [synthetic native comparator](../scripts/native/draw-record) built with warnings as errors. In tests/native-record-01 the binary SHA-256 is b0fd410e25ad8ac48dcda3c973220f86c63289ccc848c5c059584903165bd9d1. CPU fixture seed 20261216 passed. Decision question: can combining constant setters, reducing root size or eliminating four raw SRV setters materially reduce draw submission? Compare 4,096 direct strips against a specialized native instanced implementation of the identical image with uniform work moved to vertices. Require all output bytes, guard pixels, actual primitive counts, one untimed GPU verification per arm followed only on success by one counterbalanced ten-order block on seed 26783812. Charge mapped publication time to CPU and report queue timestamps independently. This is synthetic VS+PS work. Use only to prioritize real mesh and material work. No launch or overall efficiency score.
+
+### 03:35 UTC • native alternative wider than setter consolidation
+
+All five offscreen paths produced exact pixels across the 512×512 target, including guards. Equality also passed every measured scene. Each untimed pipeline reported 16,384 VS invocations, 8,192 primitives and 147,456 PS invocations. The [independent reader](../scripts/translation_native_draw.py) regenerated the banks, all 96-byte input rows and full expected images, checked the commands, allocation sizes and ten balanced orders and accepted 50 measured samples and five warmups. tests/native-decision-01.json SHA-256 cec610aecb3894e7c8873079143a1f0358370325a1639cebd0b3eb109634fbdc.
+
+| Synthetic path for 4,096 strips | CPU µs median | Thread cycles median | GPU µs median | Command data allocation bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Split constants | 282.70 | 1,329,664 | 43.840 | 0 |
+| Combined constants | 270.75 | 1,273,606.5 | 40.496 | 0 |
+| Shared CBV | 229.95 | 1,081,979 | 25.296 | 1,048,576 |
+| CBV with four indexed raw sources | 124.90 | 589,424 | 15.184 | 1,048,576 |
+| Native instancing and material hoist | 88.05 | 325,321 | 8.160 | 393,216 |
+
+Keep all outliers. CPU times include mapped writes and recording through submission. They fluctuate sharply, including a 632.1 µs CBV observation. Indexed beat split on CPU in eight of ten matched scenes, and on thread cycles and GPU time in ten of ten. One small decision block. GPU times are short. This independent optimized native reference covers only that synthetic raster task. It excludes the translator, descriptor resolution and real scene changes, and combines two optimizations in its native arm. The allocation column excludes driver command memory and common buffers. Use the result to prioritize raw binding removal and lawful grouping over inline consolidation alone. Never extend these ratios to game performance.
+
+The separate 64 KiB record pages now have a 16 MiB overall ceiling, 4 MiB per recording and 4 MiB maximum idle. No shared scratch. record-gpu-04 passed 74 checks with two gated. record-static-01 passed 11. SDK validation in fixed-archive-01 accepted three unlinked MS+PS pairs using fixed row addresses in shared CBVs. Keep four mandatory relinks and both vertex pairs outside this variant. record-stale-01 verified 35 synthetic programs and rejected 14 programs reading the zero as data. Require the repeated-address gate to preserve all 229,376 DWORDs through fence-gated rewrites, PSO switches and intentional changes. A pass permits a driver creation check of the fixed form only. It cannot exclude temporal visual artifacts in real shaders.
+
 ## Priorities and next measurements
 
 1. Reduce marked GPU work and gaps on the expensive graphics path. Prioritize the mesh and pixel pairs, check real output and measure both GPU cost and CPU preparation under matched workloads. Confirm that less root traffic outweighs new device reads. Keep the [physical shader interface](windows-dense-user-data.md) available as fallback.
