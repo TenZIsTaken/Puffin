@@ -209,9 +209,9 @@ pub(crate) fn unchanged(snapshot: &Census) -> bool {
     ok == 1 && revision == snapshot.revision && count as usize == snapshot.pages.len()
 }
 
-/// Linearize a verified, cold-only removal. Caller still holds the
-/// exclusive store lock and all original owners. A claim after this
-/// point cancels attribution, without changing placement policy.
+/// Mark a verified, cold-only forecast. Caller holds the exclusive
+/// store lock and leaves all original owners intact. A claim after
+/// this point cancels attribution, without changing placement policy.
 pub(crate) fn watch(snapshot: &Census, page: &Page) -> bool {
     let Some(raw) = active() else { return false };
     // SAFETY: active is process-lifetime.

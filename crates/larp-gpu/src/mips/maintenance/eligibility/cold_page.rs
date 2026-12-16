@@ -1,7 +1,8 @@
-//! LARP_COLD_PAGE_RETIRE=1. Remove one completely idle named-cache page
-//! from Store, without relocating a resource or editing a descriptor.
-//! Any incomplete proof leaves the cache intact. No free-space credit
-//! before the allocator actually releases each Piece.
+//! LARP_COLD_PAGE_RETIRE=1 is a passive forecast only. Reconstructible
+//! provenance of today's complete image cannot promise tomorrow's reads,
+//! detiling, upload allocation or source content. In particular, the
+//! ordinary first 2D miss may publish a partial fallback. Never remove a
+//! Store entry or change what a hit returns on the strength of this proof.
 
 use super::*;
 
@@ -99,13 +100,16 @@ fn copied_tail(source: u32, new: (u32, u32), end: u32, pairs: &[(u32, u32)]) -> 
             .eq((new.1..end).map(|l| (l - source, l - new.0)))
 }
 
-// No Guest pointers, COM objects, strong/weak references or texture data.
-// A repeated open is an opportunity for a lost hit. A subsequent whole
-// reindex may come from a different or already outstanding change.
+// No guest pointers, COM objects, strong/weak references or texture data.
+// Track genuine hits on the precise keep epoch separately from demand
+// after ordinary removal. A subsequent whole reindex may come from a
+// different or already outstanding change.
 struct Ghost {
     key: [u32; 14],
     bytes: u64,
     frame: u64,
+    since: u64,
+    hit: bool,
     requested: bool,
     indexed: bool,
 }
@@ -118,8 +122,11 @@ impl Ghost {
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
-    dropped: u64,
+    forecast: u64,
     bytes: u64,
+    hits: u64,
+    hit_bytes: u64,
+    repeated_hits: u64,
     read_requests: u64,
     drop_requests: u64,
     requested_bytes: u64,
@@ -151,11 +158,35 @@ impl History {
         self.counts.expired += (was - self.ghosts.len()) as u64;
     }
 
+    pub(in crate::mips) fn hit(&mut self, name: Name, key: &[u32; 14], since: u64) {
+        let Some(g) = self.ghosts.get_mut(&name) else {
+            return;
+        };
+        if g.indexed
+            || g.requested
+            || g.key != *key
+            || g.since != since
+            || !g.active(crate::frame::current())
+        {
+            return;
+        }
+        // Store::find retains the epoch until the last user lets go.
+        // Only the first lookup consumed this particular kept entry.
+        if g.hit {
+            self.counts.repeated_hits += 1;
+        } else {
+            g.hit = true;
+            self.counts.hits += 1;
+            self.counts.hit_bytes += g.bytes;
+        }
+    }
+
     pub(in crate::mips) fn request(&mut self, name: Name, key: &[u32; 14], read: bool) {
         let Some(g) = self.ghosts.get_mut(&name) else {
             return;
         };
-        if g.indexed || g.requested || g.key != *key || !g.active(crate::frame::current()) {
+        if g.indexed || g.hit || g.requested || g.key != *key || !g.active(crate::frame::current())
+        {
             return;
         }
         g.requested = true;
@@ -172,6 +203,9 @@ impl History {
             return;
         }
         g.indexed = true;
+        if g.hit {
+            return;
+        }
         if g.key != *key {
             self.counts.unrelated += 1;
         } else if !g.requested {
@@ -206,6 +240,8 @@ struct Worker {
     previous: Vec<Owner>,
     current: Vec<Owner>,
     clock: Option<Clock>,
+    // At most one forecast per physical serial while it remains live.
+    watched: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -376,25 +412,21 @@ fn choose<'a>(
     best
 }
 
-// Validate the entire page under exclusive MIPS before touching either
-// index. The only mutable references obtained during validation are
-// uniqueness checks. Arc::get_mut rejects *all* strong and weak leases,
-// including a concurrent upgrade. With that proof and exclusive MIPS no
-// other party can obtain a fresh lease before the cache removal.
-fn release(
+// Validate the entire page under exclusive MIPS. The only mutable access
+// to any cache entry is a uniqueness check. Arc::get_mut rejects *all*
+// strong and weak leases including a concurrent upgrade. This identifies
+// a current opportunity, without authority to change a future lookup.
+fn forecast(
     store: &mut Store,
     page: &Page,
     owners: &[Owner],
     frame: u64,
-    released: &mut Vec<Stored>,
     inspect: impl Fn(&Hosted, u64, u64) -> Option<usize>,
     admit: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
     if owners.is_empty()
         || owners.len() != page.widths.len()
         || owners.len() > MAX_MEMBERS
-        || !released.is_empty()
-        || released.capacity() < owners.len()
         || store.tick == u64::MAX
         || store.kept_bytes < u64::from(page.used) * UNIT
     {
@@ -435,37 +467,33 @@ fn release(
         return Err("uncovered");
     }
     // The allocator's nonblocking watch validates the exact revision,
-    // page and spare under its lock. This is the decision instant. The
-    // store stays exclusive until all holds are detached. Concurrent new
-    // claims after it can only defeat disposal, never access a live range.
+    // page and spare under its lock. Log natural page outcomes from that
+    // instant. A further claim cancels the natural-disposal observation.
     if !admit() {
         return Err("final_guard");
     }
     for (&name, owner) in names.iter().zip(owners) {
-        // Unique ticks and matching entries proved above. No insertion,
-        // callback, reentrant access or resource drop between the checks
-        // and extraction. Both destinations have reserved their space.
-        let s = store.by_name.remove(&name).expect("validated kept owner");
-        store.kept.remove(&owner.since);
+        // No removal, extra reference or change to either cache index.
+        let s = &store.by_name[&name];
         history.ghosts.insert(
             name,
             Ghost {
                 key: s.key,
                 bytes: s.bytes,
                 frame,
+                since: owner.since,
+                hit: false,
                 requested: false,
                 indexed: false,
             },
         );
-        released.push(s);
     }
-    store.kept_bytes -= bytes;
-    history.counts.dropped += owners.len() as u64;
+    history.counts.forecast += owners.len() as u64;
     history.counts.bytes += bytes;
     Ok(())
 }
 
-fn commit(
+fn watch_page(
     census: &Census,
     page: &Page,
     owners: &[Owner],
@@ -477,10 +505,6 @@ fn commit(
     } else {
         None
     };
-    let mut released = Vec::new();
-    released
-        .try_reserve_exact(owners.len())
-        .map_err(|_| "scratch")?;
     {
         let mut guard = MIPS.try_write().map_err(|_| "write_busy")?;
         let start = Instant::now();
@@ -491,29 +515,14 @@ fn commit(
         if needs_history {
             m.store.cold_pages = history;
         }
-        release(
-            &mut m.store,
-            page,
-            owners,
-            clock.frame,
-            &mut released,
-            actual,
-            || {
-                start.elapsed() < WRITE_LIMIT
-                    && crate::frame::current() == clock.frame
-                    && crate::host::started() != u64::MAX
-                    && crate::host::finished() != u64::MAX
-                    && survey::watch(census, page)
-            },
-        )?;
-        sync_kept_bytes(m);
+        forecast(&mut m.store, page, owners, clock.frame, actual, || {
+            start.elapsed() < WRITE_LIMIT
+                && crate::frame::current() == clock.frame
+                && crate::host::started() != u64::MAX
+                && crate::host::finished() != u64::MAX
+                && survey::watch(census, page)
+        })?;
     }
-    // Account cache removals, never pressure drops or Store::going
-    // credit. Hosted::drop uses host::retire and preserves any outstanding
-    // COM/queue holds. The allocator observes actual Piece destruction.
-    add(DROPPED, released.len() as u64);
-    add(DROPPED_BYTES, u64::from(page.used) * UNIT);
-    drop(released);
     Ok(())
 }
 
@@ -528,6 +537,10 @@ fn attempt(worker: &mut Worker, frame: u64) -> Result<&'static str, &'static str
     }
     let mut rows = Vec::new();
     let (tick, needs_history) = collect(&mut worker.filter, &census, frame, &mut rows)?;
+    worker
+        .watched
+        .retain(|id| census.pages.binary_search_by_key(id, |p| p.serial).is_ok());
+    rows.retain(|r| worker.watched.binary_search(&r.owner.serial).is_err());
     let clock = Clock {
         frame,
         started: crate::host::started(),
@@ -546,14 +559,17 @@ fn attempt(worker: &mut Worker, frame: u64) -> Result<&'static str, &'static str
     let status = if let Some(page) = page
         && worker.clock.is_some_and(|old| old.covers(clock, finished))
     {
-        commit(
+        worker.watched.try_reserve(1).map_err(|_| "scratch")?;
+        watch_page(
             &census,
             page,
             on_page(&worker.current, page.serial),
             clock,
             needs_history,
         )?;
-        "retired"
+        let at = worker.watched.partition_point(|&id| id < page.serial);
+        worker.watched.insert(at, page.serial);
+        "forecast"
     } else {
         "observed"
     };
@@ -601,8 +617,11 @@ fn report(frame: u64, result: &'static str, owners: usize) {
         spared_bytes,
         disposed,
         disposed_bytes,
-        dropped = c.dropped,
-        bytes = c.bytes,
+        forecast_members = c.forecast,
+        forecast_bytes = c.bytes,
+        hits = c.hits,
+        hit_bytes = c.hit_bytes,
+        repeated_hits = c.repeated_hits,
         read_requests = c.read_requests,
         drop_requests = c.drop_requests,
         requested_bytes = c.requested_bytes,
@@ -611,7 +630,7 @@ fn report(frame: u64, result: &'static str, owners: usize) {
         already_open = c.already_open,
         unrelated = c.unrelated,
         expired = c.expired,
-        "cold page retirement"
+        "cold page forecast (passive)"
     );
 }
 

@@ -2617,6 +2617,10 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(history) = &mut self.cold_pages {
+            history.hit(name, key, s.since);
+        }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);

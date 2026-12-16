@@ -176,7 +176,7 @@ fn consecutive_clock_rejects_unfinished_work_reversal_loss_or_expiry() {
 
 // These inert Hosted identities have no device. Only the two boundaries
 // (actual placed resource inspection and the allocator watch) are supplied.
-// The real Store, uniqueness proof, removal and history code run unchanged.
+// The real Store, uniqueness proof, lookup and history code run unchanged.
 fn kept() -> Store {
     let mut s = Store::default();
     for (name, owner) in [A, B].into_iter().zip(pair()) {
@@ -198,18 +198,8 @@ fn mock(h: &Hosted, heap: u64, _: u64) -> Option<usize> {
     (h.heap() == heap).then_some(std::ptr::from_ref(h) as usize)
 }
 
-fn perform(s: &mut Store, admit: bool) -> Result<Vec<Stored>, &'static str> {
-    let mut released = Vec::with_capacity(2);
-    release(
-        s,
-        &page(),
-        &pair(),
-        crate::frame::current(),
-        &mut released,
-        mock,
-        || admit,
-    )?;
-    Ok(released)
+fn perform(s: &mut Store, admit: bool) -> Result<(), &'static str> {
+    forecast(s, &page(), &pair(), crate::frame::current(), mock, || admit)
 }
 
 fn intact(s: &Store) {
@@ -233,18 +223,48 @@ fn final_lease_check_catches_new_strong_or_weak_holds_on_last_owner() {
     drop(weak);
     assert_eq!(perform(&mut s, false).err(), Some("final_guard"));
     intact(&s);
-    let held = perform(&mut s, true).unwrap();
-    assert!(s.by_name.is_empty() && s.kept.is_empty() && s.going.is_empty());
-    assert_eq!(s.kept_bytes, 0);
-    assert_eq!(held.len(), 2);
-    let weak = Arc::downgrade(&held[0].hosted);
-    assert!(weak.upgrade().is_some());
-    drop(held);
-    assert!(weak.upgrade().is_none());
+    perform(&mut s, true).unwrap();
+    assert_eq!(s.cold_pages.as_ref().unwrap().ghosts.len(), 2);
+    assert_eq!(s.by_name.len(), 2);
+    assert_eq!(s.kept.len(), 2);
+    assert_eq!(s.kept_bytes, 6 * UNIT);
+    assert!(s.going.is_empty());
 }
 
 #[test]
-fn replacement_after_observation_or_stale_index_never_drops_a_prefix() {
+fn admitted_forecast_preserves_actual_store_hits_and_no_extra_holds() {
+    let mut s = kept();
+    let original = Arc::as_ptr(&s.by_name[&A].hosted);
+    let before = (s.insertions, s.tick);
+    perform(&mut s, true).unwrap();
+    assert_eq!(before, (s.insertions, s.tick));
+    for (name, owner) in [A, B].into_iter().zip(pair()) {
+        assert_eq!(s.kept.get(&owner.since), Some(&name));
+        let entry = &s.by_name[&name];
+        assert_eq!(entry.users, 0);
+        assert_eq!(Arc::strong_count(&entry.hosted), 1);
+        assert_eq!(Arc::weak_count(&entry.hosted), 0);
+    }
+    let h = s.cold_pages.as_mut().unwrap();
+    h.hit(A, &KEY, 82);
+    h.hit(A, &[0; 14], 83);
+    assert_eq!(h.counts.hits, 0);
+    for _ in 0..2 {
+        let (found, _) = s.find(A, &KEY, 0).unwrap();
+        assert_eq!(Arc::as_ptr(&found), original);
+    }
+    assert_eq!(s.by_name[&A].users, 2);
+    assert_eq!(s.kept_bytes, 2 * UNIT);
+    let h = s.cold_pages.as_mut().unwrap();
+    h.request(A, &KEY, true);
+    h.indexed(A, &KEY);
+    let c = h.counts;
+    assert_eq!((c.hits, c.hit_bytes, c.repeated_hits), (1, 4 * UNIT, 1));
+    assert_eq!((c.read_requests, c.rebuilt, c.already_open), (0, 0, 0));
+}
+
+#[test]
+fn replacement_after_observation_or_stale_index_never_watches_a_prefix() {
     let mutations: [fn(&mut Stored); 6] = [
         |e| e.since += 1,
         |e| e.bytes += UNIT,
@@ -264,30 +284,16 @@ fn replacement_after_observation_or_stale_index_never_drops_a_prefix() {
     assert!(perform(&mut s, true).is_err());
     intact(&s);
     let mut s = kept();
-    let mut out = Vec::with_capacity(2);
-    assert!(release(&mut s, &page(), &pair(), 0, &mut out, actual, || true).is_err());
-    assert!(out.is_empty());
+    assert!(forecast(&mut s, &page(), &pair(), 0, actual, || true).is_err());
     intact(&s);
-    assert!(
-        release(
-            &mut s,
-            &page(),
-            &pair(),
-            0,
-            &mut out,
-            |_, _, _| Some(42),
-            || true
-        )
-        .is_err()
-    );
-    assert!(out.is_empty());
+    assert!(forecast(&mut s, &page(), &pair(), 0, |_, _, _| Some(42), || true).is_err());
     intact(&s);
 }
 
 #[test]
 fn history_attributes_only_first_exact_request_and_following_whole_reindex() {
     let mut s = kept();
-    drop(perform(&mut s, true).unwrap());
+    perform(&mut s, true).unwrap();
     let h = s.cold_pages.as_mut().unwrap();
     let mut wrong = KEY;
     wrong[4] += 1;
@@ -300,7 +306,7 @@ fn history_attributes_only_first_exact_request_and_following_whole_reindex() {
     h.indexed(B, &KEY);
     h.request(B, &KEY, true);
     let c = h.counts;
-    assert_eq!((c.dropped, c.bytes), (2, 6 * UNIT));
+    assert_eq!((c.forecast, c.bytes), (2, 6 * UNIT));
     assert_eq!(
         (c.read_requests, c.drop_requests, c.requested_bytes),
         (0, 1, 4 * UNIT)
@@ -317,9 +323,9 @@ fn history_attributes_only_first_exact_request_and_following_whole_reindex() {
 }
 
 #[test]
-fn no_repeated_eviction_of_a_recently_rebuilt_name_or_unbounded_history() {
+fn no_repeated_forecast_of_a_recently_rebuilt_name_or_unbounded_history() {
     let mut old = kept();
-    drop(perform(&mut old, true).unwrap());
+    perform(&mut old, true).unwrap();
     let mut s = kept();
     s.cold_pages = old.cold_pages.take();
     assert_eq!(perform(&mut s, true).err(), Some("changed"));
@@ -337,6 +343,8 @@ fn no_repeated_eviction_of_a_recently_rebuilt_name_or_unbounded_history() {
                 frame,
                 key: KEY,
                 bytes: UNIT,
+                since: 1,
+                hit: false,
                 requested: false,
                 indexed: false,
             },

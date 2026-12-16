@@ -721,7 +721,7 @@ extern "C" UINT32 larp_d3d12ma_water_survey(
     return result == S_OK ? 1u : 0u;
 }
 
-// Cold-only retirement. Rust owns MIPS exclusively at admission. This
+// Passive cold-page forecast. Rust owns MIPS exclusively at admission. This
 // single try_lock is the final closure check, never a wait for a producer.
 // No callbacks, allocation, device calls or releases under this lock.
 // Serial 0 reads counters only, outside MIPS. Never reserve or move a slot.
