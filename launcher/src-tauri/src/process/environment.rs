@@ -148,6 +148,12 @@ const OPTIMIZED_ONLY_ENV: &[&str] = &[
     "LARP_PSO_RESIDENCY",
     "LARP_LAZY_DRAWN_REPLAY",
     "LARP_THIN_PACKED",
+    "LARP_PSO_EARLY",
+    "LARP_PSO_ADAPTIVE",
+    "LARP_PSO_LEAD",
+    "LARP_PSO_MASK_PRELOAD",
+    "LARP_PSO_COMPANIONS",
+    "LARP_THIN_BALANCE",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch

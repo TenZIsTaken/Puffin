@@ -551,12 +551,18 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
 fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
     use config::EngineBuild::{Optimized, Original};
 
-    const FLAGS: [&str; 5] = [
+    const FLAGS: [&str; 11] = [
         "LARP_PSO_LOOKAHEAD",
         "LARP_PSO_BACKGROUND",
         "LARP_PSO_RESIDENCY",
         "LARP_LAZY_DRAWN_REPLAY",
         "LARP_THIN_PACKED",
+        "LARP_PSO_EARLY",
+        "LARP_PSO_ADAPTIVE",
+        "LARP_PSO_LEAD",
+        "LARP_PSO_MASK_PRELOAD",
+        "LARP_PSO_COMPANIONS",
+        "LARP_THIN_BALANCE",
     ];
     isolated(
         |child, _| {
