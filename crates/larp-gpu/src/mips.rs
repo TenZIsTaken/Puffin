@@ -484,6 +484,8 @@ const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
 
+mod idle_read;
+
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
 fn class_of(len: usize) -> Option<(usize, usize)> {
@@ -501,19 +503,26 @@ struct Pool {
     tick: u64,
     pressure: u8,
     released: u64,
+    demand: Option<Box<idle_read::Demand>>,
 }
 
 impl Pool {
     fn new(limit: usize) -> Pool {
         Pool {
             free: [const { VecDeque::new() }; POOL_CLASSES],
-            bytes: 0, limit, tick: 0, pressure: 0, released: 0,
+            bytes: 0, limit, tick: 0, pressure: 0, released: 0, demand: None,
         }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let (at, _) = self.free.get_mut(class)?.pop_back()?;
+        let block = self.free.get_mut(class)?.pop_back();
+        // A miss checks out a fresh allocation of the same class. Its
+        // last owner returns through give, just like a cache hit.
+        if let Some(demand) = &mut self.demand {
+            demand.acquire(class, block.is_none());
+        }
+        let (at, _) = block?;
         self.bytes -= cap;
         Some(at)
     }
@@ -521,6 +530,9 @@ impl Pool {
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when it would exceed the idle capacity.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if let Some(demand) = &mut self.demand {
+            demand.release(class);
+        }
         if self.bytes + cap > self.limit {
             return false;
         }
@@ -542,13 +554,31 @@ impl Pool {
         let mut cold = SmallVec::new();
         self.tick = self.tick.saturating_add(1);
         self.pressure = if limited { self.pressure.saturating_add(1) } else { 0 };
-        if self.pressure < 3 {
+        if let Some(demand) = &mut self.demand {
+            demand.advance(self.tick);
+        }
+        let pressure = self.pressure >= 3;
+        // Preserve the original three-tick pressure trigger and its
+        // independent emergency policy, including the two grace ticks.
+        if !pressure && (limited || self.demand.is_none() || self.bytes <= idle_read::FLOOR) {
             return cold;
         }
         let mut bytes = 0;
         for (class, free) in self.free.iter_mut().enumerate().rev() {
             let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
-            while free.len() > 1 && self.tick - free[0].1 >= 10 {
+            let (keep, age) = if pressure {
+                (1, 10)
+            } else {
+                (self.demand.as_ref().unwrap().keep(class), idle_read::IDLE)
+            };
+            while free.len() > keep && self.tick - free[0].1 >= age {
+                if !pressure {
+                    // Leave very large deallocations to the pressure path.
+                    if bytes + cap > 4 << 20 || self.bytes - cap < idle_read::FLOOR {
+                        break;
+                    }
+                    self.demand.as_mut().unwrap().trimmed(class, cap);
+                }
                 let (at, _) = free.pop_front().unwrap();
                 cold.push((at, cap));
                 self.bytes -= cap;
@@ -570,7 +600,14 @@ static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| {
     let limit = std::env::var("LARP_MIPS_READ_POOL_MB").ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .map_or(POOL_BYTES, |mb| mb.min(POOL_BYTES >> 20) << 20);
-    Mutex::new(Pool::new(limit))
+    let mut pool = Pool::new(limit);
+    if cfg!(windows) && limit > idle_read::FLOOR
+        && std::env::var_os("LARP_IDLE_READ_TRIM").is_some_and(|v| v == "1")
+        && !crate::host::on_wine()
+    {
+        pool.demand = Some(Box::default());
+    }
+    Mutex::new(pool)
 });
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
@@ -579,7 +616,13 @@ static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64, u64)> {
     let pool = POOL.try_lock().ok()?;
-    Some((pool.bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed), pool.released))
+    let usage = (pool.bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed), pool.released);
+    let stats = pool.demand.as_ref().map(|d| (pool.tick, d.stats()));
+    drop(pool);
+    if let Some((ticks, (trimmed_bytes, protected_classes))) = stats {
+        tracing::info!(ticks, trimmed_bytes, protected_classes, "mip read pool idle trimming");
+    }
+    Some(usage)
 }
 
 /// Use the same headroom test as pipeline compilation. Never block a
