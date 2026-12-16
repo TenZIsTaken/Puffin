@@ -17,9 +17,12 @@
 #include <string_view>
 #include "oracle.hpp"
 #include "fragments.hpp"
+#if defined(GRID_ORDERED) && !defined(GRID_GROUPED)
+#error GRID_ORDERED requires GRID_GROUPED
+#endif
 #ifdef GRID_GROUPED
 #ifdef GRID_ATTRIBUTES
-#error GRID_GROUPED requires the additive coverage PS
+#error GRID_GROUPED cannot be combined with GRID_ATTRIBUTES
 #endif
 #include "grouped.hpp"
 using GridInput = grid::GroupCase;
@@ -31,6 +34,9 @@ constexpr grid::U rootWords = 8;
 #ifdef GRID_ATTRIBUTES
 #include "attribute0.hpp"
 #include "attribute1.hpp"
+#elif defined(GRID_ORDERED)
+#include "ordered.hpp"
+#include "ordered_pixel.hpp"
 #else
 #include "count.hpp"
 #endif
@@ -39,7 +45,15 @@ using namespace grid;
 using Microsoft::WRL::ComPtr;
 using Resource = ComPtr<ID3D12Resource>;
 using Stats = D3D12_QUERY_DATA_PIPELINE_STATISTICS1;
-constexpr U statsBase = arms * bytes;
+#ifdef GRID_ORDERED
+constexpr U channels = 4;
+constexpr auto outputFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
+#else
+constexpr U channels = 1;
+constexpr auto outputFormat = DXGI_FORMAT_R32_FLOAT;
+#endif
+constexpr U outputBytes = channels * bytes, outputWords = channels * pixels;
+constexpr U statsBase = arms * outputBytes;
 #ifdef GRID_ATTRIBUTES
 constexpr bool attributes = true;
 constexpr const char* digests[] = {
@@ -60,7 +74,11 @@ constexpr const char* digests[] = {
 #endif
 };
 static const D3D12_SHADER_BYTECODE probes[] = {
+#ifdef GRID_ORDERED
+    {ordered_pixel, sizeof(ordered_pixel)}, {ordered_pixel, sizeof(ordered_pixel)}
+#else
     {count_pixel, sizeof(count_pixel)}, {count_pixel, sizeof(count_pixel)}
+#endif
 };
 #endif
 constexpr const char* packDigest = "9a36eee03458daaf94108b4cd50de8c69be9245b533aad2fba4d3fd22cd20aea";
@@ -177,7 +195,7 @@ class Device {
         D3D12_FEATURE_DATA_D3D12_OPTIONS12 culled{};
         D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_6};
         D3D12_FEATURE_DATA_ROOT_SIGNATURE sig{D3D_ROOT_SIGNATURE_VERSION_1_1};
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT format{DXGI_FORMAT_R32_FLOAT};
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT format{outputFormat};
         feature(D3D12_FEATURE_D3D12_OPTIONS, opts);
         feature(D3D12_FEATURE_D3D12_OPTIONS1, wave);
         feature(D3D12_FEATURE_D3D12_OPTIONS7, mesh);
@@ -196,7 +214,7 @@ class Device {
         require(culled.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == D3D12_TRI_STATE_TRUE,
                 "primitive statistics must include culled primitives");
         require((format.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) &&
-                (format.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE), "R32_FLOAT additive target");
+                (format.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE), "blendable float target");
     }
 
     void signature() {
@@ -237,6 +255,11 @@ class Device {
         dest.BlendOp = dest.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         dest.LogicOp = D3D12_LOGIC_OP_NOOP;
         dest.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+#ifdef GRID_ORDERED
+        // RGB = source + dest * 0.5. Alpha remains additive and counts hits.
+        dest.DestBlend = D3D12_BLEND_BLEND_FACTOR;
+        dest.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+#endif
         D3D12_RASTERIZER_DESC raster{};
         raster.FillMode = D3D12_FILL_MODE_SOLID;
         raster.CullMode = D3D12_CULL_MODE_NONE;
@@ -247,7 +270,7 @@ class Device {
                                            D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
         D3D12_RT_FORMAT_ARRAY formats{};
         formats.NumRenderTargets = 1;
-        formats.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        formats.RTFormats[0] = outputFormat;
         Pipeline stream{
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get()},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, {ms.data(), ms.size()}},
@@ -380,8 +403,8 @@ class Device {
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.pResource = readback.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Offset = UINT64(arm) * bytes;
-        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, side, side, 1, pitch};
+        dst.PlacedFootprint.Offset = UINT64(arm) * outputBytes;
+        dst.PlacedFootprint.Footprint = {outputFormat, side, side, 1, pitch * channels};
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
@@ -423,7 +446,7 @@ class Device {
         const D3D12_RANGE span{0, statsBase + sizeof(Stats) * arms}, empty{};
         void* map = nullptr;
         ok(readback->Map(0, &span, &map), "readback map");
-        Words results(arms * pixels);
+        Words results(arms * outputWords);
         std::array<Stats, arms> measured{};
         std::memcpy(results.data(), map, statsBase);
         std::memcpy(measured.data(), static_cast<const unsigned char*>(map) + statsBase, sizeof(measured));
@@ -437,15 +460,22 @@ class Device {
             require(countsNow.MSInvocations == launched * 128 &&
                     countsNow.MSPrimitives == sample.triangles && countsNow.PSInvocations > 0,
                     "unexpected pipeline statistics");
-            for (U i = 0; i < pixels; ++i) {
-                const U actual = results[arm * pixels + i];
+            require(sample.expected.size() == outputWords, "wrong CPU plane extent");
+            for (U i = 0; i < outputWords; ++i) {
+                const U actual = results[arm * outputWords + i];
                 if (actual != sample.expected[i]) {
-                    std::cerr << "case=" << sample.index << " arm=" << arm << " x=" << i % side
-                              << " y=" << i / side << " expected=" << std::bit_cast<float>(sample.expected[i])
+                    std::cerr << "case=" << sample.index << " arm=" << arm << " x=" << (i / channels) % side
+                              << " y=" << i / channels / side << " channel=" << i % channels
+                              << " expected=" << std::bit_cast<float>(sample.expected[i])
                               << " actual=" << std::bit_cast<float>(actual) << "\n";
                     throw std::runtime_error("additive coverage mismatch");
                 }
             }
+#ifdef GRID_ORDERED
+            const auto* plane = reinterpret_cast<const unsigned char*>(results.data() + arm * outputWords);
+            std::cout << "ordered_readback=" << sample.index << " arm=" << arm
+                      << " image=" << sha(plane, outputBytes) << '\n';
+#endif
         }
     }
 
@@ -470,7 +500,7 @@ public:
         hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         ok(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)), "RTV heap");
         target = create(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, side, side,
-            DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            outputFormat, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         device->CreateRenderTargetView(target.Get(), nullptr, rtvs->GetCPUDescriptorHandleForHeapStart());
         readback = create(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DIMENSION_BUFFER,
             statsBase + arms * sizeof(Stats), 1, DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -507,6 +537,10 @@ public:
         const D3D12_RECT scissor{0, 0, LONG(side), LONG(side)};
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &scissor);
+#ifdef GRID_ORDERED
+        const float factors[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+        list->OMSetBlendFactor(factors);
+#endif
         for (U arm = 0; arm < arms; ++arm) record(arm ^ (sample.index & 1), sample);
         list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
                                0, arms, readback.Get(), statsBase);
@@ -545,15 +579,26 @@ int wmain(int argc, wchar_t** argv) try {
         std::cout << "pixel_sha256=" << sha(static_cast<const unsigned char*>(probe.pShaderBytecode),
             ULONG(probe.BytecodeLength)) << "\n";
 #ifdef GRID_GROUPED
+#ifdef GRID_ORDERED
+    const auto trials = orderedCases(samples, sha);
+#else
     const auto trials = groupedCases(samples, sha);
+#endif
     if (gpu) {
         Device runner(modules);
         for (const auto& sample : trials) runner.run(sample);
     }
+#ifdef GRID_ORDERED
+    std::cout << "pass ordered mode=" << (gpu ? "device" : "cpu") << " cases=" << trials.size()
+              << " groups_per_arm=152 triangles_per_arm=223 nondegenerate_per_arm=169"
+              << " gpu_arms=" << (gpu ? arms : 0) << " words_checked="
+              << (gpu ? arms * trials.size() * outputWords : 0) << "\n";
+#else
     std::cout << "pass grouped mode=" << (gpu ? "device" : "cpu") << " cases=" << trials.size()
               << " groups_per_arm=672 triangles_per_arm=43587 nondegenerate_per_arm=43533"
               << " gpu_arms=" << (gpu ? arms : 0) << " pixels_checked="
               << (gpu ? arms * trials.size() * pixels : 0) << "\n";
+#endif
 #else
     if (gpu) {
         Device runner(modules);
