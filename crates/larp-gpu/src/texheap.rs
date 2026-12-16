@@ -12,6 +12,9 @@
 //! built by `build.rs`). The shim keeps separate pools by size and use,
 //! and takes a piece back when the host destroys the texture placed in it
 //! (the piece is the texture's private data).
+//! With `LARP_STREAM_UNIFIED=high_water` on the 128 MiB policy, eligible
+//! non-target 64 KiB pieces use explicitly sized heaps. The same final
+//! release returns each range. Fixed classes remain the fallback.
 //!
 //! Whether a heap may be made for a texture is the budget's word
 //! (`crate::cardmem::may_grow`): while the card's use with one more heap is
@@ -43,6 +46,8 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 mod trace;
+#[cfg(test)]
+mod high_water_test;
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
@@ -80,6 +85,7 @@ const NARROW_SEARCH: u32 = 2;
 const SHARED_TEXTURES: u32 = 4;
 const SHARED_LARGE: u32 = 8;
 const SEPARATE_XL: u32 = 16;
+const HIGH_WATER: u32 = 32;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -100,6 +106,7 @@ fn allocator_flags() -> u32 {
             Ok("1") => SHARED_TEXTURES,
             Ok("large") => SHARED_LARGE,
             Ok("separate64") => SEPARATE_XL,
+            Ok("high_water") => HIGH_WATER,
             _ => 0,
         }
     } else {
@@ -146,6 +153,7 @@ struct Allocator {
     raw: *mut c_void,
     block: u64,
     separate_xl: bool,
+    high_water: bool,
 }
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
@@ -182,7 +190,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     if flags & SEPARATE_XL != 0 {
                         tracing::info!(active = separate_xl, block, "streamed textures separate 64 MiB XL blocks");
                     }
-                    Ok(Allocator { raw: allocator, block, separate_xl })
+                    let high_water = flags & HIGH_WATER != 0 && block == BLOCK_STREAMING;
+                    if flags & HIGH_WATER != 0 {
+                        tracing::info!(active = high_water, block, "streamed textures high water heaps");
+                    }
+                    Ok(Allocator { raw: allocator, block, separate_xl, high_water })
                 })()
             };
             match made {

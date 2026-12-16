@@ -210,3 +210,22 @@ The physical replay retained all 726 checkpoints. The table includes actual fixe
 | Combined | 1818.875 | 1365.348 | 1587 | 79 | 42 |
 
 tests/cohorts-01/result-01.json SHA-256 d9c67bb56326d792a4b120df586c584d51c82487d9d802124750df6e603fdd0c. Combined reduced reserved bytes versus shared standard at 600 checkpoints and tied at 126. It used 137.15 MiB less on average but saved only 5.125 MiB at peak. High water came within 0.125 MiB of that peak with seven fewer eligible creations. At high water, twelve 5 MiB resources and another 3 MiB can cost 66 MiB across 13 heaps when one 64 MiB heap suffices. Keep this adverse case. Time to create heaps, residency costs, whole-process memory and frame tails on the hardware remain unknown. Carry the frozen policies forward to an independent trace before considering an allocator change.
+
+## Explicit pages on Windows
+
+The frozen held-out input from Discovery03 yielded peak, time-weighted mean and final reservations of 2,034.375, 1,386.713 and 1,627.938 MiB for high water, versus 2,080, 1,699.486 and 2,048 MiB for shared standard. There were 109 eligible page creations versus 27 for fixed explicit pages. The experiment remained smaller at 596 checkpoints and tied at 134. The input covers an excluded diagnostic. These are offline placement results only.
+
+Set `LARP_STREAM_UNIFIED=high_water` on native Windows with the 128 MiB streaming policy to try [the implementation](../crates/larp-gpu/d3d12ma/water.hpp). Ordinary single-sample, non-target textures with 64 KiB alignment and up to 16 MiB qualify. Fill gaps first. Below 1 GiB of live eligible allocations, grow by 64 MiB. At or above it, choose as many complete pieces as fit in 8 MiB, or one larger piece. Keep at most one empty page. The final COM reference owns each occupied range. At most 256 published pages and 4 GiB of explicit page capacity can coexist. Fixed pools and dedicated placements are outside that cap. The allocator retains mandatory growth and fixed fallback. The existing budget probe uses the conservative fixed block size.
+
+A growth mutex protects the miss path. Occupancy can change while the driver creates a heap. Trace operations 10 and 11 in PFSTRM03 publish and disown pages under the occupancy lock. These events bound published ownership. They cannot establish on-device residency or the exact occupancy at the earlier decision. Trace class 6 denotes an explicit page placement and bit 63 tags page identifiers. Existing fixed classes keep their numbering and the fixed-layout replay refuses this new format. Use [the stream reader](../scripts/translation_stream_replay.py) to validate actual physical intervals, reference lifetimes and checkpoints. The native WARP unit test emits a trace with two synthetic bookends. Use event peak for that test. Its times do not represent allocator latency.
+
+With an isolated SDK shell and the private lab, use a fresh output path. The ignored test reserves over 1 GiB through the software device and never dispatches a game command.
+
+```powershell
+$env:LARP_TEST_WATER_TRACE = "$HOME\PuffinLab\tests\water-repro.bin"
+cargo test --locked -p larp-gpu --lib --features replay -- texheap::high_water_test::high_water_tracks_reservations_until_the_last_com_reference --ignored --exact --nocapture --test-threads=1
+if ($LASTEXITCODE) { throw "WARP failed" }
+python -IB scripts/translation_stream_replay.py $env:LARP_TEST_WATER_TRACE
+```
+
+Compaction checks the available contiguous gaps on eligible fuller pages. A destination must be both denser and hold strictly more absolute live bytes. Count a destination's holes only once. The priority hint uses a conservative fit test. Actual relocations recheck under lock. The validation in water-test-04 also requires zero hints for the blocked layout, one precise 2 MiB move after final release and no hint after reuse. Physical GPU residency, driver stalls, memory pressure, maintained detail and frame tails remain open.

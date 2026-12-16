@@ -39,7 +39,7 @@ def workload(path):
             data.extend(ROW.pack(8, marks, us, b))
             end = len(data)
 
-    capture, digest = stream.load(path, observe=collect)
+    capture, digest = stream.load(path, observe=collect, allow_high_water=False)
     require(marks == len(capture.samples) and marks >= 2, "missing checkpoints")
     require(capture.samples[0][0] < capture.samples[-1][0], "zero duration")
     require(capture.samples[-1][8] == 0, "relocations require constrained placement")

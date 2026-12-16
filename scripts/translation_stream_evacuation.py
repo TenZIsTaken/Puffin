@@ -70,7 +70,7 @@ def read(path):
         elif op == 8 and key == 5:
             marks.append(serial)
 
-    capture, digest = stream.load(path, observe=observe)
+    capture, digest = stream.load(path, observe=observe, allow_high_water=False)
     final = capture.samples[-1]
     require(capture.samples[0][0] < final[0] and marks[-1] == capture.last_check, "bad interval")
     require(not final[8] and not final[7][4] and not final[7][7],

@@ -33,6 +33,7 @@
 // or for those that answer nothing, the empty answer. (LarpCity PR #5691.)
 #include "D3D12MemAlloc.h"
 #include "stream_trace.h"
+#include "water.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +84,7 @@ static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
 static const UINT32 LARP_D3D12MA_SHARED_TEXTURES = 4;
 static const UINT32 LARP_D3D12MA_SHARED_LARGE = 8;
 static const UINT32 LARP_D3D12MA_SEPARATE_XL = 16;
+static const UINT32 LARP_D3D12MA_HIGH_WATER = 32;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -146,7 +148,10 @@ struct Heaps {
     std::unordered_map<ID3D12Heap*, Held> taken;
     // Under lock, including equal-size replacements and actual destruction
     // after GPU retirement. Rejected trial placements never become pieces.
-    UINT64 revision[5] = {};
+    UINT64 revision[6] = {};
+    // The optional explicit owner has no D3D12MA allocation underneath
+    // it. Its capacity and occupancy are added to every budget exactly once.
+    water::Arena water_pages;
     std::atomic<UINT64> sparse_scan{0};
     StreamEvent trace = nullptr;
     UINT32 trace_epoch = 0;
@@ -170,6 +175,15 @@ extern "C" HRESULT larp_d3d12ma_trace_stats(Heaps* heaps, UINT64* pairs) noexcep
         heaps->allocator->GetBudget(&own, nullptr);
         pairs[10] = own.Stats.BlockBytes;
         pairs[11] = own.Stats.AllocationBytes;
+        if (heaps->water_pages.active) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            // PFSTRM03 folds explicit heaps into the physical pool 0
+            // census. The requests and page events have their own IDs.
+            pairs[0] += heaps->water_pages.capacity;
+            pairs[1] += heaps->water_pages.live;
+            pairs[10] += heaps->water_pages.capacity;
+            pairs[11] += heaps->water_pages.live;
+        }
         return S_OK;
     });
 }
@@ -229,15 +243,36 @@ static UINT64 block_for_pool(UINT64 block, int pool) {
 struct Piece final : IUnknown {
     std::atomic<ULONG> refs{1};
     Heaps* heaps;
-    D3D12MA::Allocation* allocation;
+    union {
+        D3D12MA::Allocation* allocation;
+        water::Page* page;
+    };
     ID3D12Heap* heap;
     UINT64 size;
     // The pool it is of; -1: a heap of its own.
-    int pool;
+    INT16 pool;
+    UINT16 first = 0; // Explicit heap only, in 64 KiB units.
     UINT32 trace_id;
 
+    explicit Piece(Heaps* h) noexcept
+        : heaps(h), page(nullptr), heap(nullptr), size(0), pool(water::pool), trace_id(0) {}
+
+    void attach(water::Page* p, UINT at, UINT64 bytes, StreamAttempt& attempt) noexcept {
+        page = p;
+        heap = p->heap;
+        first = static_cast<UINT16>(at);
+        size = bytes;
+        ++heaps->revision[water::pool];
+        trace_id = attempt.id;
+        attempt.claimed(water::tag | p->serial, first * water::unit);
+    }
+
+    UINT64 offset() const noexcept {
+        return pool == water::pool ? first * water::unit : allocation->GetOffset();
+    }
+
     Piece(Heaps* h, D3D12MA::Allocation* a, int p, StreamAttempt& attempt)
-        : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p), trace_id(attempt.id) {
+        : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(static_cast<INT16>(p)), trace_id(attempt.id) {
         if (pool >= 0) {
             std::lock_guard<std::mutex> g(heaps->lock);
             growth();
@@ -268,17 +303,29 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
-            if (trace_id) heaps->trace(5, trace_id, 0, 0);
-            if (pool >= 0) {
-                std::lock_guard<std::mutex> g(heaps->lock);
-                auto it = heaps->taken.find(heap);
-                if (it != heaps->taken.end()) {
-                    it->second.taken -= (std::min)(it->second.taken, size);
-                    if (it->second.taken == 0) heaps->taken.erase(it);
-                    ++heaps->revision[pool];
+            if (pool == water::pool) {
+                water::Page* gone;
+                {
+                    std::lock_guard<std::mutex> g(heaps->lock);
+                    if (trace_id) heaps->trace(5, trace_id, 0, 0);
+                    gone = heaps->water_pages.release(page, first, size);
+                    ++heaps->revision[water::pool];
+                    if (trace_id && gone) heaps->trace(11, gone->serial, gone->bytes(), water::unit);
                 }
+                delete gone;
+            } else {
+                if (trace_id) heaps->trace(5, trace_id, 0, 0);
+                if (pool >= 0) {
+                    std::lock_guard<std::mutex> g(heaps->lock);
+                    auto it = heaps->taken.find(heap);
+                    if (it != heaps->taken.end()) {
+                        it->second.taken -= (std::min)(it->second.taken, size);
+                        if (it->second.taken == 0) heaps->taken.erase(it);
+                        ++heaps->revision[pool];
+                    }
+                }
+                allocation->Release();
             }
-            allocation->Release();
             if (trace_id) heaps->trace(6, trace_id, 0, 0);
             delete this;
         }
@@ -320,6 +367,8 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     made->sharing = flags & (LARP_D3D12MA_SHARED_TEXTURES | LARP_D3D12MA_SHARED_LARGE);
+    made->water_pages.active = (flags & LARP_D3D12MA_HIGH_WATER) && !made->sharing &&
+                               !(flags & LARP_D3D12MA_SEPARATE_XL) && block == 128 * water::MiB;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     // Independent control for the role of growth granularity. Keep the
@@ -421,17 +470,83 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
                        D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
     (void)heaps;
     *texture = nullptr;
-    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->offset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     if (piece->trace_id) heaps->trace(SUCCEEDED(hr) ? 3 : 4, piece->trace_id, 0, 0);
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
     if (FAILED(hr) && *texture) {
+        // A failed private-data attachment must not free a range until
+        // the unpublished resource over that range is gone.
         (*texture)->Release();
         *texture = nullptr;
     }
+    piece->Release();
     return hr;
+}
+
+// Reserve the interval before the resource is made. A movement never
+// reaches the growth path. All operations after claiming a slot under
+// the lock are nonthrowing, including the ownership transfer to Piece.
+static HRESULT water_reserve(Heaps* heaps, ID3D12Device* device, Piece& piece,
+                             StreamAttempt& attempt, UINT64 bytes, const water::Page* from,
+                             BOOL grow, UINT32& how) {
+    auto& arena = heaps->water_pages;
+    auto reuse = [&]() noexcept {
+        UINT at = 0;
+        if (auto* page = arena.reserve(bytes, at, from)) {
+            piece.attach(page, at, bytes, attempt);
+            return true;
+        }
+        return false;
+    };
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        if (reuse()) return S_OK;
+        if (from) return S_FALSE;
+    }
+
+    // A competing maker can have supplied room while this one waited.
+    // Never enter D3D while holding the occupancy lock. Declare the
+    // temporary owner first so even failed validation releases after
+    // the growth lock, including on an exception.
+    std::unique_ptr<water::Page> fresh;
+    std::lock_guard<std::mutex> maker(arena.growth_lock);
+    UINT64 size;
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        if (reuse()) return S_OK;
+        size = water::page_bytes(arena.live, bytes);
+        if (!arena.can_grow(size)) return E_OUTOFMEMORY;
+    }
+    fresh.reset(new (std::nothrow) water::Page());
+    if (!fresh) return E_OUTOFMEMORY;
+    HRESULT hr = fresh->make(device, size);
+    if (FAILED(hr)) return hr;
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        if (!arena.append(fresh.get(), bytes)) return E_OUTOFMEMORY;
+        water::Page* page = fresh.release();
+        if (attempt.id) heaps->trace(10, page->serial, size, water::unit);
+        piece.attach(page, 0, bytes, attempt);
+    }
+    // As in the fixed pools: when over budget, first look without
+    // creating any heap, then report a necessary growth to cardmem.
+    if (!grow) how = 1;
+    return S_OK;
+}
+
+static HRESULT water_place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                           const D3D12_RESOURCE_ALLOCATION_INFO& info, D3D12_RESOURCE_STATES state,
+                           BOOL grow, const water::Page* from, ID3D12Resource** texture, UINT32& how) {
+    StreamAttempt attempt(heaps->trace, water::trace_pool, info, from != nullptr);
+    growth();
+    std::unique_ptr<Piece> piece(new (std::nothrow) Piece(heaps));
+    if (!piece) return E_OUTOFMEMORY;
+    const HRESULT hr = water_reserve(heaps, device, *piece, attempt, info.SizeInBytes, from, grow, how);
+    if (hr != S_OK) return hr;
+    // There can be no alias with a live texture. Even a failed creation
+    // retains its range until made_at has released its temporary resource.
+    return made_at(heaps, device, piece.release(), desc, state, texture);
 }
 
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
@@ -447,6 +562,16 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     HRESULT hr;
     const int pool = placement_pool(heaps->block, heaps->sharing, target, on_small,
                                     desc->SampleDesc.Count, info->SizeInBytes, info->Alignment);
+    if (heaps->water_pages.active && pool >= 0 &&
+        water::eligible(heaps->block, target, on_small, desc->SampleDesc.Count, info->SizeInBytes, info->Alignment)) {
+        hr = guarded([&] {
+            return water_place(heaps, device, desc, *info, state, grow, nullptr, texture, *how);
+        });
+        if (hr == S_OK) return S_OK;
+        // Finish the failed attempt completely before retrying in its
+        // normal physical class. No change to the mandatory fallback.
+        *how = 0;
+    }
     StreamAttempt attempt(heaps->trace, pool, *info);
     if (pool < 0) {
         D3D12MA::ALLOCATION_DESC own = {};
@@ -516,6 +641,14 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
     *taken = own.Stats.AllocationBytes;
+    if (heaps->water_pages.active) {
+        guarded([&]() -> HRESULT {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            *all += heaps->water_pages.capacity;
+            *taken += heaps->water_pages.live;
+            return S_OK;
+        });
+    }
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
@@ -528,7 +661,13 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
     if (!piece) return;
     // A lock that cannot be taken answers as for a texture not placed here.
     guarded([&]() -> HRESULT {
-        if (piece->pool >= 0) {
+        if (piece->heaps != heaps) return E_FAIL;
+        if (piece->pool == water::pool) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            *heap = reinterpret_cast<UINT64>(piece->heap);
+            *taken = piece->page->taken();
+            *size = piece->page->bytes();
+        } else if (piece->pool >= 0) {
             std::lock_guard<std::mutex> g(heaps->lock);
             auto it = heaps->taken.find(piece->heap);
             *heap = reinterpret_cast<UINT64>(piece->heap);
@@ -588,25 +727,56 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     *free = 0;
     last_sparse = {};
     guarded([&]() -> HRESULT {
-        struct Candidate { UINT64 taken, heap; int pool; };
+        struct Candidate { UINT64 taken, heap; int pool; bool whole = false; };
         std::vector<Candidate> found;
-        PoolSpace pools[5] = {};
+        std::vector<water::Survey> pages;
+        if (heaps->water_pages.active) {
+            growth();
+            pages.reserve(water::max_pages);
+        }
+        PoolSpace pools[6] = {};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
-            for (const auto& [heap, held] : heaps->taken) {
-                if (held.pool == 1) continue; // Targets never move.
-                auto& pool = pools[held.pool];
-                const UINT64 size = heaps->sizes[held.pool];
+            auto include = [&](int index, ID3D12Heap* heap, UINT64 taken, UINT64 size) {
+                auto& pool = pools[index];
                 pool.pooled += size;
-                pool.taken += held.taken;
-                pool.revision = heaps->revision[held.pool];
-                if (held.taken * 1000 <= size * most) {
+                pool.taken += taken;
+                pool.revision = heaps->revision[index];
+                if (taken * 1000 <= size * most) {
                     growth();
-                    found.push_back({held.taken, reinterpret_cast<UINT64>(heap), held.pool});
+                    found.push_back({taken, reinterpret_cast<UINT64>(heap), index});
                     pool.sparse = true;
                 } else {
-                    pool.elsewhere += size - (std::min)(held.taken, size);
+                    pool.elsewhere += size - (std::min)(taken, size);
                 }
+            };
+            for (const auto& [heap, held] : heaps->taken) {
+                if (held.pool != 1) include(held.pool, heap, held.taken, heaps->sizes[held.pool]);
+            }
+            // Capture immutable geometry with its revision, then compare
+            // pages without holding up placements or COM releases.
+            pools[water::pool].revision = heaps->revision[water::pool];
+            for (UINT i = 0; i < heaps->water_pages.count; ++i) {
+                const auto* page = heaps->water_pages.pages[i];
+                if (page->slots.used)
+                    pages.emplace_back(reinterpret_cast<UINT64>(page->heap), page->slots, most);
+            }
+        }
+        // Only pages joined by a possible transfer contribute to the
+        // explicit fragmentation gate. Count each sink's free bytes once,
+        // even if it could take pieces from multiple sparse sources.
+        water::match_pages(pages.data(), static_cast<UINT>(pages.size()));
+        for (const auto& page : pages) {
+            if (!page.participates) continue;
+            auto& pool = pools[water::pool];
+            pool.pooled += page.units * water::unit;
+            pool.taken += page.used * water::unit;
+            if (page.sparse) {
+                growth();
+                found.push_back({page.used * water::unit, page.heap, water::pool, page.whole});
+                pool.sparse = true;
+            } else {
+                pool.elsewhere += (page.units - page.used) * water::unit;
             }
         }
         std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
@@ -633,7 +803,8 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
             const auto& c = found[i];
             if (*count < 64) {
                 last_sparse.revisions[*count] = pools[c.pool].revision;
-                if (c.taken <= pools[c.pool].elsewhere) last_sparse.evacuable[*count] = c.taken;
+                if (c.pool == water::pool ? c.whole : c.taken <= pools[c.pool].elsewhere)
+                    last_sparse.evacuable[*count] = c.taken;
             }
             sparse[(*count)++] = c.heap;
         }
@@ -658,11 +829,13 @@ static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
 // place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
                        ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
-    Piece* from = piece_of(old);
-    if (!from) return E_FAIL;
+    // Keep the source Piece pinned across the size query and reservation,
+    // independently of the caller's reference to the source texture.
+    auto release = [](Piece* p) { p->Release(); };
+    std::unique_ptr<Piece, decltype(release)> from(piece_of(old), release);
+    if (!from || from->heaps != heaps) return E_FAIL;
     const int pool = from->pool;
     ID3D12Heap* const old_heap = from->heap;
-    from->Release();
     if (pool < 0 || pool == 1) return E_FAIL;
 #if defined(_MSC_VER) || !defined(_WIN32)
     const D3D12_RESOURCE_DESC desc = old->GetDesc();
@@ -672,6 +845,23 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
 #endif
     const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
+    if (pool == water::pool) {
+        const bool target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+        if (!heaps->water_pages.active || info.SizeInBytes != from->size ||
+            !water::eligible(heaps->block, target, false, desc.SampleDesc.Count, info.SizeInBytes, info.Alignment))
+            return E_FAIL;
+        UINT32 how = 0;
+        const HRESULT moved = water_place(heaps, device, &desc, info, state, FALSE, from->page, texture, how);
+        if (moved == S_FALSE) {
+            // A deterministic no-fit for this revision. Driver and
+            // bookkeeping failures remain retryable.
+            refusal = Refusal::NoFit;
+            return E_FAIL;
+        }
+        if (moved == S_OK) *bytes = info.SizeInBytes;
+        return moved;
+    }
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
@@ -733,5 +923,13 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+    if (heaps->water_pages.active) {
+        guarded([&]() -> HRESULT {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            *count += heaps->water_pages.count;
+            *bytes += heaps->water_pages.capacity;
+            return S_OK;
+        });
     }
 }

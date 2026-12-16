@@ -25,6 +25,8 @@ const QUEUE: usize = 65_536 * RECORD;
 const LIMIT: u32 = 1 << 22;
 const CHECK: u32 = 8;
 const ERROR: u32 = 9;
+const PAGE_CREATED: u32 = 10;
+const PAGE_REMOVED: u32 = 11;
 const PERIOD: Duration = Duration::from_millis(250);
 static TRACE: OnceLock<Mutex<Trace>> = OnceLock::new();
 
@@ -35,10 +37,11 @@ struct Trace {
     events: u32,
     pending: u32,
     failed: bool,
+    high_water: bool,
 }
 
 impl Trace {
-    fn new() -> Self {
+    fn new(high_water: bool) -> Self {
         Self {
             start: Instant::now(),
             data: Vec::with_capacity(QUEUE),
@@ -46,6 +49,7 @@ impl Trace {
             events: 0,
             pending: 0,
             failed: false,
+            high_water,
         }
     }
 
@@ -83,13 +87,19 @@ impl Trace {
         }
         match op {
             1 => {
-                op |= id << 8; // Pool 0..4, dedicated 5, relocation bit 3.
+                // Physical 0..4, dedicated 5, explicit 6, relocation bit 3.
+                op |= id << 8;
                 self.serial += 1;
                 id = self.serial;
                 self.pending += 1;
             }
             2 => {} // Occupied in a heap. The texture itself is still being made.
             5 => self.pending += 1,
+            // No extra transaction. The first claim or the final release
+            // already prevents a torn census. The ID is a page serial,
+            // distinct from an ordinary heap epoch or request ID.
+            PAGE_CREATED | PAGE_REMOVED if self.high_water && self.pending != 0
+                && id != 0 && b == 65536 && a != 0 && a <= 64 << 20 && a % b == 0 => {}
             3 | 4 | 6 | 7 if self.pending > 0 => self.pending -= 1,
             _ => {
                 self.fail();
@@ -130,10 +140,17 @@ struct Writer<W> {
 }
 
 impl<W: Write> Writer<W> {
-    fn new(mut out: W, block: u64, unix_us: u64, separate_xl: bool) -> io::Result<Self> {
+    fn new(mut out: W, block: u64, unix_us: u64, separate_xl: bool, high_water: bool) -> io::Result<Self> {
         // Same record ABI. Version 2 uses 64 MiB for pool 4 on a 128 MiB
         // top block. Old readers must refuse that different physical layout.
-        let magic = if separate_xl { *b"PFSTRM02" } else { *b"PFSTRM01" };
+        // Version 3 has variable-size pages. Their physical identity
+        // (top bit | serial) survives empty intervals in the spare.
+        let magic = match (separate_xl, high_water) {
+            (false, false) => *b"PFSTRM01",
+            (true, false) if block == 128 << 20 => *b"PFSTRM02",
+            (false, true) if block == 128 << 20 => *b"PFSTRM03",
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
         let header = [magic, block.to_le_bytes(), unix_us.to_le_bytes()].concat();
         out.write_all(&header)?;
         Ok(Self {
@@ -207,8 +224,8 @@ pub(super) fn start(allocator: &Allocator) {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-        let state = Trace::new();
-        let writer = Writer::new(file, allocator.block, unix_us, allocator.separate_xl)?;
+        let state = Trace::new(allocator.high_water);
+        let writer = Writer::new(file, allocator.block, unix_us, allocator.separate_xl, allocator.high_water)?;
         if TRACE.set(Mutex::new(state)).is_err() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -228,13 +245,42 @@ pub(super) fn start(allocator: &Allocator) {
     }
 }
 
+/// Build a standalone PFSTRM03 stream from a fresh test allocator. The
+/// callback tuples include the raw op1 flags and 1-based request IDs.
+/// This replays metadata only. Its timestamps are not device timings.
+#[cfg(test)]
+pub(super) fn write_test_capture(path: &std::path::Path, events: &[(u32, u32, u64, u64)], pairs: [u64; 12]) {
+    let file = File::create_new(path).expect("new test trace");
+    let unix_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+    let mut writer = Writer::new(file, 128 << 20, unix_us, false, true).unwrap();
+    let mut trace = Trace::new(true);
+    trace.checkpoint(0, [0; 12]);
+    let first = trace.start.elapsed().as_micros();
+    for &(op, id, a, b) in events {
+        if trace.data.len() + 8 * RECORD >= QUEUE {
+            writer.write(&trace.data).unwrap();
+            trace.data.clear();
+        }
+        trace.event(op, id, a, b);
+        assert!(!trace.failed, "invalid or overflowing test stream");
+    }
+    if trace.start.elapsed().as_micros() <= first {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before = trace.probe().expect("unclosed test transaction");
+    trace.checkpoint(before, pairs);
+    assert_eq!(trace.probe(), Some(before + 6));
+    writer.write(&trace.data).unwrap();
+    writer.out.sync_all().unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn checkpoint_rejects_pending_allocations_and_balanced_changes() {
-        let mut t = Trace::new();
+        let mut t = Trace::new(false);
         let before = t.probe().unwrap();
         let id = t.event(1, 2, 4096, 4096);
         assert_eq!(t.probe(), None);
@@ -247,8 +293,8 @@ mod tests {
         assert_eq!(t.events, 5);
         t.checkpoint(t.probe().unwrap(), [0; 12]);
         assert_eq!(t.events, 11);
-        let mut writer = Writer::new(Vec::new(), 128 << 20, 1000, false).unwrap();
-        let xl = Writer::new(Vec::new(), 128 << 20, 1000, true).unwrap();
+        let mut writer = Writer::new(Vec::new(), 128 << 20, 1000, false, false).unwrap();
+        let xl = Writer::new(Vec::new(), 128 << 20, 1000, true, false).unwrap();
         assert_eq!(&xl.out[..8], b"PFSTRM02");
         assert_ne!(writer.crc, xl.crc);
         writer.write(&t.data).unwrap();
@@ -259,9 +305,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_page_events_stay_in_their_transactions() {
+        let mut t = Trace::new(true);
+        let id = t.event(1, 6, 65536, 65536);
+        assert_eq!(t.event(PAGE_CREATED, 1, 64 << 20, 65536), 1);
+        t.event(2, id, (1 << 63) | 1, 0);
+        assert_eq!(t.probe(), None);
+        t.event(3, id, 0, 0);
+        assert_eq!(t.probe(), Some(4));
+        t.event(5, id, 0, 0);
+        t.event(PAGE_REMOVED, 1, 64 << 20, 65536);
+        assert_eq!(t.probe(), None);
+        t.event(6, id, 0, 0);
+        assert_eq!(t.probe(), Some(7));
+        t.event(PAGE_REMOVED, 2, 64 << 20, 65536);
+        assert!(t.failed);
+        let mut ordinary = Trace::new(false);
+        ordinary.event(1, 0, 65536, 65536);
+        ordinary.event(PAGE_CREATED, 1, 64 << 20, 65536);
+        assert!(ordinary.failed);
+        let explicit = Writer::new(Vec::new(), 128 << 20, 1000, false, true).unwrap();
+        assert_eq!(&explicit.out[..8], b"PFSTRM03");
+        assert!(Writer::new(Vec::new(), 64 << 20, 1000, false, true).is_err());
+        assert!(Writer::new(Vec::new(), 128 << 20, 1000, true, true).is_err());
+    }
+
+    #[test]
     fn limits_always_leave_room_for_a_terminal_error() {
         for file_limit in [true, false] {
-            let mut t = Trace::new();
+            let mut t = Trace::new(false);
             if file_limit {
                 t.events = LIMIT - 1;
             } else {
