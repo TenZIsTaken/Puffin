@@ -232,6 +232,78 @@ fn recordings(keys: &str) -> (Vec<(&str, &str)>, HashMap<String, Vec<u8>>) {
 }
 
 #[test]
+#[ignore = "private profile selection, shader source archive and SDK validator"]
+fn observed_bindings() {
+    use std::io::Write;
+    let from = std::path::PathBuf::from(std::env::var_os("LARP_TEST_OBSERVED_IDS").unwrap());
+    let out = std::path::PathBuf::from(std::env::var_os("LARP_TEST_OBSERVED_DIR").unwrap());
+    assert!(from.is_absolute() && out.is_absolute());
+    let ids = std::fs::read_to_string(from).unwrap();
+    let ids = ids.lines().collect::<Vec<_>>();
+    assert!(!ids.is_empty() && ids.len() <= 4096);
+    assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    assert!(ids.iter().all(|id| id.len() == 16
+        && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
+    let keys = ids.iter().map(|id| format!("{id}+{id}")).collect::<Vec<_>>().join(",");
+    let (_, data) = recordings(&keys);
+    let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    emit::set_view_heap_limit(999_999);
+    emit::set_view_title_limit(606_782);
+    assert_eq!(emit::heap_view_slot(), 606_783);
+    std::fs::create_dir(&out).unwrap();
+    let mut config = std::fs::File::create_new(out.join("settings.txt")).unwrap();
+    writeln!(config, "nvidia=1\nwave=32\nheap=999999\ntitle=606782").unwrap();
+    for key in crate::SWITCHES {
+        if let Ok(value) = std::env::var(key) {
+            assert!(!value.contains(['\r', '\n']));
+            writeln!(config, "{key}={value}").unwrap();
+        }
+    }
+    let mut results = std::fs::File::create_new(out.join("layout.tsv")).unwrap();
+    writeln!(results, "source\tform\tstage\tmodule\troot\twidth\tindexed\tbundle\tpacked\ttable\tviews\tcbvs\troot_srvs\troot_uavs\trows").unwrap();
+    let mut misses = std::fs::File::create_new(out.join("declined.txt")).unwrap();
+    let mut emitted = 0;
+    for id in &ids {
+        let source = &data[*id];
+        let digest = blake3::hash(source);
+        let mut pixel = false;
+        for form in ["base", "quad"] {
+            if form == "quad" && !pixel {
+                break;
+            }
+            let result = if form == "base" {
+                emit::translate(source)
+            } else {
+                emit::translate_quad_masked(source)
+            };
+            let t = match result {
+                Ok(shader) => shader,
+                Err(reason) => {
+                    writeln!(misses, "{digest}\t{form}\t{reason:?}").unwrap();
+                    continue;
+                }
+            };
+            pixel = t.stage == HwStage::Ps;
+            verify(&mut check, &t);
+            let rows = t.user_data.iter().map(|u| format!("{},{},{:?},{}", u.index, u.slot, u.root, u.dword))
+                .collect::<Vec<_>>().join("|");
+            writeln!(results,
+                "{digest}\t{form}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\t{rows}",
+                t.stage, blake3::hash(&t.dxil), t.root_dwords(), t.user_data_dwords(),
+                t.indexed_srv_inputs().unwrap().len(), t.promoted_bundle, t.packed_shifts,
+                t.promoted_table_srvs, t.promoted_srvs, t.promoted_cbvs, t.root_srvs, t.root_uavs,
+            ).unwrap();
+            std::fs::write(out.join(format!("{id}.{form}.dxil")), &t.dxil).unwrap();
+            emitted += 1;
+        }
+    }
+    eprintln!("observed bindings sources={} validated={emitted}", ids.len());
+    assert!(emitted != 0);
+}
+
+#[test]
 #[ignore = "trusted archived mesh bindings, SDK and a new private output directory"]
 fn archived_mesh_bindings() {
     use std::fmt::Write;
