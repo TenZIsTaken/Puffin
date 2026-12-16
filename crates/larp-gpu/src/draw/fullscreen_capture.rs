@@ -116,7 +116,7 @@ fn lookup_words(
     p: &HostPipeline,
     list: &HostList,
     out: &mut String,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, Option<[u32; 3]>)> {
     let stage = &p.stages[1];
     let args = &state.sent.args[0];
     writeln!(
@@ -154,13 +154,15 @@ fn lookup_words(
         .filter_map(|(&(key, chunk), &slot)| {
             (key == heap_key && chunk != 0 && host.gpu_handle(slot).ptr == table).then_some(chunk)
         });
-    let chunk = list.capture_scratch(chunks.next()?)?;
+    let chunk_key = chunks.next()?;
+    let chunk = list.capture_scratch(chunk_key)?;
     if chunks.next().is_some() {
         return None;
     }
     // SAFETY: the list owns this upload chunk. State::place made the
     // corresponding raw SRV at byte zero across its entire width.
     let indices = table_indices(ud, unsafe { chunk.GetDesc() }.Width)?;
+    let staged = twin::staged_words(state, list.id(), heap_key, chunk_key, ud[9]);
     writeln!(out, "table_indices={indices:?}\nshift_buffer_bound=true").ok()?;
     // Validate each guest handle against the currently bound heap. A
     // recording-time view can change before submission, so this is only
@@ -212,7 +214,7 @@ fn lookup_words(
             list.list
                 .CopyBufferRegion(&buffer, i as u64 * 4, &chunk, u64::from(index) * 4, 4);
         }
-        Some(buffer)
+        Some((buffer, staged))
     }
 }
 
@@ -404,10 +406,10 @@ fn record(
     let words = lookup_words(state, p, list, &mut report);
     let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
     let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
-        let images = if words.is_some() {
-            twin::record(state, p, list, &target.texture, shape)
-        } else {
-            Err("unresolved table")
+        let images = match &words {
+            Some((_, Some(staged))) => twin::record(state, p, list, &target.texture, shape, *staged),
+            Some((_, None)) => Err("ambiguous staged constant placement"),
+            None => Err("unresolved GPU table"),
         };
         match images {
             Ok(pair) => Some(pair),
@@ -429,7 +431,7 @@ fn record(
         texture: target.texture.clone(),
         shape,
         before,
-        words,
+        words: words.map(|v| v.0),
         twin,
     })
 }

@@ -8,6 +8,54 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 const PADDED: [u64; 3] = [85 * 16, 5 * 16, 4 * 16];
 
+/// The bind that supplied t252 kept a CPU copy. Never trust a new read
+/// of a mutable guest table unless it agrees with the placed list. A
+/// cached stage-specific substitution can still say Source::Table,
+/// so its underlying built list must have the exact same placement.
+pub(super) fn staged_words(
+    state: &State,
+    list: u64,
+    heap: usize,
+    chunk: usize,
+    base: u32,
+) -> Option<[u32; 3]> {
+    use super::super::{At, PERSISTENT_FAST, Source};
+    let scratch = state.scratch.tables.as_deref()?;
+    let mut found = scratch.starts.iter().filter(|p| p.slot == 1);
+    let p = found.next()?;
+    if found.next().is_some()
+        || p.chunk != chunk
+        || chunk == 0
+        || p.len < 43
+        || p.offset.checked_mul(8)? != u64::from(base)
+    {
+        return None;
+    }
+    let words = match p.source {
+        Source::Own(start) => scratch.words.get(start..start.checked_add(p.len)?)?,
+        Source::Table(at) => {
+            let built = match at {
+                At::Slot(slot) => state.table_slots[0].get(usize::from(slot))?.built.as_ref(),
+                At::Persistent(i) if (i as usize) < PERSISTENT_FAST => {
+                    state.persistent_fast.get(i as usize)?.as_deref()?
+                }
+                At::Persistent(i) => state.persistent.get(&i)?.as_ref(),
+            };
+            if !built.made
+                || built.list != list
+                || built.heap != heap
+                || built.chunk != chunk
+                || built.offset != p.offset
+                || built.words.len() != p.len
+            {
+                return None;
+            }
+            &built.words[..]
+        }
+    };
+    Some([words[42], words[41], words[40]])
+}
+
 pub(super) struct Images {
     heap_start: u64,
     expected: [u32; 3],
@@ -251,6 +299,7 @@ pub(super) fn record(
     list: &HostList,
     real: &ID3D12Resource,
     shape: Shape,
+    staged: [u32; 3],
 ) -> Result<Images, &'static str> {
     let twin = p.grade.as_deref().ok_or("pipeline")?;
     if state.host_topology != Some(4) || list.compute {
@@ -258,6 +307,9 @@ pub(super) fn record(
     }
     let stable = snapshot(&twin.parameters, &state.sent.args[0]).ok_or("root arguments")?;
     let cbvs = constants(state).ok_or("inline constants")?;
+    if cbvs.each_ref().map(|c| c.word) != staged {
+        return Err("changed constant records");
+    }
     let targets = Pair::allocate(real, state.target_views[0].desc(), twin).ok_or("target copy")?;
     let mut extra = [0; 3];
     let mut aligned = [false; 3];
@@ -324,6 +376,44 @@ mod device;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_preflight_uses_the_placed_words_only() {
+        use super::super::super::{At, Placed, Source};
+        let mut state = State::default();
+        let check = |s: &State| staged_words(s, 77, 33, 99, 1024);
+        let own = || Placed {
+            slot: 1,
+            source: Source::Own(2),
+            len: 43,
+            chunk: 99,
+            offset: 128,
+        };
+        let scratch = state.scratch.tables.get_or_insert_with(Default::default);
+        scratch.words.extend(0..45);
+        scratch.starts.push(own());
+        assert_eq!(check(&state), Some([44, 43, 42]));
+        assert_eq!(staged_words(&state, 77, 33, 98, 1024), None);
+        assert_eq!(staged_words(&state, 77, 33, 99, 1025), None);
+        state.scratch.tables.as_mut().unwrap().starts.push(own());
+        assert_eq!(check(&state), None);
+        let scratch = state.scratch.tables.as_mut().unwrap();
+        scratch.starts.pop();
+        scratch.starts[0].source = Source::Table(At::Slot(1));
+        assert_eq!(check(&state), None);
+        state.table_slots[0].resize_with(2, Default::default);
+        let built = state.built_mut(false, At::Slot(1));
+        built.made = true;
+        built.list = 77;
+        built.heap = 33;
+        built.words.extend(10..53);
+        built.offset = 128;
+        built.chunk = 99;
+        assert_eq!(check(&state), Some([52, 51, 50]));
+        assert_eq!(staged_words(&state, 78, 33, 99, 1024), None);
+        state.built_mut(false, At::Slot(1)).offset = 124;
+        assert_eq!(check(&state), None);
+    }
     #[test]
     fn requires_the_whole_original_view_inside_the_published_range() {
         let range = (0x1000, 0x3000);
