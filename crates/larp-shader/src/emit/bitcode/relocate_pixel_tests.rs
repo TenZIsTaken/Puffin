@@ -292,6 +292,12 @@ fn archived_relocate_pixel() {
     let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
     emit::set_host_nvidia(true);
     emit::set_host_max_wave(32);
+    if std::env::var_os("LARP_TEST_DEVICE_LIMITS").is_some() {
+        emit::set_view_heap_limit(999_999);
+        emit::set_view_title_limit(606_782);
+        assert_eq!(emit::heap_view_slot(), 606_783);
+        eprintln!("device limits heap=999999 title=606782");
+    }
     let list = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
     let pairs = list
         .split(',')
@@ -419,8 +425,21 @@ fn archived_fed_packets() {
     // inventory in its receipt so an independent decoder can reselect the
     // same two inputs and verify that every other raw binding remains.
     let common = std::env::var_os("LARP_TEST_COMMON").is_some();
-    assert!(!common || std::env::var_os("LARP_TEST_BIASED").is_some());
-    let (project, ext, action) = if std::env::var_os("LARP_TEST_BIASED").is_some() {
+    let biased = std::env::var_os("LARP_TEST_BIASED").is_some();
+    let pages = std::env::var_os("LARP_TEST_PAGES").is_some();
+    assert!(!common || biased || pages);
+    let (project, ext, action) = if pages {
+        assert!(common && !biased);
+        emit::set_view_heap_limit(999_999);
+        emit::set_view_title_limit(606_782);
+        assert_eq!(emit::heap_view_slot(), 606_783);
+        (
+            emit::project_page_pixel
+                as fn(&[u8], &HostShader, u32, bool, &[u8], u32) -> Option<Vec<u8>>,
+            "pages",
+            "pages",
+        )
+    } else if biased {
         (
             emit::project_biased_pixel
                 as fn(&[u8], &HostShader, u32, bool, &[u8], u32) -> Option<Vec<u8>>,

@@ -19,8 +19,15 @@ struct Request {
     accepted: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Aligned,
+    Biased,
+    Pages,
+}
+
 thread_local! {
-    static REQUEST: RefCell<Option<(Request,bool)>> = const { RefCell::new(None) };
+    static REQUEST: RefCell<Option<(Request, Form)>> = const { RefCell::new(None) };
 }
 
 struct Reset;
@@ -39,7 +46,7 @@ pub(in crate::emit) fn test_finish(
     zero: u32,
     shifts: u32,
 ) -> Option<Vec<u8>> {
-    test_variant(s, regs, heap, suffix, zero, shifts, false)
+    test_variant(s, regs, heap, suffix, zero, shifts, Form::Aligned)
 }
 
 #[cfg(all(test, windows, feature = "host"))]
@@ -51,7 +58,19 @@ pub(in crate::emit) fn test_finish_biased(
     zero: u32,
     shifts: u32,
 ) -> Option<Vec<u8>> {
-    test_variant(s, regs, heap, suffix, zero, shifts, true)
+    test_variant(s, regs, heap, suffix, zero, shifts, Form::Biased)
+}
+
+#[cfg(all(test, windows, feature = "host"))]
+pub(in crate::emit) fn test_finish_pages(
+    s: Shader,
+    regs: &[(u8, u32)],
+    heap: u32,
+    suffix: u32,
+    zero: u32,
+    shifts: u32,
+) -> Option<Vec<u8>> {
+    test_variant(s, regs, heap, suffix, zero, shifts, Form::Pages)
 }
 
 #[cfg(all(test, windows, feature = "host"))]
@@ -62,7 +81,7 @@ fn test_variant(
     suffix: u32,
     zero: u32,
     shifts: u32,
-    biased: bool,
+    form: Form,
 ) -> Option<Vec<u8>> {
     assert!(REQUEST.with_borrow(Option::is_none));
     REQUEST.set(Some((
@@ -74,7 +93,7 @@ fn test_variant(
             shifts,
             accepted: None,
         },
-        biased,
+        form,
     )));
     let _reset = Reset;
     let result = s.finish();
@@ -93,7 +112,7 @@ pub fn project_fed_pixel(
     registers: &[u8],
     heap: u32,
 ) -> Option<Vec<u8>> {
-    projected(source, base, prefix, linked, registers, heap, false)
+    projected(source, base, prefix, linked, registers, heap, Form::Aligned)
 }
 
 /// The same proof as project_fed_pixel. The suffix words must include
@@ -106,7 +125,20 @@ pub fn project_biased_pixel(
     registers: &[u8],
     heap: u32,
 ) -> Option<Vec<u8>> {
-    projected(source, base, prefix, linked, registers, heap, true)
+    projected(source, base, prefix, linked, registers, heap, Form::Biased)
+}
+
+/// Keep the original raw SRVs. Each selected root names a proven base
+/// in its own buffer. Its suffix word includes the ordinary bias in bytes.
+pub fn project_page_pixel(
+    source: &[u8],
+    base: &HostShader,
+    prefix: u32,
+    linked: bool,
+    registers: &[u8],
+    heap: u32,
+) -> Option<Vec<u8>> {
+    projected(source, base, prefix, linked, registers, heap, Form::Pages)
 }
 
 fn projected(
@@ -116,7 +148,7 @@ fn projected(
     linked: bool,
     registers: &[u8],
     heap: u32,
-    biased: bool,
+    form: Form,
 ) -> Option<Vec<u8>> {
     let suffix = prefix.checked_add(base.user_data_dwords())?;
     let word = |code| {
@@ -161,7 +193,7 @@ fn projected(
         shifts: word(USER_PROMOTED_SRV_SHIFTS)?,
         accepted: None,
     };
-    REQUEST.set(Some((request, biased)));
+    REQUEST.set(Some((request, form)));
     let _reset = Reset;
     let dxil = if linked {
         emit::relocate_linked_pixel(source, base, prefix)
@@ -173,7 +205,7 @@ fn projected(
 
 pub(in crate::emit) fn apply(s: &mut Shader) -> bool {
     REQUEST.with_borrow_mut(|request| {
-        let Some((r, biased)) = request else {
+        let Some((r, form)) = request else {
             return false;
         };
         if r.accepted.replace(false).is_some() {
@@ -182,8 +214,8 @@ pub(in crate::emit) fn apply(s: &mut Shader) -> bool {
         let Some(plan) = inspect(s, r) else {
             return false;
         };
-        if *biased {
-            if !biased::rewrite(s, r, plan) {
+        if *form != Form::Aligned {
+            if !biased::rewrite(s, r, plan, *form == Form::Pages) {
                 return false;
             }
         } else {
@@ -374,6 +406,10 @@ fn update_metadata(s: &mut Shader, r: &Request, cb: u32) {
     {
         s.flags &= !emit::shader::flags::RAW_BUFFERS;
     }
+    extend_user_data(s, r, cb);
+}
+
+fn extend_user_data(s: &mut Shader, r: &Request, cb: u32) {
     s.user_data = r.suffix + r.regs.len() as u32;
     let fields = [s.m.i32(13), s.m.i32(s.user_data.next_multiple_of(4) * 4)];
     let props = s.m.aggregate(s.t.props, &fields);

@@ -278,11 +278,15 @@ fn emit_row(
     }
 }
 
-pub(super) fn rewrite(s: &mut Shader, r: &Request, plan: Plan) -> bool {
+pub(super) fn rewrite(s: &mut Shader, r: &Request, plan: Plan, keep_roots: bool) -> bool {
     let Some(place) = place(s, r, &plan) else {
         return false;
     };
-    update_metadata(s, r, plan.cb);
+    if keep_roots {
+        super::extend_user_data(s, r, plan.cb);
+    } else {
+        update_metadata(s, r, plan.cb);
+    }
     let mut fields = FxHashMap::default();
     let mut heap = None;
     // Process dominating blocks first, independent of numeric block IDs.
@@ -293,11 +297,11 @@ pub(super) fn rewrite(s: &mut Shader, r: &Request, plan: Plan) -> bool {
             while batch.peek().is_some_and(|j| j.before == pos) {
                 emit_row(s, b, &plan, r.suffix, batch.next().unwrap(), &mut fields);
             }
-            if plan.remove.contains(&i) || place.erase.contains(&i) {
+            if (!keep_roots && plan.remove.contains(&i)) || place.erase.contains(&i) {
                 continue;
             }
             let op = &mut s.m.insts[i as usize].op;
-            if plan.sites.contains_key(&i) {
+            if !keep_roots && plan.sites.contains_key(&i) {
                 let Op::Call(_, args) = op else {
                     unreachable!()
                 };
@@ -313,7 +317,7 @@ pub(super) fn rewrite(s: &mut Shader, r: &Request, plan: Plan) -> bool {
                 }
             }
             s.m.blocks[b].body.push(i);
-            if i == plan.zero {
+            if !keep_roots && i == plan.zero {
                 let slot = s.m.i32(r.heap);
                 heap = Some(s.heap_handle(b, slot, false, false, (11, 0)));
             }
@@ -447,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    fn pages_keep_both_root_handles_and_only_change_the_proven_offsets() {
+        for looping in [false, true] {
+            for reversed in [false, true] {
+                let Case { mut s, r, raw, address, .. } = sample(reversed, looping);
+                let original = s.root_srvs.clone();
+                let flags = s.flags;
+                let plan = inspect(&s, &r).unwrap();
+                let retained = plan.remove.clone();
+                let handles = raw.map(|v| s.m.call_args(v, "dx.op.rawBufferLoad.f32").unwrap()[1]);
+                assert_ne!(handles[0], handles[1]);
+                assert!(rewrite(&mut s, &r, plan, true));
+                assert_eq!(s.root_srvs, original);
+                assert_eq!(s.flags, flags);
+                assert_eq!(s.user_data, 10);
+                assert!(retained.iter().all(|i| s.m.blocks.iter().any(|b| b.body.contains(i))));
+                let args = raw.map(|v| s.m.call_args(v, "dx.op.rawBufferLoad.f32").unwrap());
+                assert_eq!(args.map(|a| a[1]), handles);
+                assert_eq!(args[1][2], address);
+                assert_eq!(args[2][2], address);
+                let &Op::Bin(Bin::Add, x, y) = s.m.op_of(address).unwrap() else { panic!() };
+                let (field, k) = if reversed { (x, y) } else { (y, x) };
+                assert_eq!(literal(&s.m, k), Some(4));
+                let Some(&Op::Extract(row, 0)) = s.m.op_of(args[0][2]) else { panic!() };
+                assert!(matches!(s.m.op_of(field), Some(&Op::Extract(v, 1)) if v == row));
+            }
+        }
+    }
+
+    #[test]
     fn preserve_each_literal_and_dominance_while_sharing_rows() {
         for looping in [false, true] {
             for reversed in [false, true] {
@@ -462,7 +495,7 @@ mod tests {
                 } = sample(reversed, looping);
                 let plan = inspect(&s, &r).unwrap();
                 let (cb, zero) = (plan.cb, plan.zero);
-                assert!(rewrite(&mut s, &r, plan));
+                assert!(rewrite(&mut s, &r, plan, false));
                 assert!(s.root_srvs.is_empty());
                 assert_eq!(s.user_data, 10);
                 assert!(matches!(s.m.op_of(other),Some(&Op::Bin(Bin::LShr,x,_)) if x==packed));
@@ -512,7 +545,7 @@ mod tests {
                 .unwrap()
                 .to_vec();
         let plan = inspect(&s, &r).unwrap();
-        assert!(rewrite(&mut s, &r, plan));
+        assert!(rewrite(&mut s, &r, plan, false));
         assert_eq!(s.user_data, 9);
         assert_eq!(s.root_srvs.len(), 1);
         assert_eq!(s.root_srvs[0].0, 128);
@@ -565,7 +598,7 @@ mod tests {
                 }
             }
             let old = format!("{:?}", s.m.insts);
-            assert!(!rewrite(&mut s, &r, p), "case {case}");
+            assert!(!rewrite(&mut s, &r, p, false), "case {case}");
             assert_eq!(old, format!("{:?}", s.m.insts));
             assert_eq!(s.root_srvs.len(), 2);
             assert_eq!(s.user_data, 8);

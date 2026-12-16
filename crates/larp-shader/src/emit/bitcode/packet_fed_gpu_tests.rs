@@ -8,6 +8,8 @@ use crate::emit::bitcode::opt::table_projection::fed::{test_finish, test_finish_
 
 #[path = "packet_fed_transition_tests.rs"]
 mod transitions;
+#[path = "packet_pages_gpu_tests.rs"]
+mod pages;
 
 // Mesh and PS payloads in DWORDs, followed by the selected register count.
 const SHAPES: [(usize, usize, usize); 3] = [(8, 8, 2), (4, 12, 3), (12, 8, 4)];
