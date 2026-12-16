@@ -1,4 +1,5 @@
-//! One device-visible record for the mesh and pixel stages of a direct draw.
+//! One device-visible record for mesh and pixel stages. Single indirect
+//! mesh dispatches with unmodified payloads can opt into page records too.
 //! Original state preparation and view lifetime work always run. Only the
 //! publication of the two user-data blocks changes.
 use super::{
@@ -107,15 +108,31 @@ pub(super) fn enabled(hash: &str, pixel: &str) -> bool {
     select(spec(), hash, pixel).is_some()
 }
 
-pub(crate) fn pages_requested() -> bool {
-    static ACTIVE: OnceLock<bool> = OnceLock::new();
-    *ACTIVE.get_or_init(|| {
-        let Some(filter) = spec().strip_prefix("pages:") else { return false };
-        let Some((ms, ps)) = filter.split(',').next().and_then(|p| p.split_once('+')) else {
-            return false;
-        };
-        select(spec(), ms, ps) == Some(Mode::Pages)
-    })
+// Both ordinary caches include the exact maximum byte count. Avoid COM
+// queries and cache entries for any size no installed page PSO requests.
+// This is only a hint. Racing a newly registered size can at worst miss
+// an optional proof and cause an ordinary bind.
+struct PageSizes([AtomicU64; 256]);
+static PAGE_SIZES: PageSizes = PageSizes([const { AtomicU64::new(0) }; 256]);
+
+impl PageSizes {
+    fn bit(&self, bytes: u32) -> Option<(&AtomicU64, u64)> {
+        if !bytes.is_multiple_of(4) {
+            return None;
+        }
+        let index = (bytes / 4).checked_sub(1)?;
+        Some((self.0.get((index / 64) as usize)?, 1 << (index % 64)))
+    }
+
+    fn add(&self, bytes: u32) {
+        if let Some((word, mask)) = self.bit(bytes) {
+            word.fetch_or(mask, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn page_size_requested(bytes: u32) -> bool {
+    PAGE_SIZES.bit(bytes).is_some_and(|(word, mask)| word.load(Relaxed) & mask != 0)
 }
 
 // Share work across PSOs with identical shader inputs, including cold
@@ -714,6 +731,14 @@ pub(super) fn build(
         tracing::warn!(?mode, "required draw record PSO refused");
         return None;
     }
+    if mode == Mode::Pages && let Some(alt) = &raw {
+        let request = alt.pending();
+        for &(i, _, _, bytes, _) in &stages[1].promoted_srvs {
+            if request.wants(i) {
+                PAGE_SIZES.add(bytes);
+            }
+        }
+    }
     STATS[1].fetch_add(1, Relaxed);
     Some(Box::new(Pair {
         raw,
@@ -749,6 +774,18 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_cache_seeding_is_limited_to_exact_registered_maxima() {
+        let sizes = PageSizes([const { AtomicU64::new(0) }; 256]);
+        for n in [0, 4, 255, 256, 260, 1572, 65536, 65540, u32::MAX] {
+            sizes.add(n);
+        }
+        for n in 0..=65540 {
+            assert_eq!(sizes.bit(n).is_some_and(|(w, b)| w.load(Relaxed) & b != 0),
+                       matches!(n, 4 | 256 | 260 | 1572 | 65536));
+        }
+    }
 
     #[test]
     fn explicit_selection_never_grants_fixed_addresses_to_inline_roots() {

@@ -95,7 +95,10 @@ impl Cache {
         selected: Option<&'a mut Option<Page>>,
         spare: &'a mut Option<Page>,
     ) -> Option<&'a mut Option<Page>> {
-        selected.or_else(|| self.seed(epoch, max_bytes, crate::pipeline::host::draw_record::pages_requested(), spare))
+        selected.or_else(|| {
+            let wanted = crate::pipeline::host::draw_record::page_size_requested(max_bytes);
+            self.seed(epoch, max_bytes, wanted, spare)
+        })
     }
 
     fn seed<'a>(
