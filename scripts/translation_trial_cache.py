@@ -148,7 +148,7 @@ def state(base, data, manifest):
         info = {k: x for k, x in published.items() if k != "blake3"}
         name = BLOBS + "warm-manifest-v2-" + info["identity"] + ".bin"
         require(data["files"][name][1] == info["sha256"], "substituted active manifest")
-    result = dict(history=ledger(history_files(data)), manifest=info)
+    result = dict(history=ledger(history_files(data)), manifest=info, auxiliary=v.fingerprint(extras(data)))
     for kind, prefix, width in (("blobs", BLOBS, 32), ("shaders", "shaders/", 64)):
         tree = {n[len(prefix):]: row for n, row in data["files"].items()
                 if n.startswith(prefix) and not n.startswith(BLOBS + "warm-manifest-v2-")}

@@ -99,6 +99,7 @@ def prepare(root,arm,number,kind,profile):
         path = root/f"variant-{phase}.json"
         record = v.load(path)
         state = record["state"]
+        state["auxiliary"] = v.fingerprint({"images/loader": "immutable"})
         for k in ("blobs","shaders"):
             state[k]["content"] = v.fingerprint(k+arm)
         record.update(run=v.digest(root/"run.json"),plan=v.fingerprint(profile),cache=env["LARP_CACHE_DIR"],
@@ -198,6 +199,15 @@ class Plan(unittest.TestCase):
                 self.assertEqual({p:state[k][p] for p in plain[k]},plain[k])
             driver.write_bytes(b"C"*64)
             before = state["blobs"]
+            (cache/"images").mkdir()
+            asset = cache/"images"/"example.dll"
+            asset.write_bytes(b"original")
+            with_image = h.cache_state(cache)[0]
+            self.assertNotEqual(state["auxiliary"], with_image["auxiliary"])
+            asset.write_bytes(b"modified")
+            altered = h.cache_state(cache)[0]
+            self.assertNotEqual(with_image["auxiliary"], altered["auxiliary"])
+            self.assertEqual(with_image["blobs"], altered["blobs"])
             after = h.cache_state(cache)[0]["blobs"]
             self.assertEqual(before["sha256"],after["sha256"])
             self.assertNotEqual(before["content"],after["content"])

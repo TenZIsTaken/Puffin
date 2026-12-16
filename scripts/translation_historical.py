@@ -261,6 +261,10 @@ def cache_state(cache,allow_empty=False):
         if kind=="blobs":
             require(all(blob.hex() in sizes for blob in entries.values()), "missing referenced driver blob")
         state[kind] = dict(count=len(sizes),sha256=fingerprint(sizes),content=fingerprint(tree))
+    # The loader can execute cached title images. Their bytes must stay
+    # identical across arms, even if the driver and shader catalogs match.
+    state["auxiliary"] = fingerprint({n: row for n,row in files.items()
+                                      if not n.startswith((prefix, "shaders/"))})
     return state,raw
 
 
@@ -352,6 +356,9 @@ def receipts(root,plan,meta,build):
                         for k in ("blobs","shaders")), "wrong build or incomplete cache evidence")
         if state["manifest"]:
             require(state["manifest"]["identity"]==r["expected_manifest"],"wrong manifest identity")
+    require(v.HEX.fullmatch(pre["state"]["auxiliary"])
+            and pre["state"]["auxiliary"] == post["state"]["auxiliary"],
+            "cached title images or other auxiliary assets changed")
     require(all(pre[k]==post[k] for k in ("machine","environment","expected_manifest"))
             and pre["evidence"] is None and post["evidence"]==evidence(root)
             and stamp(meta["utc"])<=stamp(pre["utc"])<stamp(post["utc"]),
@@ -494,7 +501,8 @@ def audit(root,plan,builds,kind):
     baseline = {k:meta[k] for k in ("title","data","shaders","runtime","script","tools","primary")}
     baseline.update(command=meta["command"][1:],bindings=BINDINGS,actual=actual,device=device,power_limit_w=limit,
                     machine=pre["machine"],extras=pre["extras"],environment=pre["environment"],
-                    history=pre["state"]["history"],game=meta["env"]["LARP_GAME_DIR"])
+                    history=pre["state"]["history"],auxiliary=pre["state"]["auxiliary"],
+                    game=meta["env"]["LARP_GAME_DIR"])
     run.update(arm=arm,before=pre["utc"],after=post["utc"],mouse=mouse,
                history_updated=[k for k in HISTORY if pre["state"]["history"][k]!=post["state"]["history"][k]],
                receipt=digest(root/"variant-after.json"))
