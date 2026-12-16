@@ -30,6 +30,8 @@ mod dependency_plan;
 mod early_copy_test;
 mod framecost;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod present_sources;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod record_arena;
 #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
 mod record_device_test;
@@ -5747,9 +5749,9 @@ struct TexUse {
     /// A list writes it ([`Named`]'s); else the lists only read it or
     /// state its layout.
     write: bool,
-    /// The layer takes it to a copy layout and back behind the lists, for
-    /// the copy of a texture read back (`crate::copyback::behind`): the
-    /// one layout change that is not the title's.
+    /// The layer temporarily changes the layout and restores it. This
+    /// includes readback copies (`crate::copyback::behind`) and, when
+    /// enabled, actual brackets recorded by the plain present list.
     bracket: bool,
 }
 
@@ -12299,7 +12301,14 @@ impl Host {
         let touch = if late {
             let from = submitted[queue];
             if own {
+                #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                let t = {
+                    let mut t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                    present_sources::declare(runs, &mut t);
+                    t
+                };
                 if queue == crate::queues::GRAPHICS {
                     self.graphics_lists(&t, floor);
                 } else {
@@ -16789,7 +16798,7 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
@@ -16803,7 +16812,7 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<(&std::sync::Arc<crate::resource::HostTexture>, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -16815,7 +16824,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
+                Some((plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
@@ -16909,12 +16918,12 @@ impl Host {
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
-        let shown = enhanced.as_deref().unwrap_or(shown);
+        let shown = enhanced.as_ref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0.as_ref(), plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
@@ -17014,10 +17023,23 @@ impl Host {
                 crate::barriers::ACCESS_COPY_SOURCE
             };
             let (mut read, mut unread) = crate::barriers::bracket(shown, access);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let mut sources = (slot.is_some() && !xefg && enhanced.is_none()
+                && sl_warped.is_none() && direct_warped.is_none() && clean.is_none()
+                && present_sources::enabled())
+                .then(|| present_sources::Planes::scene(shown, copy_src, &back, !read.is_empty()));
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(sources) = sources.as_mut() {
+                    sources.overlay(plane.0, &plane.0.texture, !there.is_empty());
+                }
                 read.extend(there);
                 unread.extend(from);
+            }
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let Some(sources) = sources {
+                copy.hold(Box::new(sources));
             }
             crate::barriers::record_textures(list, &read);
             if let Some(pass) = clean {

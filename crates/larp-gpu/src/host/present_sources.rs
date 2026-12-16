@@ -1,0 +1,188 @@
+//! Optional ownership and ordering for a queued plain desktop present.
+//! A copy list has no title resource handles to pass to HostList::uses.
+//! Keep the exact source owners on that recording and expose only reads
+//! and the layout changes which the original bracket already recorded.
+
+use super::{HostList, TexUse, Touch};
+use crate::resource::HostTexture;
+use std::sync::{Arc, Once, OnceLock};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
+
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PRESENT_SOURCES").is_some_and(|v| v == "1"))
+}
+
+struct Plane<T> {
+    owner: Arc<T>,
+    physical: usize,
+    bracket: bool,
+}
+
+pub(super) struct Planes<T> {
+    dest: usize,
+    planes: Vec<Plane<T>>,
+    refused: bool,
+}
+
+impl<T> Planes<T> {
+    fn new(dest: usize) -> Self {
+        Self { dest, planes: Vec::new(), refused: false }
+    }
+
+    // Physical identities are compared only, never used to recover an
+    // owner. Queue dependency keys are the same Arc identities as Named.
+    fn add(&mut self, owner: &Arc<T>, owned: usize, bound: usize, bracket: bool) {
+        if owned != bound || owned == 0 || owned == self.dest {
+            self.refused = true;
+            return;
+        }
+        for earlier in &mut self.planes {
+            let same = Arc::ptr_eq(&earlier.owner, owner);
+            if same != (earlier.physical == owned) {
+                self.refused = true;
+                return;
+            }
+            if same {
+                earlier.bracket |= bracket;
+                return;
+            }
+        }
+        self.planes.push(Plane { owner: owner.clone(), physical: owned, bracket });
+    }
+
+    fn declare(&self, touch: &mut Touch, identity: impl Fn(&T) -> usize) -> bool {
+        if self.refused || self.planes.is_empty()
+            || self.planes.iter().any(|p| p.physical != identity(&p.owner))
+        {
+            return false;
+        }
+        for plane in &self.planes {
+            let key = Arc::as_ptr(&plane.owner) as usize;
+            let usage = touch.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+            usage.bracket |= plane.bracket;
+        }
+        true
+    }
+}
+
+fn physical(copy: &HostTexture) -> usize {
+    copy.texture.as_raw() as usize
+}
+
+impl Planes<HostTexture> {
+    pub(super) fn scene(
+        owner: &Arc<HostTexture>,
+        source: &ID3D12Resource,
+        back: &ID3D12Resource,
+        bracket: bool,
+    ) -> Self {
+        let mut reads = Self::new(back.as_raw() as usize);
+        reads.add(owner, physical(owner), source.as_raw() as usize, bracket);
+        reads
+    }
+
+    pub(super) fn overlay(&mut self, owner: &Arc<HostTexture>, source: &ID3D12Resource, bracket: bool) {
+        self.add(owner, physical(owner), source.as_raw() as usize, bracket);
+    }
+}
+
+// execute_own has a single ready Touch. Insert dependencies before
+// graphics_lists examines earlier flights, and keep them in that same
+// Touch for later compute submissions. The ordinary recording owns the
+// Arcs through its next reset, which requires FINISHED >= flown. Never
+// hold a swap-chain backbuffer here (it must be releasable at resize).
+pub(super) fn declare(runs: &[&HostList], touch: &mut Touch) {
+    if !enabled() {
+        return;
+    }
+    static FIRST: Once = Once::new();
+    static REFUSED: Once = Once::new();
+    for list in runs {
+        let deferred = list.deferred();
+        for item in &deferred.held {
+            let Some(planes) = item.downcast_ref::<Planes<HostTexture>>() else { continue };
+            if planes.declare(touch, physical) {
+                FIRST.call_once(|| {
+                    let moved = planes.planes.iter().filter(|plane| plane.bracket).count();
+                    tracing::info!(sources = planes.planes.len(), moved, "present source owners and reads retained");
+                });
+            } else {
+                REFUSED.call_once(|| tracing::warn!("present source owner proof refused"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{bracketed, meet, untold};
+
+    #[test]
+    fn owns_each_unique_source_until_recycle_and_conflicts_with_writers() {
+        let scene = Arc::new(41usize);
+        let hud = Arc::new(57usize);
+        let weak = Arc::downgrade(&scene);
+        let key = Arc::as_ptr(&scene) as usize;
+        let mut planes = Planes::new(1);
+        planes.add(&scene, 41, 41, false);
+        planes.add(&hud, 57, 57, false);
+        planes.add(&scene, 41, 41, false);
+        assert_eq!(Arc::strong_count(&scene), 2);
+        drop(scene);
+        drop(hud);
+        let mut current = Touch::default();
+        assert!(planes.declare(&mut current, |v| *v));
+        assert_eq!(current.textures.len(), 2);
+        let mut peer = Touch::default();
+        peer.textures.insert(key, TexUse { write: false, bracket: false });
+        assert!(!meet(&current, &peer).order);
+        peer.textures.get_mut(&key).unwrap().write = true;
+        assert!(meet(&current, &peer).order && meet(&peer, &current).order);
+        assert!(weak.upgrade().is_some());
+        drop(planes);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn existing_transitions_order_named_and_untracked_readers_both_ways() {
+        let scene = Arc::new(9usize);
+        let key = Arc::as_ptr(&scene) as usize;
+        let mut planes = Planes::new(1);
+        for moved in [false, true, false] {
+            planes.add(&scene, 9, 9, moved);
+        }
+        let mut current = Touch::default();
+        assert!(planes.declare(&mut current, |v| *v));
+        assert!(current.textures[&key].bracket && !current.textures[&key].write);
+        let mut peer = Touch::default();
+        assert_eq!(untold(&current, &peer), 1);
+        assert_eq!(bracketed(&peer, &current, 0), 1);
+        peer.textures.insert(key, TexUse { write: false, bracket: false });
+        assert!(meet(&current, &peer).order && meet(&peer, &current).order);
+        assert_eq!(untold(&current, &peer), 0);
+        assert_eq!(bracketed(&peer, &current, 0), 0);
+    }
+
+    #[test]
+    fn stale_owner_alias_or_backbuffer_never_publishes_a_partial_set() {
+        let scene = Arc::new(9usize);
+        let alias = Arc::new(9usize);
+        for (owner, owned, bound) in [
+            (&scene, 9, 1), (&scene, 9, 0), (&scene, 0, 0),
+            (&scene, 1, 1), (&scene, 8, 8), (&alias, 9, 9),
+        ] {
+            let mut planes = Planes::new(1);
+            planes.add(&scene, 9, 9, false);
+            planes.add(owner, owned, bound, true);
+            let mut empty = Touch::default();
+            assert!(!planes.declare(&mut empty, |v| *v));
+            assert!(empty.textures.is_empty());
+        }
+        let mut planes = Planes::new(1);
+        planes.add(&scene, 9, 9, false);
+        assert!(!planes.declare(&mut Touch::default(), |_| 8));
+    }
+}
