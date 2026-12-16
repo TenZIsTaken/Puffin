@@ -1,12 +1,15 @@
 //! Private inventory of the original fullscreen draw, with an optional
 //! same-list image comparison. No standalone replay format accepts this.
 
+mod bundle;
 mod call;
 mod compact;
 mod twin;
 pub(crate) mod vertex;
 
 pub(super) use call::Draw;
+
+type GradeLease = Option<Box<crate::descriptor::host::grade_bundle::GradeBundle>>;
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -51,6 +54,19 @@ const ENTRIES: [(usize, u32); 26] = [
     (1, 33),
 ];
 const TABLE_BYTES: usize = 4 * ENTRIES.len();
+
+/// A staged slot can have been named by a different draw on the same
+/// list. Verify the current replacement's table-read obligations too.
+pub(crate) fn binding_contract(ps: &crate::pipeline::host::Stage) -> bool {
+    use larp_shader::ResourceType::{Cbv, Srv};
+    ENTRIES.iter().enumerate().all(|(i, &(table, k))| {
+        let want = if i < 3 { Cbv } else { Srv };
+        ps.plan.tables.iter().find(|p| usize::from(p.slot) == table).is_some_and(|p| {
+            p.every_slot && p.halves.is_empty()
+                && p.named.get(k as usize).copied().flatten() == Some(want)
+        })
+    })
+}
 
 struct Request {
     path: PathBuf,
@@ -258,7 +274,7 @@ fn lookup_words(
         }
     }
     let compact = p.grade.as_ref()
-        .filter(|t| t.variant == crate::pipeline::host::grade::Variant::Compact && staged.is_some())
+        .filter(|t| t.variant != crate::pipeline::host::grade::Variant::Constants && staged.is_some())
         .and_then(|_| compact::observe(state, list.id(), heap_key, chunk_key, [ud[8], ud[9]], capacity))
         .and_then(|packet| packet.stage(list, host.shifts_buffer()?));
     Some(Lookup { buffer, staged, compact })
@@ -446,14 +462,20 @@ pub(super) fn indirect(state: &State, kind: u32) {
 }
 
 #[inline]
-pub(super) fn begin(state: &State, list: &HostList, draw: Draw) -> Option<Box<Pending>> {
+pub(super) fn begin(state: &mut State, list: &HostList, draw: Draw) -> Option<Box<Pending>> {
     let (request, p, presented) = candidate(state, Site::Draw(draw))?;
     // Consume even a rejected attempt. Never keep allocating on failure.
-    if request.claimed.swap(true, Relaxed) {
+    if request.claimed.swap(true, Relaxed) || state.grade_lease.is_some() {
         return None;
     }
     tracing::info!(presented, ?draw, list = list.id(), "fullscreen inventory claimed grading command");
-    match record(state, list, p, request, presented, draw) {
+    let mut lease = None;
+    let result = record(state, list, p, request, presented, draw, &mut lease);
+    // Even a failed readback can follow a successfully recorded draw.
+    if lease.is_some() {
+        state.grade_lease = lease;
+    }
+    match result {
         Ok(pending) => Some(Box::new(pending)),
         Err(reason) => {
             tracing::warn!(reason, presented, "fullscreen inventory refused");
@@ -469,6 +491,7 @@ fn record(
     request: &'static Request,
     presented: u64,
     draw: Draw,
+    lease: &mut GradeLease,
 ) -> Result<Pending, &'static str> {
     let ps = &p.stages[1];
     if state.host_pipeline != p.pso.as_raw() as usize
@@ -570,7 +593,7 @@ fn record(
     let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
         let images = match &mut words {
             Some(Lookup { staged: Some(staged), compact, .. }) => {
-                twin::record(state, p, list, &target.texture, shape, *staged, compact.take(), draw)
+                twin::record(state, p, list, &target.texture, shape, *staged, compact.take(), draw, lease)
             }
             Some(_) => Err("ambiguous staged constant placement"),
             None => Err("unresolved GPU table"),

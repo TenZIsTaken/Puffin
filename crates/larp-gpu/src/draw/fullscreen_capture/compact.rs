@@ -11,7 +11,7 @@ const CAPTURE: u64 = BYTES + 3 * 4;
 
 pub(super) struct Proof {
     pub(super) gpu: u64,
-    packet: Packet,
+    pub(super) packet: Packet,
     readback: Copy,
 }
 

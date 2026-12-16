@@ -674,6 +674,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Private one-shot draw only. Its 23 copied SRVs still depend on
+    /// the original recording's staged views and single-slot resources.
+    #[cfg(feature = "replay")]
+    grade_lease: Option<Box<crate::descriptor::host::grade_bundle::GradeBundle>>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -1829,6 +1833,13 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        // A second submission of this recording must never see expired
+        // descriptors, even though its capture would later be discarded.
+        // State::clear or Drop releases all holds after the final use.
+        #[cfg(feature = "replay")]
+        if self.grade_lease.is_some() {
+            return;
+        }
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         self.projections.clear();
         self.memo.clear();
@@ -4137,6 +4148,8 @@ impl State {
             host_heaps,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             record_view_heap,
+            #[cfg(feature = "replay")]
+            grade_lease,
             heap_tables,
             dynamic,
             held,
@@ -4235,6 +4248,10 @@ impl State {
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         { *record_view_heap = 0; }
         *heap_tables = [(0, 0); 2];
+        #[cfg(feature = "replay")]
+        {
+            *grade_lease = None;
+        }
         dynamic.reuse();
         held.reuse();
         live.end();

@@ -2,6 +2,8 @@
 //! original draw. Both passes start with identical target bytes. Never
 //! change the game's descriptors, command-list heaps or displayed pixels.
 use super::*;
+use super::super::{At, Built, PERSISTENT_FAST, Source};
+use crate::descriptor::host::grade_bundle::GradeBundle;
 use crate::descriptor::{self, DecodedRecord, View};
 use crate::pipeline::host::grade::{self, Parameter};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,6 +25,16 @@ pub(super) fn staged_words(
     Some([*words.get(42)?, words[41], words[40]])
 }
 
+pub(super) fn standing(state: &State, at: At) -> Option<&Built> {
+    Some(match at {
+        At::Slot(slot) => state.table_slots[0].get(usize::from(slot))?.built.as_ref(),
+        At::Persistent(i) if (i as usize) < PERSISTENT_FAST => {
+            state.persistent_fast.get(i as usize)?.as_deref()?
+        }
+        At::Persistent(i) => state.persistent.get(&i)?.as_ref(),
+    })
+}
+
 /// Optional live stamp is mandatory for the packed descriptor indices.
 /// Preserve the older three-CBV trial's independent admission check.
 pub(super) fn placed(
@@ -34,7 +46,6 @@ pub(super) fn placed(
     base: u32,
     live: Option<u64>,
 ) -> Option<(u64, &[u32])> {
-    use super::super::{At, PERSISTENT_FAST, Source};
     let scratch = state.scratch.tables.as_deref()?;
     let mut found = scratch.starts.iter().filter(|p| p.slot == slot);
     let p = found.next()?;
@@ -49,13 +60,7 @@ pub(super) fn placed(
     let words = match p.source {
         Source::Own(start) => scratch.words.get(start..start.checked_add(p.len)?)?,
         Source::Table(at) => {
-            let built = match at {
-                At::Slot(slot) => state.table_slots[0].get(usize::from(slot))?.built.as_ref(),
-                At::Persistent(i) if (i as usize) < PERSISTENT_FAST => {
-                    state.persistent_fast.get(i as usize)?.as_deref()?
-                }
-                At::Persistent(i) => state.persistent.get(&i)?.as_ref(),
-            };
+            let built = standing(state, at)?;
             if !built.made
                 || live.is_some_and(|serial| (built.part, built.live) != (state.part, serial))
                 || built.list != list
@@ -75,6 +80,7 @@ pub(super) fn placed(
 pub(super) struct Images {
     variant: grade::Variant,
     packed: Option<compact::Proof>,
+    bundle: Option<(u32, u32)>,
     heap_start: u64,
     expected: [u32; 3],
     aligned: [bool; 3],
@@ -111,7 +117,8 @@ fn constants(state: &State) -> Option<[Constants; 3]> {
         return None;
     }
     let heap = descriptor::heap(state.heaps[0] as This);
-    let range = heap.host()?.bound_heap_range()?;
+    let host = heap.host()?;
+    let range = host.bound_heap_range()?;
     let resolve = |i: usize| {
         let handle = base.checked_add(32 * u64::from(ENTRIES[i].1))?;
         if heap.handle(heap.index(handle)?)? != handle {
@@ -128,6 +135,12 @@ fn constants(state: &State) -> Option<[Constants; 3]> {
         let word = inline_word(range, address, size, PADDED[i])?;
         let shadow = crate::heapfeed::copy_holding(address, u64::from(size))?;
         let offset = shadow.offset_in(address)?;
+        // The ordinary range is also published on a failed or unverified
+        // descriptor creation. Require the exact fixed buffer's receipt.
+        #[cfg(all(windows, not(feature = "diagnostics")))]
+        if u64::from(host.fed_raw_offset(shadow, address, size, PADDED[i])?) != offset {
+            return None;
+        }
         if offset != address - range.0 || shadow.left(address) < PADDED[i] {
             return None;
         }
@@ -317,6 +330,19 @@ impl Pair {
     }
 }
 
+fn bias_word([a, b, c]: [u32; 3]) -> u32 {
+    a | (b << 8) | (c << 16)
+}
+
+fn apply_bundle(list: &ID3D12GraphicsCommandList, prefix: u32, lease: &GradeBundle) {
+    // SAFETY: the pinned bundle root appends three CBVs, a bias word
+    // and one range of 23 SRVs in the currently bound view heap.
+    unsafe {
+        list.SetGraphicsRoot32BitConstant(prefix + 3, bias_word(lease.shifts()), 0);
+        list.SetGraphicsRootDescriptorTable(prefix + 4, lease.gpu());
+    }
+}
+
 pub(super) fn record(
     state: &State,
     p: &HostPipeline,
@@ -326,6 +352,7 @@ pub(super) fn record(
     staged: [u32; 3],
     packet: Option<compact::Proof>,
     draw: Draw,
+    lease: &mut GradeLease,
 ) -> Result<Images, &'static str> {
     let twin = p.grade.as_deref().ok_or("pipeline")?;
     if list.compute || !state.topology_set || !draw.supported(state.topology, state.host_topology)
@@ -340,11 +367,20 @@ pub(super) fn record(
     }
     let targets = Pair::allocate(real, state.target_views[0].desc(), twin).ok_or("target copy")?;
     let mut extra = [0; 4];
+    let mut table = None;
     let packed = match twin.variant {
         grade::Variant::Constants => None,
         grade::Variant::Compact => {
             let packet = packet.ok_or("missing authoritative slot lists")?;
             extra[3] = packet.gpu;
+            Some(packet)
+        }
+        grade::Variant::Bundle => {
+            if !binding_contract(&p.stages[1]) {
+                return Err("grading shader binding contract");
+            }
+            let packet = packet.ok_or("missing original descriptor sources")?;
+            table = Some(bundle::publish(state, list, &packet.packet)?);
             Some(packet)
         }
     };
@@ -373,13 +409,18 @@ pub(super) fn record(
     // control first so a failed control copy cannot leave the twin bound.
     targets.draw(list, real, draw);
     let repeat = copy(list, &targets.texture, shape).ok_or("repeat readback")?;
+    *lease = table;
     apply(&list.list, &twin.root, &twin.pso, &stable, &extra[..twin.variant.count() as usize]);
+    if let Some(held) = lease.as_deref() {
+        apply_bundle(&list.list, stable.len() as u32, held);
+    }
     targets.draw(list, real, draw);
     apply(&list.list, &p.root, &p.pso, &stable, &[]);
     let trial = copy(list, &targets.texture, shape).ok_or("trial readback")?;
     Ok(Images {
         variant: twin.variant,
         packed,
+        bundle: lease.as_deref().map(|b| (b.first(), bias_word(b.shifts()))),
         heap_start: cbvs[0].shadow.span().0,
         expected: cbvs.map(|c| c.word),
         aligned,
@@ -401,6 +442,10 @@ impl Images {
         .map_err(io::Error::other)?;
         if let Some(packet) = self.packed {
             packet.save(report)?;
+        }
+        if let Some((first, bias)) = self.bundle {
+            writeln!(report, "twin_bundle_first={first}\ntwin_bundle_count=23\ntwin_bundle_bias={bias}")
+                .map_err(io::Error::other)?;
         }
         for (name, image) in [("repeat", self.repeat), ("trial", self.trial)] {
             let file = std::fs::File::create_new(dir.join(format!("{name}.bin")))?;

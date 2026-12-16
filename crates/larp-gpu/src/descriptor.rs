@@ -114,6 +114,13 @@ impl Heap {
             .as_deref()
     }
 
+    /// Borrow the exact published heap for a recording-lifetime lease.
+    /// Never attempt a fresh initialization from an observation.
+    #[cfg(feature = "replay")]
+    pub(crate) fn published_owner(&self) -> Option<Arc<host::HostHeap>> {
+        self.host.get()?.clone()
+    }
+
     /// The handle of descriptor `index` of this heap.
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);

@@ -7,6 +7,8 @@ use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::s;
 
+mod fixed;
+
 fn bytecode(data: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE {
         pShaderBytecode: data.as_ptr().cast(),
@@ -18,7 +20,7 @@ fn bytecode(data: &[u8]) -> D3D12_SHADER_BYTECODE {
 #[ignore = "single offscreen device check, no timing"]
 fn hardware_grade_twin_restores_original() {
     let h = host::offline_host().expect("hardware device");
-    for variant in [grade::Variant::Constants, grade::Variant::Compact] {
+    for variant in [grade::Variant::Constants, grade::Variant::Compact, grade::Variant::Bundle] {
         exercise(h, variant);
     }
 }
@@ -53,7 +55,9 @@ fn exercise(h: &host::Host, variant: grade::Variant) {
     )
     .unwrap();
     let alt = host::compile(
-        if variant == grade::Variant::Compact {
+        if variant == grade::Variant::Bundle {
+            fixed::SHADER
+        } else if variant == grade::Variant::Compact {
             "cbuffer D:register(b131,space1){uint4 indices[6];} cbuffer R:register(b128,space1){uint red;}
             cbuffer G:register(b129,space1){uint green;} cbuffer B:register(b130,space1){uint blue;}
             float4 main():SV_Target0 { return float4(red,green,blue,indices[5].z)/255; }"
@@ -169,14 +173,18 @@ fn exercise(h: &host::Host, variant: grade::Variant) {
         l.ClearRenderTargetView(targets.original, &[1.; 4], None);
     }
     list.note_gpu_work();
+    let views = (variant == grade::Variant::Bundle).then(|| fixed::Views::new(h, l));
     apply(l, &root, &pso, &stable, &[]);
     let draw = Draw::Direct([3, 1, 0, 0]);
     targets.draw(&list, &real, draw);
     let mut results = vec![copy(&list, &targets.texture, shape).unwrap()];
     let mut checked = Vec::new();
     let compact = variant == grade::Variant::Compact;
-    for (red, alpha) in [(base, 127), (base + 768, 127), (base, 79)]
-        .into_iter().take(if compact { 3 } else { 2 })
+    // Fixed includes a wrong table of the correct SRV shapes, then the
+    // original immutable run again before restoring the control.
+    let trials = if views.is_some() { 4 } else if compact { 3 } else { 2 };
+    for (red, alpha) in [(base, 127), (base + 768, 127), (base, 79), (base, 127)]
+        .into_iter().take(trials)
     {
         let mut extra = vec![red, base + 256, base + 512];
         if compact {
@@ -191,6 +199,9 @@ fn exercise(h: &host::Host, variant: grade::Variant) {
             &stable,
             &extra,
         );
+        if let Some(views) = &views {
+            apply_bundle(l, stable.len() as u32, views.lease(alpha == 79));
+        }
         targets.draw(&list, &real, draw);
         apply(l, &root, &pso, &stable, &[]);
         results.push(copy(&list, &targets.texture, shape).unwrap());
@@ -204,6 +215,7 @@ fn exercise(h: &host::Host, variant: grade::Variant) {
     list.release();
     // SAFETY: synchronous completion precedes reading all images and CBVs.
     unsafe { d.GetDeviceRemovedReason().unwrap() };
+    drop(views);
     for proof in checked {
         let mut data = String::new();
         proof.save(&mut data).unwrap();

@@ -10,6 +10,9 @@
 
 use std::sync::Mutex;
 
+#[cfg(feature = "replay")]
+pub(crate) mod grade_bundle;
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -1549,7 +1552,7 @@ impl HostHeap {
         self.shifts
             .as_ref()
             .and_then(|s| s.1.shape.get(index as usize))
-            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .map_or(0, |a| public_shape(a.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// The table's buffer, for a list to hold.
@@ -2045,7 +2048,7 @@ impl HostHeap {
         let confirmed = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index));
         self.publish_slot(index);
         self.set_shift(index, 0);
-        self.set_slot_shape(index, 11);
+        self.set_slot_shape(index, buffer_shape(11, confirmed));
         self.keep_shown(index, buffer);
         confirmed
     }
@@ -3281,6 +3284,22 @@ pub(super) fn publish_view_descriptor(
     }
 }
 
+// Internal replay metadata only. The shader shape occupies the low four
+// bits. Preserve both UAV (0x40) and component (0x80) flags unchanged.
+// A failed TryCreate can leave an older slot intact. A void creation
+// supplies no positive evidence either. Never infer success from shape.
+const BUFFER_CONFIRMED: u8 = if cfg!(feature = "replay") { 0x20 } else { 0 };
+
+#[inline]
+fn buffer_shape(shape: u8, confirmed: bool) -> u8 {
+    if confirmed && matches!(shape, 10 | 11) { shape | BUFFER_CONFIRMED } else { shape }
+}
+
+#[inline]
+fn public_shape(metadata: u8) -> u8 {
+    metadata & !BUFFER_CONFIRMED
+}
+
 /// Records the encoded DXIL SRV/UAV shape currently held at host slot `index`.
 #[inline]
 pub(super) fn write_slot_shape<B>(shifts: Option<&Shifts<B>>, index: u32, shape: u8) {
@@ -3872,7 +3891,7 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    let confirmed = crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3881,7 +3900,7 @@ fn buffer_srv_on(
         window.map(|w| w.2),
         offset,
     );
-    let shape = srv_desc_shape(Some(&desc), None);
+    let shape = buffer_shape(srv_desc_shape(Some(&desc), None), confirmed);
     Some((on_grid, shift, shape))
 }
 

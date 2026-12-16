@@ -8,11 +8,13 @@ pub(crate) const ORIGINAL: &str =
     "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e";
 pub(crate) const TRIAL: &str = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54";
 pub(crate) const COMPACT: &str = "47335340d789ac73c661cb9f74d795c3ef240898e17ae43d08ab65ce803fd2b1";
+pub(crate) const BUNDLE: &str = "30dfff441923b992c3cae67a454015a9f750df1bf45bfec142b4e6c3e440cfbe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Variant {
     Constants,
     Compact,
+    Bundle,
 }
 
 impl Variant {
@@ -20,6 +22,7 @@ impl Variant {
         match self {
             Self::Constants => TRIAL,
             Self::Compact => COMPACT,
+            Self::Bundle => BUNDLE,
         }
     }
 
@@ -27,13 +30,14 @@ impl Variant {
         match (len, digest) {
             (15928, TRIAL) => Some(Self::Constants),
             (15116, COMPACT) if cfg!(all(windows, not(feature = "diagnostics"))) => Some(Self::Compact),
+            (15984, BUNDLE) if cfg!(all(windows, not(feature = "diagnostics"))) => Some(Self::Bundle),
             _ => None,
         }
     }
 
     pub(crate) fn count(self) -> u32 {
         match self {
-            Self::Constants => 3,
+            Self::Constants | Self::Bundle => 3,
             Self::Compact => 4,
         }
     }
@@ -71,7 +75,7 @@ fn program() -> Option<(&'static [u8], Variant)> {
             let mut data = Vec::new();
             std::fs::File::open(path)
                 .ok()?
-                .take(15929)
+                .take(15985)
                 .read_to_end(&mut data)
                 .ok()?;
             let variant = Variant::identify(data.len(), blake3::hash(&data).to_hex().as_str())?;
@@ -108,7 +112,8 @@ fn eligible(desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> bool {
 }
 
 fn layout(params: &[D3D12_ROOT_PARAMETER1], variant: Variant) -> Option<Vec<Parameter>> {
-    if root_param_dwords(params).checked_add(2 * variant.count())? > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+    let extra = 2 * variant.count() + if variant == Variant::Bundle { 2 } else { 0 };
+    if root_param_dwords(params).checked_add(extra)? > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
         return None;
     }
     params
@@ -213,6 +218,39 @@ fn make(
                     ShaderRegister: reg,
                     RegisterSpace: ROOT_CBV_SPACE,
                     Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        });
+    }
+    // Preserve SRV bounds checks including the three raw buffers. Each
+    // descriptor is an exact copy into a private, immutable visible run.
+    let range = D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 23,
+        BaseShaderRegister: 0,
+        RegisterSpace: 2,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    if variant == Variant::Bundle {
+        extended.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 131,
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        });
+        extended.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -333,6 +371,12 @@ mod tests {
         assert!(layout(&[param(59)], Variant::Constants).is_none());
         assert!(layout(&[param(56)], Variant::Compact).is_some());
         assert!(layout(&[param(57)], Variant::Compact).is_none());
+        assert!(layout(&[param(56)], Variant::Bundle).is_some());
+        assert!(layout(&[param(57)], Variant::Bundle).is_none());
+        assert_eq!(Variant::identify(15984, COMPACT), None);
+        assert_eq!(Variant::identify(15928, BUNDLE), None);
+        #[cfg(all(windows, not(feature = "diagnostics")))]
+        assert_eq!(Variant::identify(15984, BUNDLE), Some(Variant::Bundle));
         assert_eq!(Variant::identify(15928, TRIAL), Some(Variant::Constants));
         assert_eq!(Variant::identify(15928, COMPACT), None);
         assert_eq!(Variant::identify(15116, TRIAL), None);

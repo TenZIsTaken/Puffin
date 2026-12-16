@@ -165,6 +165,13 @@ fn archived_graphics_driver() {
             }
             eprintln!("draw record {first}+{ps} words={words}");
         }
+        if pso.grade.as_ref().is_some_and(|t| t.variant == crate::pipeline::host::grade::Variant::Bundle) {
+            let ps = &pso.stages[1];
+            assert!(crate::draw::fullscreen_capture::binding_contract(ps),
+                "grading PS table requirements {:?}", ps.plan.tables.iter().map(|p| {
+                    (p.slot, p.every_slot, &p.named, &p.halves)
+                }).collect::<Vec<_>>());
+        }
         twins += usize::from(pso.grade.is_some());
         eprintln!(
             "accepted {key} {first}+{ps} words={words} replacements={replacements} twin={}",

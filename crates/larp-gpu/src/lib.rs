@@ -15,6 +15,13 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// The isolated hardware-test binary can opt into the launcher's exact
+// runtime via the same two linker exports. Normal test binaries leave
+// these data symbols unexported and need no local D3D12 installation.
+#[cfg(all(test, windows, feature = "replay"))]
+#[path = "../../../apps/larp/src/agility.rs"]
+mod test_agility;
+
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
