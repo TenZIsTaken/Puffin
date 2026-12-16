@@ -902,6 +902,34 @@ Status conveyed to operator. The historical B01/B04 original planner average was
 
 The SDK batch tests/integrated-compiler-01 used adaptive-01 with all five post-freeze compiler options. All 137 sources emitted all 208 variants with no declines. scripts/translation_compiler_batch.py verified fresh BLAKE3 for every container, unchanged layout and settings except the five explicit switches, 202 unchanged binaries and all six changed binaries byte-identical to individually checked targets. Proof SHA-256 d5011cb956daeb6b763bb2d131dae124ddeb929537bcc2c5fa9f484b55384c97. Discovery05 dry run started around 11:47:13. Offline builds are stopped. Do not run supplemental hardware work concurrently with the title.
 
+### 16 December, 11:50 UTC — Discovery05 interrupted before collection
+
+The standalone dry run verified receipt 56a0ee4e…18f17, stage and executable pins, no competing processes, primary [0,0,3840,2160], free commit 31,198,564,352 bytes and 581,086,879,744 free disk. Ran one isolated render06 B with the declared unscored switches. Loaded 87,868 manifest rows, 6,892 hits at both checkpoints, zero misses. **Excluded** on the first stick marker at 11:50:03.589 UTC. All 260 observations of the visible window showed background focus from its first appearance, seven at the original size and 253 at full 4K. Primary unchanged. This was an initial focus failure. There is no evidence of a mouse bump or a causal link to any particular application. The watchdog closed the child, which exited with status 0. Keep INVALID.txt and the entire cache. Telemetry SHA-256 04dd03445986c3745ac1d68d6011561cc32fb9c52f9899957737b2bfc64e698d. Review preserved the failed state with four structural reports under variants/render06/Discovery05-analysis and both pass flags false. No physical image, no copy replay, no valid route or score. Do not use loading windows as gameplay evidence. No automatic replacement.
+
+The launched cache changed. Three title ledgers and both DirectStorage files grew, the manifest was replaced and has one more row. Keep the exact failed directory as evidence and never treat it as the verified warm cache. No edits or restoration. Future prepared caches need private independent byte snapshots before launch. The next release is built from a clean pinned commit in a new private directory.
+
+### 16 December, 11:52 UTC — Direct comparison of extracted decisions on RTX 5070 Ti
+
+One clear offscreen period after the diagnostic, driver 621.24. Preflight 3% GPU utilization at 35.89 W and 44.3 °C, no conflicting jobs. tests/selector-native-03. Independent verification log SHA-256 3311b40ddf34f307388f6d9a7bbfc4f239096b5d7967bf6a2b8443c2615de61f and report 6893f44fb713d12482715341ba46a24b6cfde75057acafab1116bbee877c3ded. All 40 exact checks at 131,072 invocations per dispatch. Repeated verification, 160 timed dispatches and 20 additional checks, no differences. measure.log SHA-256 bea8952f69d2b4cb0b4d74e14232725f560398a0a56db2313fc1d51d382412b1 and report 6aceb2763bb54054fb942b8c65cbc760f3fad3145791dc840a3aa019e6df9e6f. Medians in microseconds and within-block ratios. A and D are the same original. C reads fewer input words where possible.
+
+| Profile | Original A | Compiler B | Direct C | Original D | Median A/B | Median B/C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scalar uniform | 4.048 | 4.240 | 4.080 | 4.064 | 0.965 | 1.040 |
+| Scalar divergent | 9.728 | 5.824 | 5.632 | 9.408 | 1.652 | 1.029 |
+| Wave uniform | 18.256 | 14.512 | 12.576 | 18.192 | 1.265 | 1.171 |
+| Wave divergent | 17.408 | 16.736 | 14.400 | 17.952 | 1.025 | 1.150 |
+| Wave mixed | 13.536 | 12.096 | 11.664 | 13.376 | 1.083 | 1.043 |
+
+The scalar divergent paired ratios 1.495–1.911 cleared that profile's A/D range 0.959–1.170. Uniform scalar has higher median time on B. Wave divergent and mixed overlap noise. Wave uniform and divergent B remain well behind C. One block, no extrapolation to the original full program or a frame. Need actual divergence frequencies, whole-program timings and broader controls. Investigate how to avoid unused paired loads subject to defined inactive values, shift arithmetic and exact resource validity.
+
+### 16 December, 12:02 UTC — Startup and next release
+
+Isolated display rehearsal at [1280,720,2560,1440] on the 4K screen. The first three helper runs observed a Python launcher PID instead of its panel. The fourth used the actual process and Windows declined ordinary foreground activation. The passive panel07-01 test observed a normal Computer Use activation at 15.703 seconds. No click, keyboard input, window move or system changes. Use only explicit activation of the uniquely identified private Puffin presentation window if necessary before the route. New startup guard requires sustained early foreground plus existing route checks. Close on loss or failure. No interventions during the route.
+
+8239189 adds only the five option declarations and reader tests to 76672df. Fifteen variant tests and 28 history checks passed. Private build_variant07.ps1 archives exactly 8239189a886b7c1e5fa2272de4fd8e3b038155e8, matching previously verified compiler sources. Work in progress on packed cursor is outside this archive. New render07 B plan SHA-256 43b80c462c7fbbfe188f6cb180a5b9bb040b6d59d9f42fcaaef981563425df3f is render06 B plus the five explicitly verified options. Excludes shared prefix because its isolated tile and short workloads regressed. Source archive SHA-256 d9dc04dfb4d8e73f185aaef2168db73034e62d8e447875d3fdafc7a79dbf01de. Private prepare_control07.py self-test passed. Build session 22921, release.log in variants/render07. New verification requires a distinct shader key for every compiler option and exact supplemental state coverage.
+
+release-seven-01 with the actual 13 compiler settings. Both 1cd9 forms, 5cf0, 940c and be6c match the verified binaries. adc5 differs as expected because the separate prefix path adds two blocks. The first control pair erroneously included the prefix switch. Keep those files separate. release-base-02 exactly reproduced batch-base-01 adc5. release-address-02 and release-seven-01 independently verified 8,573 → 8,480 → 8,420 operations at all shifted loop sites. tests/release-seven-01-proof.json SHA-256 c0275b8da0fe4fea0d2bfb2c3b67e03571140752612e3b79ed774a20da0b7cde. Use scripts/translation_release_lighting.py with observed-01/adaptive-01 followed by those three directories. No game performance comparison yet.
+
 ## Priorities and next measurements
 
 1. Reduce marked GPU work and gaps on the expensive graphics path. Prioritize the mesh and pixel pairs, check real output and measure both GPU cost and CPU preparation under matched workloads. Confirm that less root traffic outweighs new device reads. Keep the [physical shader interface](windows-dense-user-data.md) available as fallback.

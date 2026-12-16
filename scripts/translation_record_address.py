@@ -127,7 +127,7 @@ def evaluate(inputs, reads, expr):
     return tuple(arg(op.args[2]) for op in reads)
 
 
-def inspect(ops, original):
+def inspect(ops, original, *, shared=True):
     blocks = defaultdict(list)
     defs = {}
     for op in ops:
@@ -137,7 +137,8 @@ def inspect(ops, original):
             defs[op.result] = op
     require(all(b[-1].name == "term" for b in blocks.values()), "missing terminator")
     scratch, anchors, values, detail = set(), {}, {}, {}
-    for h, stride in HEADS.items():
+    for site, stride in HEADS.items():
+        h = site if shared else site-2
         step = counters(blocks, h, h if stride == 60 else h+5, defs)
         bias, raw, expr = expression(blocks, h, step)
         require(len(raw) == (5 if stride == 60 else 10), "wrong raw read count")
@@ -182,11 +183,11 @@ def inspect(ops, original):
     return stream, values, detail
 
 
-def compare(control, trial):
+def compare(control, trial, *, shared=True):
     require((control.abi, control.deps, control.rows, control.accesses) ==
             (trial.abi, trial.deps, trial.rows, trial.accesses), "changed mesh interface")
-    left, a, base = inspect(control.ops, True)
-    right, b, after = inspect(trial.ops, False)
+    left, a, base = inspect(control.ops, True, shared=shared)
+    right, b, after = inspect(trial.ops, False, shared=shared)
     require(a == b, "raw byte address mismatch")
     require(left == right, "changed residual program")
     return dict(original=len(control.ops), candidate=len(trial.ops),

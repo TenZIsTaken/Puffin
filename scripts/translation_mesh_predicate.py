@@ -254,11 +254,12 @@ def vector(graph, h, start, count, gate):
     return ops
 
 
-def predict(ops):
+def predict(ops, *, shared=True):
     """Construct the only permitted graph directly from the control."""
     graph = Graph(ops)
     removed, substitutions, moved, insert, proofs = set(), {}, set(), {}, {}
-    for h,count in SITES.items():
+    for site,count in SITES.items():
+        h = site if shared else site-2
         edges, variables, loads = gates(graph,h)
         x,p,q,k,r = variables
         checks = []
@@ -338,14 +339,14 @@ def normal(ops):
         yield op.block, op.name, op.traits, tuple(args), op.result is not None
 
 
-def compare(control,trial):
+def compare(control,trial, *, shared=True):
     require((control.abi,control.deps,control.rows,control.accesses) ==
             (trial.abi,trial.deps,trial.rows,trial.accesses), "mesh ABI or output access changed")
     # Acyclic local SSA uses are required before interpreting booleans.
     # Only incoming phi edges may point forward in the decoded stream.
     for _ in normal(control.ops):
         pass
-    expected,proofs = predict(control.ops)
+    expected,proofs = predict(control.ops, shared=shared)
     require(len(expected)==len(trial.ops), "unexpected operation count")
     Graph(trial.ops)
     for i,(left,right) in enumerate(zip(normal(expected),normal(trial.ops),strict=True)):
