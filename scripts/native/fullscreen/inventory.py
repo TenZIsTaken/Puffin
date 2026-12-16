@@ -6,10 +6,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import fullscreen_reference as ref
+from native.fullscreen import physical
 
 ORIGINAL = "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e"
 TRIAL = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54"
@@ -86,7 +88,7 @@ def bundle_fields(fields):
 
 def parse(data):
     lines = data.splitlines()
-    if not lines or lines[0] not in ("FS_PROBE_1", "FS_PROBE_2", "FS_PROBE_3"):
+    if not lines or lines[0] not in ("FS_PROBE_1", "FS_PROBE_2", "FS_PROBE_3", "FS_PROBE_4"):
         raise ValueError("unknown probe format")
     fields = {}
     for line in lines[1:]:
@@ -101,7 +103,7 @@ def parse(data):
     ):
         if fields[key] != expected:
             raise ValueError("unexpected draw or unsupported eligibility claim")
-    if lines[0] == "FS_PROBE_3":
+    if lines[0] in ("FS_PROBE_3", "FS_PROBE_4"):
         if (fields.get("submission_receipt") != "launcher"
                 or not re.fullmatch("[1-9][0-9]{0,19}", fields.get("list", ""))
                 or int(fields["list"]) >= 2**64):
@@ -261,12 +263,61 @@ def recording(directory, fields, digest):
     return dict(list=int(fields["list"]), submissions=1, inventory_blake3=digest)
 
 
-def inspect(directory):
+def dynamic(f, mode):
+    """Join the live VS selector and exact output state to the immutable PSO."""
+    check = physical.check
+    expected = {"dynamic_" + name for name in ("viewport", "scissor", "rtv", "blend", "stencil", "vertex")}
+    check({k for k in f if k.strip().lower().startswith("dynamic_")} == expected, "unexpected dynamic fields")
+    width, height = decimal(f, "width"), decimal(f, "height")
+    vp = dwords(f["dynamic_viewport"], 6)
+    scissor = dwords(f["dynamic_scissor"], 4)
+    blend = dwords(f["dynamic_blend"], 4)
+    stencil = physical.uint(f["dynamic_stencil"], 255)
+    # Check the full GetDesc evidence independently of the typed RTV.
+    target = re.fullmatch(
+        r"D3D12_RESOURCE_DESC \{ Dimension: D3D12_RESOURCE_DIMENSION\(3\), Alignment: (?:0|65536), "
+        rf"Width: {width}, Height: {height}, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT\(24\), "
+        r"SampleDesc: DXGI_SAMPLE_DESC \{ Count: 1, Quality: 0 \}, Layout: D3D12_TEXTURE_LAYOUT\(0\), "
+        r"Flags: D3D12_RESOURCE_FLAGS\(([15])\) \}", f.get("target", ""))
+    check(target, "unverified target allocation")
+    check(vp == list(struct.unpack("<6I", struct.pack("<6f", 0, 0, width, height, 0, 1)))
+          and scissor == [0, 0, width, height] and f["rtv"] == "Some((24, 4))"
+          and dwords(f["dynamic_rtv"], 4) == [24, 4, 0, 0] and f["format"] == "24"
+          and all((w & 0x7f800000) != 0x7f800000 for w in blend)
+          and f["stencil"] == f"Some({stencil})", "inconsistent fullscreen output state")
+    vertex = dwords(f["dynamic_vertex"], 4 if mode == "indexed" else 12)
+    if "physical_vs" in f:
+        check(f["vs_b128_space1"].startswith("cbv param=1 "), "wrong VS constant root")
+        if mode == "indexed":
+            check(f["vs_texture"].startswith("Texture2D source=Word(2) b0_param=0 ")
+                  and vertex[1] == 0 and vertex[2] == physical.array(f, "vs_physical_srv", 14)[0],
+                  "wrong indexed vertex texture")
+        else:
+            check(f["vs_texture"].startswith("Texture2D source=Table(2) b0_param=0 "),
+                  "wrong table vertex texture")
+    return dict(viewport=vp, scissor=scissor, blend=blend, stencil=stencil, vertex=vertex,
+                target_flags=int(target[1]))
+
+
+def inspect(directory, *, require_physical=False):
     path = directory / "inventory.txt"
+    physical.regular(directory, directory=True)
+    physical.regular(path)
     if path.stat().st_size > 65536:
         raise ValueError("oversized inventory")
     data = path.read_bytes()
     fields = parse(data.decode("utf-8"))
+    has_payloads = physical.present(directory, fields)
+    v4 = data.splitlines()[0] == b"FS_PROBE_4"
+    archive = {k for k in fields if k.strip().lower().startswith("pso_")}
+    if archive or any(k.strip().lower().startswith("dynamic_") for k in fields) or v4:
+        from native.fullscreen import pso
+        if not has_payloads or archive != pso.FIELDS:
+            raise ValueError("incomplete original graphics state")
+    if has_payloads:
+        if fields.get("submission_receipt") != "launcher":
+            raise ValueError("physical evidence requires final recording receipt")
+        physical.preflight(directory)
     width, height, fmt, stride = (int(fields[k]) for k in ("width", "height", "format", "row_bytes"))
     bpp = 8 if 9 <= fmt <= 14 else 4 if 23 <= fmt <= 32 or fmt in (87, 88, 90, 91, 92, 93) else None
     if not bpp or not 0 < width <= 4096 or not 0 < height <= 2160 or stride != width * bpp:
@@ -312,6 +363,21 @@ def inspect(directory):
         result["twin"] = twin(fields, hashes, bool(blake3))
     elif "twin_unavailable" in fields:
         result["twin_unavailable"] = fields["twin_unavailable"]
+    if has_payloads:
+        result["physical"] = physical.validate(directory, fields, result)
+    if archive:
+        pipeline = pso.inspect(directory, fields)
+        result["dynamic"] = dynamic(fields, pipeline["vs_addressing"])
+        result["pipeline"] = pipeline
+    if v4:
+        if (fields["missing"] != "independent_inputs,original_output_replay"
+                or not result["physical"]["pixel"] or not result["physical"]["vertex"]):
+            raise ValueError("incomplete original inputs")
+        if result["physical"]["verified"] and result["target_changed"]:
+            result["original_input_check"] = True
+            result["missing"] = ["original_output_replay"]
+    if require_physical and not result.get("physical", {}).get("verified"):
+        raise ValueError("verified VS and PS payloads with an exact twin are required")
     return result
 
 
@@ -319,9 +385,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--require-twin", action="store_true")
+    parser.add_argument("--require-physical", action="store_true",
+                        help="require both stages' physical payloads and an exact same-list comparison")
     args = parser.parse_args()
     try:
-        report = inspect(args.directory)
+        report = inspect(args.directory, require_physical=args.require_physical)
     except (KeyError, ValueError, OSError) as exc:
         parser.error(f"invalid or incomplete inventory ({exc})")
     print(json.dumps(report, indent=2))

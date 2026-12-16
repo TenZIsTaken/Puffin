@@ -2397,6 +2397,19 @@ impl Shadow {
         })
     }
 
+    /// Provenance of this exact buffer for the private grading readback.
+    /// Some(true) is the WRITE_BACK slab, Some(false) a DEFAULT slab.
+    /// Only owned_copy, uploaded_copy and mirrored install a Placed token.
+    /// An alias-pool placement never receives one. In a two-sided mirror
+    /// the token belongs to card.staging, not the resource we would read.
+    #[cfg(feature = "replay")]
+    pub(crate) fn capture_slab(&self) -> Option<bool> {
+        self.slab.as_ref()?;
+        (self.card.is_none() && !self.pieces && !self.fed && self.lines.is_none()
+            && !self.recycled_tail && self.object_direct.is_none() && self.readback.is_none())
+            .then_some(!self.owned)
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         Shadow::new_with_tracking(buffer, data, gpu, start, len, true)
     }

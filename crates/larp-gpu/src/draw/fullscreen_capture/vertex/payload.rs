@@ -8,7 +8,7 @@ use super::{
 };
 use crate::barriers::{self, Wait};
 use crate::descriptor::{self, host::physical as ledger, stage};
-use crate::draw::fullscreen_capture::{Copy as Readback, readback, textures};
+use crate::draw::fullscreen_capture::{Copy as Readback, payloads::Slab, readback, textures};
 use crate::draw::State;
 use crate::host::HostList;
 use crate::object::This;
@@ -42,6 +42,7 @@ struct Buffer {
     width: u64,
     flags: u32,
     heap: u32,
+    slab: Option<Slab>,
 }
 
 fn readable(d: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_TYPE) -> bool {
@@ -53,20 +54,30 @@ fn readable(d: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_TYPE) -> bool {
 }
 
 impl Buffer {
-    fn new(resource: &ID3D12Resource) -> Option<Self> {
+    fn new(resource: &ID3D12Resource, source: Option<&Shadow>) -> Option<Self> {
+        let slab = match source {
+            Some(s) if s.buffer.as_raw() == resource.as_raw() => Slab::of(s).ok()?,
+            Some(_) => return None,
+            None => None,
+        };
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: caller retains a Shadow or the recorded list allocation.
         let (desc, base) = unsafe {
             resource.GetHeapProperties(Some(&mut heap), None).ok()?;
             (resource.GetDesc(), resource.GetGPUVirtualAddress())
         };
-        if base == 0 || !readable(desc, heap.Type) || !crate::poolheap::outside_pool(resource) {
+        // Only Slab::of on this exact Shadow can authorize an append-only
+        // placed allocation, including a WRITE_BACK/L0 custom heap. There
+        // is no such witness for list scratch or generic custom heaps.
+        if base == 0 || (slab.is_none()
+            && (!readable(desc, heap.Type) || !crate::poolheap::outside_pool(resource)))
+        {
             return None;
         }
         base.checked_add(desc.Width)?;
         Some(Self {
             resource: resource.clone(), base, width: desc.Width,
-            flags: desc.Flags.0 as u32, heap: heap.Type.0 as u32,
+            flags: desc.Flags.0 as u32, heap: heap.Type.0 as u32, slab,
         })
     }
 
@@ -75,7 +86,7 @@ impl Buffer {
         if source.pieces_buffer() || source.readback().is_some() {
             return None;
         }
-        let b = Self::new(&source.buffer)?;
+        let b = Self::new(&source.buffer, Some(source))?;
         let (start, len) = source.span();
         start.checked_add(len)?;
         (b.base == source.gpu(start) && len <= b.width).then_some(b)
@@ -171,7 +182,7 @@ fn constant(plan: &Plan<'_>, list: &HostList) -> Option<Constant> {
                 {
                     return None;
                 }
-                let buffer = Buffer::new(resource)?;
+                let buffer = Buffer::new(resource, None)?;
                 let offset = upload_offset(
                     (b.start, b.len), (*offset, *gpu), plan.cbv_record,
                     (buffer.base, buffer.width), plan.cbv_gpu,
@@ -272,7 +283,9 @@ impl Plan<'_> {
         }
         let ia = Buffer::shadow(self.ia).ok_or("VS IA buffer provenance")?;
         let base = self.ia.offset_in(self.view.address).ok_or("VS IA base")?;
-        if super::positions(self.view, base, ia.width) != Some(self.positions) {
+        if super::positions(self.view, base, ia.width) != Some(self.positions)
+            || ia.slab.is_some_and(|s| self.positions.iter().any(|&at| !s.covers(at, POSITION_BYTES)))
+        {
             return Err("VS IA extent");
         }
         let cb = constant(self, list).ok_or("VS b128 allocation unavailable")?;
@@ -312,7 +325,7 @@ impl Plan<'_> {
             SrvTarget::Word(2) => ("indexed", INDEXED_DIGEST),
             _ => return Err("VS addressing"),
         };
-        let report = format!(
+        let mut report = format!(
             "vs_program_blake3={digest}\nvs_addressing={mode}\n\
              vs_physical_srv={spec:?}\nvs_physical_view={:?}\n\
              vs_ia_resource=[0, {}, {}, {}]\n\
@@ -320,6 +333,18 @@ impl Plan<'_> {
             p.view, ia.width, ia.flags, ia.heap, cb.buffer.width, cb.buffer.flags, cb.buffer.heap,
             cb.offset, cb.path,
         );
+        if let Some(slab) = ia.slab {
+            writeln!(report, "vs_slab[ia]={:?}", slab.describe(0)).map_err(|_| "VS IA slab inventory")?;
+        }
+        if let Some(slab) = cb.buffer.slab {
+            // constant() also checks the complete record against the
+            // Shadow's logical span, not merely the 48 consumed bytes.
+            if cb.path != "shadow" || !slab.covers(cb.offset, u64::from(self.cbv_record.1)) {
+                return Err("VS b128 slab extent");
+            }
+            writeln!(report, "vs_slab[b128]={:?}", slab.describe(cb_id as usize))
+                .map_err(|_| "VS b128 slab inventory")?;
+        }
         if source(self, &heap).is_none_or(|q| q.generation != p.generation)
             || !epoch_ok()
         {
