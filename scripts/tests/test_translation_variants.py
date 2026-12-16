@@ -161,7 +161,8 @@ class PlanTests(unittest.TestCase):
 
     def test_report_modes_missing_dense_and_duplicates(self):
         for invalid in ({}, {"LARP_MESH_SCHEDULE": "report"}, {"LARP_MESH_EARLY_COUNTS": "report"},
-                        {"LARP_INDEXED_SRVS": "adaptive"},
+                        {"LARP_INDEXED_SRVS": "adaptive"}, {"LARP_PACKED_RECORDS": "report"},
+                        {"LARP_BOUNDED_STRIDE_LOADS": "0"}, {"LARP_IDLE_READ_TRIM": "1"},
                         {"LARP_DENSE_USER_DATA": "0"}, {"LARP_GPU_TIMING": "1"}):
             with self.assertRaises(ValueError):
                 v.validate_plan({"A": {}, "B": invalid})
@@ -169,6 +170,7 @@ class PlanTests(unittest.TestCase):
             json.loads('{"A":{},"A":{}}', object_pairs_hook=v.unique)
         v.validate_plan({"A": PLAN["B"], "B": {**PLAN["B"], "LARP_MESH_FINAL_INDICES": "1"}})
         v.validate_plan({"A": {}, "B": {"LARP_MESH_EARLY_COUNTS": "1"}})
+        v.validate_plan({"A": {}, "B": {"LARP_PACKED_RECORDS": "1", "LARP_BOUNDED_STRIDE_LOADS": "1"}})
 
 
 @unittest.skipUnless(find_spec("blake3"), "VICMAN02 fixtures require blake3")

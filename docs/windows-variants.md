@@ -13,7 +13,7 @@ Save a private JSON file with exactly two maps, `A` and `B`. An omitted switch m
 }
 ```
 
-The ordinary control is `{}`. Valid treatments are `LARP_DENSE_USER_DATA=1`, `LARP_INDEXED_SRVS=1` or `adaptive` with dense rows, `LARP_MESH_EARLY_COUNTS=1`, `LARP_MESH_FINAL_INDICES=1` and `LARP_MESH_SCHEDULE=1`. A comparison with several changed settings measures their combined effect. Report modes, capture, profiling, GPM, other experiments and unknown switches are excluded. The private runner uses `LARP_MEM_LOG=1` throughout.
+The ordinary control is `{}`. Valid treatments are `LARP_DENSE_USER_DATA=1`, `LARP_INDEXED_SRVS=1` or `adaptive` with dense rows, `LARP_MESH_EARLY_COUNTS=1`, `LARP_MESH_FINAL_INDICES=1`, `LARP_MESH_SCHEDULE=1`, `LARP_BOUNDED_STRIDE_LOADS=1` and `LARP_PACKED_RECORDS=1`. A comparison with several changed settings measures their combined effect. Report modes, capture, profiling, GPM, other experiments and unknown switches are excluded. The private runner uses `LARP_MEM_LOG=1` throughout.
 
 ## Prepare two fixed caches
 
