@@ -4,25 +4,35 @@
 //! separately prove ordering and equality of all other live inputs.
 use super::*;
 
-const CAPACITY: u32 = 4;
-
 /// Four equally sized MS records in one b0. Dispatch (X, K, 1) for 1..=4
 /// adjacent draws formerly (X, 1, 1). Padding and USER_ZERO must be set
 /// exactly as on the ordinary path. Shader-visible state outside MS b0
 /// (including PS inputs and static samplers) must be unchanged. The host
 /// must check root costs, complete lifetimes and all shader side effects.
 pub fn batch_mesh_stage(source: &[u8], base: &HostShader, selected: &[u8]) -> Option<Vec<u8>> {
-    if base.stage != HwStage::Ms
+    batch_mesh_stage_with_capacity(source, base, selected, 4)
+}
+
+/// As for [batch_mesh_stage], with two to four rows selected by the
+/// joint root budget. The dispatch Y dimension must not exceed capacity.
+pub fn batch_mesh_stage_with_capacity(
+    source: &[u8],
+    base: &HostShader,
+    selected: &[u8],
+    capacity: u32,
+) -> Option<Vec<u8>> {
+    if !(2..=4).contains(&capacity)
+        || base.stage != HwStage::Ms
         || !base.root_uavs.is_empty()
         || !base.promoted_table_uavs.is_empty()
         || !base.root_indexed_views.is_empty()
         || !base.half_views.is_empty()
         || base.half_accesses != 0
-        || base.user_data_dwords() > emit::ROOT_SIGNATURE_DWORDS / CAPACITY
+        || base.user_data_dwords() > emit::ROOT_SIGNATURE_DWORDS / capacity
     {
         return None;
     }
-    let (_, bytes) = translate(source, base, selected, None, true)?;
+    let (_, bytes) = translate(source, base, selected, None, Some(capacity))?;
     (!bytes.is_empty() && bytes != selected).then_some(bytes)
 }
 
@@ -84,11 +94,11 @@ fn compatible(s: &Shader) -> Option<()> {
     (group && counts && emit).then_some(())
 }
 
-pub(super) fn expand(s: &mut Shader, proof: &Trace) -> Option<u32> {
+pub(super) fn expand(s: &mut Shader, proof: &Trace, capacity: u32) -> Option<u32> {
     compatible(s)?;
     let rows = proof.image.size.div_ceil(4);
-    let width = CAPACITY * 4 * rows;
-    if width > emit::ROOT_SIGNATURE_DWORDS || rows < 2 {
+    let width = rows.checked_mul(4)?.checked_mul(capacity)?;
+    if !(2..=4).contains(&capacity) || width > emit::ROOT_SIGNATURE_DWORDS || rows < 2 {
         return None;
     }
     let entry = s.entry;

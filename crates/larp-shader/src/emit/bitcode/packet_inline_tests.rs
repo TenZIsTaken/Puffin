@@ -199,7 +199,7 @@ fn mesh_batch_moves_every_read_including_bootstrap_without_losing_order() {
     };
     let saved: Vec<_> = proof.reads.iter().map(|r| load_at(&s, r)).collect();
     let first = s.m.insts.len() as u32;
-    assert_eq!(mesh_batch::expand(&mut s, &proof), Some(32));
+    assert_eq!(mesh_batch::expand(&mut s, &proof, 4), Some(32));
     assert_eq!(s.user_data, 32);
     assert!(s.m.blocks[0].body.iter().filter(|&&id| id < first).eq(body.iter()));
     let Op::Call(_, args) = &s.m.insts[first as usize].op else { panic!() };
@@ -216,7 +216,24 @@ fn mesh_batch_moves_every_read_including_bootstrap_without_losing_order() {
             assert!((draw*2 + r.row)*4 < s.user_data);
         }
     }
-    assert!(mesh_batch::expand(&mut s, &proof).is_none());
+    assert!(mesh_batch::expand(&mut s, &proof, 4).is_none());
+}
+
+#[test]
+fn mesh_batch_uses_only_complete_rows_and_rejects_invalid_capacity_before_editing() {
+    for k in [0, 1, 2, 3, 4, 5, u32::MAX] {
+        let mut s = batch_fixture(0);
+        let proof = trace(&s, HwStage::Ms).unwrap();
+        let before = s.m.insts.len();
+        let width = mesh_batch::expand(&mut s, &proof, k);
+        if (2..=4).contains(&k) {
+            assert_eq!(width, Some(8 * k));
+            assert_eq!(s.user_data, 8 * k);
+        } else {
+            assert!(width.is_none());
+            assert_eq!(s.m.insts.len(), before);
+        }
+    }
 }
 
 #[test]
@@ -229,7 +246,7 @@ fn mesh_batch_rejects_consumed_axes_and_unknown_operations_before_editing() {
         }
         let proof = trace(&s, HwStage::Ms).unwrap();
         let before = s.m.insts.len();
-        assert!(mesh_batch::expand(&mut s, &proof).is_none());
+        assert!(mesh_batch::expand(&mut s, &proof, 4).is_none());
         assert_eq!(before, s.m.insts.len());
     }
 }

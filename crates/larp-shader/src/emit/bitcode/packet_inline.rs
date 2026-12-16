@@ -17,7 +17,7 @@ use std::cell::RefCell;
 mod tests;
 
 mod mesh_batch;
-pub use mesh_batch::batch_mesh_stage;
+pub use mesh_batch::{batch_mesh_stage, batch_mesh_stage_with_capacity};
 
 #[cfg(all(test, windows, feature = "host"))]
 #[path = "opt/packet_relative_emission_tests.rs"]
@@ -220,7 +220,7 @@ pub fn pack_inline_relative(mesh: &InlineUsage, pixel: &InlineUsage) -> Option<I
 /// Call under this stage's actual translation mode. Supply only ordinary
 /// unlinked MS and PS binaries, with no replacement, quad or table sibling.
 pub fn inspect_inline(source: &[u8], base: &HostShader, selected: &[u8]) -> Option<InlineUsage> {
-    let (image, _) = translate(source, base, selected, None, false)?;
+    let (image, _) = translate(source, base, selected, None, None)?;
     Some(InlineUsage {
         stage: base.stage,
         image,
@@ -255,7 +255,7 @@ pub fn packed_inline_stage(
         width: plan.width,
         relative: plan.relative.map(|rows| rows[stage]),
     };
-    let (image, bytes) = translate(source, base, selected, Some(target), false)?;
+    let (image, bytes) = translate(source, base, selected, Some(target), None)?;
     (image == input.image && !bytes.is_empty()).then_some(bytes)
 }
 
@@ -268,7 +268,7 @@ struct Target {
 
 struct Request {
     stage: HwStage,
-    batch: bool,
+    capacity: Option<u32>,
     selected: [u8; 32],
     target: Option<Target>,
     result: Option<(Image, Vec<u8>)>,
@@ -288,7 +288,7 @@ fn translate(
     base: &HostShader,
     selected: &[u8],
     target: Option<Target>,
-    batch: bool,
+    capacity: Option<u32>,
 ) -> Option<(Image, Vec<u8>)> {
     if active()
         || source.is_empty()
@@ -313,7 +313,7 @@ fn translate(
     let _reset = Reset;
     REQUEST.set(Some(Request {
         stage: base.stage,
-        batch,
+        capacity,
         selected: *blake3::hash(selected).as_bytes(),
         target,
         result: None,
@@ -342,11 +342,11 @@ pub(in crate::emit) fn observe(mut s: Shader, original: &[u8]) {
         }
         let result = trace(&s, request.stage).and_then(|proof| {
             let image = proof.image;
-            let bytes = if request.batch {
+            let bytes = if let Some(capacity) = request.capacity {
                 if request.stage != HwStage::Ms || request.target.is_some() {
                     return None;
                 }
-                let width = mesh_batch::expand(&mut s, &proof)?;
+                let width = mesh_batch::expand(&mut s, &proof, capacity)?;
                 s.finish_resources(width * 4)
             } else if let Some(target) = &request.target {
                 rewrite(&mut s, request.stage, &proof, target)?;

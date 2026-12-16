@@ -5,6 +5,66 @@ use super::*;
 use crate::pipeline::host::HostPipeline;
 use std::{env, fs, path::PathBuf};
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+fn check_batch_root(pso: &HostPipeline) {
+    use crate::pipeline::host::SrvTarget;
+    use larp_shader::emit;
+
+    // Independently reconstruct every ordinary parameter from the retained
+    // stage plans. An indexed view occupies a word inside b0, a bundle a
+    // single table, and a shared system SRV a single two-DWORD descriptor.
+    let batch = pso.batch.as_deref().unwrap();
+    assert!((1..=64).contains(&batch.parameters) && batch.param < batch.parameters);
+    assert!((2..=4).contains(&batch.capacity));
+    assert!((8..=32).contains(&batch.width) && batch.width % 4 == 0);
+    let mut costs = vec![0u32; batch.parameters as usize];
+    let mut charge = |param: u32, dwords: u32| {
+        assert!((1..=64).contains(&dwords));
+        assert_eq!(std::mem::replace(&mut costs[param as usize], dwords), 0);
+    };
+    for (i, stage) in pso.stages.iter().enumerate() {
+        assert!(stage.root_uavs.is_empty() && stage.promoted_table_uavs.is_empty()
+            && stage.promoted_uav_bundle.is_none());
+        if let Some((param, width)) = stage.user_data {
+            charge(param, width);
+        }
+        for &(_, param) in &stage.root_cbvs {
+            charge(param, 2);
+        }
+        for &(slot, param) in &stage.root_srvs {
+            if i == 1 && pso.stages[0].root_srvs.contains(&(slot, param)) {
+                assert!(matches!(slot, emit::SLOT_SHIFTS | emit::SLOT_STRIDES | emit::SLOT_MEMORY));
+                continue;
+            }
+            charge(param, if slot == emit::SLOT_TABLES { 1 } else { 2 });
+        }
+        for &(_, _, param) in &stage.promoted_cbvs {
+            charge(param, 2);
+        }
+        for &(_, _, _, _, param) in &stage.promoted_srvs {
+            charge(param, 2);
+        }
+        for &(_, _, _, _, target) in &stage.promoted_table_srvs {
+            match target {
+                SrvTarget::Table(param) => charge(param, 1),
+                SrvTarget::Word(word) => assert!(u32::from(word) < stage.user_data.unwrap().1),
+            }
+        }
+        if let Some(bundle) = &stage.promoted_bundle {
+            charge(bundle.param, 1);
+        }
+        for &(_, _, _, param) in &stage.promoted_samplers {
+            charge(param, 1);
+        }
+    }
+    assert!(!costs.contains(&0));
+    assert_eq!(costs[batch.param as usize], batch.width);
+    let ordinary = costs.iter().sum::<u32>();
+    let widened = ordinary + batch.width * (batch.capacity - 1);
+    assert!(widened <= 64 && (batch.capacity == 4 || widened + batch.width > 64));
+    eprintln!("batch root ordinary={ordinary} widened={widened} parameters={}", batch.parameters);
+}
+
 #[test]
 #[ignore = "needs a trusted private history, hardware, shader pack and stage pair selection"]
 fn archived_graphics_driver() {
@@ -124,7 +184,7 @@ fn archived_graphics_driver() {
             assert!(pso.grade.is_none() && !pso.quad_stage && replacements == 0);
             assert!(pso.stages.iter().all(|s| !s.fallback && !s.lean && !s.quad));
             assert_eq!(pso.stages[0].user_data, Some((batch.param, batch.width)));
-            assert_eq!(batch.capacity, 4);
+            check_batch_root(&pso);
             assert!(batch.pso != pso.pso && batch.root != pso.root);
             batches += 1;
             eprintln!("mesh batch {first}+{ps} width={} rows={} param={}", batch.width, batch.capacity, batch.param);

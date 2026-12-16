@@ -488,6 +488,11 @@ fn archived_mesh_batches() {
     let (pairs, data) = recordings(&keys);
     let dest = std::path::PathBuf::from(std::env::var_os("LARP_TEST_BATCH_DIR").unwrap());
     let reference = std::path::PathBuf::from(std::env::var_os("LARP_TEST_BATCH_CONTROL").unwrap());
+    let capacity = match std::env::var_os("LARP_TEST_BATCH_CAPACITY") {
+        Some(k) => k.to_str().unwrap().parse::<u32>().unwrap(),
+        None => 4,
+    };
+    assert!((2..=4).contains(&capacity));
     assert!(dest.is_absolute() && reference.is_absolute());
     std::fs::create_dir(&dest).unwrap();
     let mut seen = HashSet::new();
@@ -500,13 +505,22 @@ fn archived_mesh_batches() {
         verify(&mut check, &shader);
         eprintln!("ordinary {first} width={} uav={:?} indexed={:?} half={}",
             shader.user_data_dwords(), shader.root_uavs, shader.root_indexed_views.len(), shader.half_accesses);
-        let bytes = emit::batch_mesh_stage(source, &shader, &shader.dxil)
-            .unwrap_or_else(|| panic!("batch proof refused {first}"));
-        assert!(emit::batch_mesh_stage(source, &shader, &bytes).is_none());
+        let batch = |selected: &[u8], k| {
+            emit::batch_mesh_stage_with_capacity(source, &shader, selected, k)
+        };
+        for invalid in [0, 1, 5, u32::MAX] {
+            assert!(batch(&shader.dxil, invalid).is_none());
+        }
+        let bytes = batch(&shader.dxil, capacity)
+            .unwrap_or_else(|| panic!("batch proof refused {first} k={capacity}"));
+        assert!(batch(&bytes, capacity).is_none());
+        if capacity == 4 {
+            assert!(emit::batch_mesh_stage(source, &shader, &shader.dxil).unwrap() == bytes);
+        }
         shader.dxil = bytes;
         verify(&mut check, &shader);
         std::fs::write(dest.join(format!("{first}.batch.dxil")), &shader.dxil).unwrap();
-        eprintln!("batched {first} bytes={}", shader.dxil.len());
+        eprintln!("batched {first} k={capacity} bytes={}", shader.dxil.len());
     }
     assert_eq!(seen.len(), 3);
 }

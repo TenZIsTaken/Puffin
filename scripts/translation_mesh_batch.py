@@ -1,16 +1,18 @@
 """Compare trusted SDK-validated Puffin MS binaries, one file pair at a time.
 
 python -IB scripts/translation_mesh_batch.py --pair BASE.dxil BATCH.dxil \
-    [--pair ...] [--out NEW.json]
+    [--pair ...] [--capacity {2,3,4}] [--out NEW.json]
 
 Independently construct the complete expected operation stream, including
 the static bootstrap. Keep every original operation, its position, SSA and
 control edges. The extra row term is group Y times the original padded row
 count. Only b0 changes size. The constant pool may renumber existing values.
+Require the requested capacity (default 4) for every pair. The physical
+stride always comes from the original shader, independent of capacity.
 
 This checks the supplied binaries only. It assumes every draw supplies
 USER_ZERO=0 and its entire original b0 record at that stride. The host must
-establish 1..4 equal-X draws with Z=1, coherent publication, unchanged PS
+establish 1..capacity equal-X draws with Z=1, coherent publication, unchanged PS
 inputs and all other state, lifetime, ordering and side-effect safety. It
 does not establish legality of a dispatch, GPU equivalence or performance.
 """
@@ -33,6 +35,7 @@ from translation_pixel_projection import ANNOTATE, BIND, CB, Trace, num
 
 GROUP = "dx.op.groupId.i32"
 CAPACITY = 4
+CAPACITIES = (2, 3, 4)
 ALLOWED = set("binary cast compare extract gep load phi select term".split()) | {
     "dx.op." + call for call in """
     groupId.i32 flattenedThreadIdInGroup.i32 waveReadLaneFirst.i32
@@ -138,7 +141,13 @@ def control(ops, width):
     return trace, reads, rows, zero_word
 
 
-def compare_ops(before, after, width):
+def checked_capacity(capacity):
+    require(type(capacity) is int and capacity in CAPACITIES, "expected capacity 2, 3 or 4")
+    return capacity
+
+
+def compare_ops(before, after, width, capacity=CAPACITY):
+    capacity = checked_capacity(capacity)
     trace, reads, rows, zero = control(before, width)
     stride = width//4
     first = before.index(reads[0])
@@ -158,7 +167,7 @@ def compare_ops(before, after, width):
         if op.result == trace.cb:
             code, raw, (agg, ty, (kind, size)) = op.args
             require(size == num(width*4), "wrong b0 size")
-            props = agg, ty, (kind, num(width*4*CAPACITY))
+            props = agg, ty, (kind, num(width*4*capacity))
             op = replace(op, args=(code, raw, props))
         if op.result in indexes:
             i = indexes[op.result]
@@ -185,8 +194,8 @@ def compare_ops(before, after, width):
     except KeyError as error:
         raise ValueError("missing SSA definition") from error
     return {
-        "capacity": CAPACITY, "record_dwords": width, "stride_rows": stride,
-        "batch_dwords": width*CAPACITY, "scale": "shl" if shift else "mul",
+        "capacity": capacity, "record_dwords": width, "stride_rows": stride,
+        "batch_dwords": width*capacity, "scale": "shl" if shift else "mul",
         "bootstrap_dword": zero, "folded_literal_zero": folded, "local_rows": rows,
         "group_x_sites": sum(o.name == GROUP for o in before),
         "phi_edges": sum(len(o.args) for o in before if o.name == "phi"),
@@ -195,12 +204,13 @@ def compare_ops(before, after, width):
     }
 
 
-def compare(before: bytes, after: bytes):
+def compare(before: bytes, after: bytes, capacity=CAPACITY):
+    capacity = checked_capacity(capacity)
     try:
         width, abi, original, old = decode(before)
         enlarged, other, trial, new = decode(after)
-        require(enlarged == width*CAPACITY and abi == other, "unrelated ABI or extent change")
-        result = compare_ops(original, trial, width)
+        require(enlarged == width*capacity and abi == other, "unrelated ABI or extent change")
+        result = compare_ops(original, trial, width, capacity)
         # The emitter can retain the stale *constant* annotation. Forbid
         # unknown pool additions even if they never reach an instruction.
         old_cb = Trace(original, width)
@@ -217,15 +227,20 @@ def compare(before: bytes, after: bytes):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--pair", action="append", nargs=2, required=True, type=Path,
                         metavar=("BASE", "BATCH"))
+    parser.add_argument("--capacity", action="append", choices=tuple(map(str, CAPACITIES)),
+                        help="expected records in the batch root (default 4)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    if args.capacity and len(args.capacity) != 1:
+        parser.error("specify --capacity at most once")
+    capacity = int(args.capacity[0]) if args.capacity else CAPACITY
     try:
         pairs = []
         for old, new in args.pair:
-            row = compare(hot.joint.read(old), hot.joint.read(new))
+            row = compare(hot.joint.read(old), hot.joint.read(new), capacity)
             require(all(r["base_sha256"] != row["base_sha256"] for r in pairs), "duplicate base")
             pairs.append(row)
         report = json.dumps({"scope": "static supplied MS file pairs only", "pairs": pairs},

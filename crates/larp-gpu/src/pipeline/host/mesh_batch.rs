@@ -1,4 +1,4 @@
-//! Optional offscreen sibling for four ordinary MS b0 records. The normal
+//! Optional offscreen sibling for 2..=4 ordinary MS b0 records. The normal
 //! PSO, signature and binding plan remain intact. No dispatch is authorized
 //! by the existence of a sibling. Equal X, Y=Z=1 per original command,
 //! equal non-MS-b0 state, ownership, hazards and raster order still need
@@ -12,7 +12,7 @@ use larp_shader::{HwStage, emit, native::ResourceType};
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 
-const CAPACITY: u32 = 4;
+const MAX_CAPACITY: u32 = 4;
 
 pub(crate) struct Batch {
     pub(crate) pso: ID3D12PipelineState,
@@ -93,8 +93,11 @@ fn widen(
     params: &[D3D12_ROOT_PARAMETER1],
     (param, width): (u32, u32),
     pixel: Option<(u32, u32)>,
-) -> Option<Vec<D3D12_ROOT_PARAMETER1>> {
-    if !matches!(width, 8 | 12 | 16) || params.len() > emit::ROOT_SIGNATURE_DWORDS as usize {
+) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, u32)> {
+    if !(8..=emit::ROOT_SIGNATURE_DWORDS / 2).contains(&width)
+        || width % 4 != 0
+        || params.len() > emit::ROOT_SIGNATURE_DWORDS as usize
+    {
         return None;
     }
     // Only the two ordinary b0 blocks can be constants. Require the
@@ -132,22 +135,39 @@ fn widen(
     }
     // The ordinary promotion budgets are per stage. The actual limit on
     // an already frozen, widened *pair* is the complete serialized root.
+    // Charge shared parameters once, including the original MS b0 once.
+    // Leave the parameter count and all indices unchanged. A single record
+    // would add a new PSO without grouping any work.
+    let other = root_param_dwords(params).checked_sub(width)?;
+    let available = emit::ROOT_SIGNATURE_DWORDS.checked_sub(other)?;
+    let capacity = (available / width).min(MAX_CAPACITY);
+    if capacity < 2 {
+        return None;
+    }
     let mut out = params.to_vec();
-    out[param as usize].Anonymous.Constants.Num32BitValues = width * CAPACITY;
-    (root_param_dwords(&out) <= emit::ROOT_SIGNATURE_DWORDS).then_some(out)
+    out[param as usize].Anonymous.Constants.Num32BitValues = width * capacity;
+    (root_param_dwords(&out) <= emit::ROOT_SIGNATURE_DWORDS).then_some((out, capacity))
 }
 
 #[cfg(test)]
-fn check_archive(mesh: &str, candidate: &[u8]) {
-    if let Some(dir) = std::env::var_os("LARP_TEST_BATCH_DIR") {
-        let path = std::path::PathBuf::from(dir).join(format!("{mesh}.batch.dxil"));
-        assert!(path.is_absolute());
-        assert!(
-            std::fs::read(&path).unwrap() == candidate,
-            "different batch shader at {path:?}"
-        );
-        eprintln!("batch shader matched {mesh} bytes={}", candidate.len());
+fn check_archive(mesh: &str, capacity: u32, candidate: &[u8]) {
+    // A different capacity changes both b0 extent annotations and the
+    // contract with the driver. Never fall back to a wider artifact.
+    const DIRS: [&str; 3] = ["LARP_TEST_BATCH_DIR_2", "LARP_TEST_BATCH_DIR_3", "LARP_TEST_BATCH_DIR"];
+    // Preserve the existing K4 driver smoke check without a comparison
+    // archive. Shorter siblings must always present an explicit control.
+    if capacity == 4 && DIRS.iter().all(|name| std::env::var_os(name).is_none()) {
+        return;
     }
+    let name = DIRS[(capacity - 2) as usize];
+    let dir = std::env::var_os(name).unwrap_or_else(|| panic!("missing K={capacity} archive {name}"));
+    let path = std::path::PathBuf::from(dir).join(format!("{mesh}.batch.dxil"));
+    assert!(path.is_absolute());
+    assert!(
+        std::fs::read(&path).unwrap() == candidate,
+        "different K={capacity} batch shader at {path:?}"
+    );
+    eprintln!("batch shader matched {mesh} bytes={}", candidate.len());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,7 +206,7 @@ pub(super) fn build(
         return None;
     }
     let (param, width) = m.user_data?;
-    let enlarged = widen(params, (param, width), p.user_data)?;
+    let (enlarged, capacity) = widen(params, (param, width), p.user_data)?;
     let selected = code_bytes(&ms);
     let pixel = code_bytes(&ps);
     if selected.is_empty() || pixel.is_empty() {
@@ -194,8 +214,8 @@ pub(super) fn build(
     }
     // Both comparisons cover the full selected program and binding ABI.
     // Use the emitter directly so an optional retranslation neither reads
-    // nor populates the ordinary shader cache. batch_mesh_stage performs
-    // the MS comparison after all translation attempts, including retries.
+    // nor populates the ordinary shader cache. The emitter compares the
+    // MS after all translation attempts, including retries.
     let b = p.translated();
     let fresh = b.mode.scoped(|| emit::translate(&p.shader.container)).ok()?;
     if b.matching_dxil(fresh)? != pixel {
@@ -203,10 +223,10 @@ pub(super) fn build(
     }
     let a = m.translated();
     let bytes = a.mode.scoped(|| {
-        emit::batch_mesh_stage(&m.shader.container, &a.host, selected)
+        emit::batch_mesh_stage_with_capacity(&m.shader.container, &a.host, selected, capacity)
     })?;
     #[cfg(test)]
-    check_archive(&m.shader.hash, &bytes);
+    check_archive(&m.shader.hash, capacity, &bytes);
     let (root, blob) = root_signature(device, &enlarged, samplers, flags).ok()?;
     let mut key = blob.to_vec();
     key.extend_from_slice(places);
@@ -225,7 +245,7 @@ pub(super) fn build(
         root,
         width,
         param,
-        capacity: CAPACITY,
+        capacity,
         parameters: enlarged.len() as u32,
     }))
 }
@@ -272,7 +292,8 @@ mod tests {
         };
         let mut params = vec![srv, block(D3D12_SHADER_VISIBILITY_MESH, 12),
                               block(D3D12_SHADER_VISIBILITY_PIXEL, 12), srv];
-        let root = widen(&params, (1, 12), Some((2, 12))).unwrap();
+        let (root, capacity) = widen(&params, (1, 12), Some((2, 12))).unwrap();
+        assert_eq!(capacity, 4);
         assert_eq!(root_param_dwords(&root), 64);
         assert_eq!(root_param_dwords(&params), 28);
         assert_eq!(root[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
@@ -283,7 +304,33 @@ mod tests {
             assert_eq!(root[2].Anonymous.Constants.Num32BitValues, 12);
         }
         params.push(srv);
-        assert!(widen(&params, (1, 12), Some((2, 12))).is_none());
+        let (root, capacity) = widen(&params, (1, 12), Some((2, 12))).unwrap();
+        assert_eq!(capacity, 3);
+        assert_eq!(root_param_dwords(&root), 54);
+    }
+
+    #[test]
+    fn largest_complete_capacity_or_drop_the_sibling() {
+        let table = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            ..Default::default()
+        };
+        // Cross every limit by exactly one DWORD. These are shape-only
+        // placeholders. No descriptor range pointer is read or serialized.
+        for width in (8..=32).step_by(4) {
+            for extra in 0..=64 {
+                let mut params = vec![block(D3D12_SHADER_VISIBILITY_MESH, width)];
+                params.extend(std::iter::repeat_n(table, extra as usize));
+                let expected = (2..=4).rev().find(|&k| k * width + extra <= 64);
+                let actual = widen(&params, (0, width), None);
+                assert_eq!(actual.as_ref().map(|(_, k)| *k), expected, "{width} + {extra}");
+                if let Some((root, k)) = actual {
+                    assert_eq!(root.len(), params.len());
+                    assert_eq!(root_param_dwords(&root), k * width + extra);
+                }
+                assert_eq!(root_param_dwords(&params), width + extra);
+            }
+        }
     }
 
     #[test]
@@ -298,7 +345,7 @@ mod tests {
         assert!(!valid(&[ms]));
         assert!(!valid(&[block(D3D12_SHADER_VISIBILITY_ALL, 8), ps]));
         assert!(!valid(&[ms, block(D3D12_SHADER_VISIBILITY_PIXEL, 12)]));
-        for n in [0, 1, 4, 7, 17, 20, u32::MAX] {
+        for n in [0, 1, 4, 7, 17, 33, 36, u32::MAX] {
             assert!(widen(&[block(D3D12_SHADER_VISIBILITY_MESH, n)], (0, n), None).is_none());
         }
         let mut wrong = ms;

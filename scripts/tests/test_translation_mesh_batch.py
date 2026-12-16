@@ -1,8 +1,13 @@
 """Synthetic positive and adversarial operation streams for grouped MS rows."""
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from io import StringIO
+import json
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import translation_mesh_batch as audit
@@ -26,11 +31,11 @@ def edge(block, *dest):
 CALL = (0, 32768, 15)
 
 
-def stream(batch, rows=2, bootstrap=1, fold=False, shift=False):
+def stream(batch, rows=2, bootstrap=1, fold=False, shift=False, capacity=4):
     """Two dynamic reads, an unrelated t252 load and a genuine backedge."""
     ops = [
         Op(0, BIND, (), binding(0, 0, 2), 1),
-        Op(0, ANNOTATE, (), (num(216), 1, props(13, rows*(64 if batch else 16))), 2),
+        Op(0, ANNOTATE, (), (num(216), 1, props(13, rows*16*(capacity if batch else 1))), 2),
     ]
     if batch:
         ops.extend([
@@ -107,6 +112,68 @@ class MeshBatch(unittest.TestCase):
         self.reject(stream(True, fold=True))
         missing = [o for o in self.after if o.result != 35]
         self.reject(patch(missing, 9, args=(num(59), 2, 32)))
+
+    def test_capacity_changes_extent_never_stride(self):
+        for rows in (2, 3, 4):
+            before = stream(False, rows=rows)
+            for capacity in (2, 3, 4):
+                for shift in ((False,) if rows == 3 else (False, True)):
+                    trial = stream(True, rows=rows, shift=shift, capacity=capacity)
+                    result = audit.compare_ops(before, trial, 4*rows, capacity)
+                    self.assertEqual(result["capacity"], capacity)
+                    self.assertEqual(result["batch_dwords"], 4*rows*capacity)
+                    self.assertEqual(result["stride_rows"], rows)
+                    for other in {2, 3, 4} - {capacity}:
+                        with self.assertRaises(ValueError):
+                            audit.compare_ops(before, trial, 4*rows, other)
+                if rows != capacity:
+                    trial = stream(True, rows=rows, capacity=capacity)
+                    with self.assertRaises(ValueError):
+                        audit.compare_ops(before, patch(trial, 32, args=(31, num(capacity))),
+                                          4*rows, capacity)
+
+    def test_capacity_checked_on_metadata_and_annotation_independently(self):
+        def compare(expected, metadata, annotation):
+            decoded = [(8, "abi", self.before, Counter()),
+                       (8*metadata, "abi", stream(True, capacity=annotation), Counter())]
+            with mock.patch.object(audit, "decode", side_effect=decoded):
+                return audit.compare(b"base", b"trial", expected)
+
+        for capacity in (2, 3, 4):
+            row = compare(capacity, capacity, capacity)
+            self.assertEqual(row["batch_dwords"], 8*capacity)
+            for wrong in {2, 3, 4} - {capacity}:
+                with self.assertRaises(ValueError):
+                    compare(capacity, wrong, capacity)
+                with self.assertRaises(ValueError):
+                    compare(capacity, capacity, wrong)
+        for invalid in (0, 1, 5, True, 2.0, "3", None):
+            with self.assertRaises(ValueError):
+                audit.compare_ops(self.before, self.after, 8, invalid)
+            with self.assertRaises(ValueError):
+                compare(invalid, 4, 4)
+
+    def test_capacity_cli_all_pairs_default_and_rejection(self):
+        def run(*extra):
+            args = ["audit", "--pair", "a", "b", "--pair", "c", "d", *extra]
+            def compare(old, new, capacity):
+                return dict(base_sha256=old, capacity=capacity)
+            with mock.patch.object(sys, "argv", args), \
+                    mock.patch.object(audit.hot.joint, "read", side_effect=str), \
+                    mock.patch.object(audit, "compare", side_effect=compare), \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
+                audit.main()
+                return [row["capacity"] for row in json.loads(out.getvalue())["pairs"]]
+
+        self.assertEqual(run(), [4, 4])
+        for capacity in (2, 3, 4):
+            self.assertEqual(run("--capacity", str(capacity)), [capacity, capacity])
+        for extra in (["--capacity", "2", "--capacity", "3"], ["--cap", "3"],
+                      ["--capacity", "+2"], ["--capacity", "03"], ["--capacity", "1"],
+                      ["--capacity", "5"], ["--capacity"]):
+            with self.assertRaises(SystemExit) as error:
+                run(*extra)
+            self.assertEqual(error.exception.code, 2)
 
     def reject(self, trial):
         with self.assertRaises(ValueError):
