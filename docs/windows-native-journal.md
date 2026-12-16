@@ -490,6 +490,31 @@ record-gpu-09 passed 85 targeted tests including lookup receipts, with two gated
 
 On checking the existing diagnostic reader, its independent windows use region frames to account for copy rewinds, and frame programs, packed gap reports and stream closes to bound other costs. Preserve the existing Discovery02 instrumentation and runtime toggles including packed heaps, staging regions and stream closes for this unscored run. This supersedes the earlier proposal to omit those settings. Keep direct/scatter, mirrored uploads, extra scheduling, mesh siblings and unrelated toggles off. Only the pinned ten-entry B plan and copy frontier are added. The prior run remains invalid and cannot serve as an A/B control. No optimization is promoted.
 
+### 04:18 UTC • frozen release and independent geometry decision
+
+403 integrated Python checks passed. Fresh archive 520bfc6f8cb2bdebe687a01f0e783d0b5f2e84e8, render04 executable SHA-256 a3cb60e4174dd60d2b2bd447f62d1598bf3ea8b37eae83b40492e46fee31e277, stage 7ac354e179dfb8c14e1dbdb5bc3a5d3752aab15e932710cf60ed150b707b7a0d, plan 32a491cfd40a152a427c2a13e68549b55239da64c672a90c6a8c61d66cbd7a1a. Six synthetic runner checks and the manifest settings comparison passed. prepare-smoke-B verified five jobs and the required empty supplemental digest. Its receipt d4847b8ed45cab68f03c552fb1745bf3949f8d0f68b029a68ac684d82094516a cannot authorize a launch. Next prepare full B privately with four workers and require independent checks.
+
+Before warming, one counterbalanced geometry decision in tests/geometry-01. The new [native geometry decoder](../scripts/native/mesh-grid/geometry/README.md) specializes to the exact synthetic format, direct and typed lookup, remaps, packed vertices and matrix transforms. CPU checks passed for 32 groups and 1,802 triangles. Binary SHA-256 b208f130622f42a86e381e8cd341eeca759c5b8f28c37670404091136dbdaf85. Test whether b7a8 cost remains material when the same geometry feeds a coverage-only consumer. Compare original and shared-prefix MS with independent native 32 and 128 lanes. Heavy overlap may hide mesh cost. Keep full and reduced scissor, direct and batched groups separate. Require independently matched native exports, coverage, draw statistics and all timed images before interpreting any times. No original material, whole-frame, native acceptance or live gameplay conclusion.
+
+In parallel, the 4d13 mesh program contains two nonadjacent regions with repeated guards. Develop a separate pass after render04. Its independent symbolic verifier currently finds six paths on the archived control. Require exact branch predicates, retained read operands and active paths, sample counts and every value escaping each path.
+
+### 04:24 UTC • first geometry decision and nonadjacent control-flow fusion
+
+geometry-01/measure.log SHA-256 99d1908c6ca5a32865ca24e05d3890cfd3a17f66618383fe6a47929c1ca5e715 exited zero. The [independent reader](../scripts/native/mesh-grid/geometry/report.py) admitted all 16 exported geometry checks, 144 preflight images with statistics and 512 timed images, 42,991,616 pixel comparisons. Nine reader tests passed. Queue 1 GHz. Values below are medians of four eight-case sums, in GPU microseconds. The last column is the median of the four paired ratios.
+
+| Coverage workload | Original b7a8 | Shared prefix | Native 32 | Native 128 | Shared / original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full view | 586.016 | 586.144 | 569.792 | 573.120 | 1.0022 |
+| Interior tile | 44.416 | 53.216 | 35.584 | 39.648 | 1.2164 |
+| 128 separate calls on tile | 2558.960 | 2647.072 | 2545.104 | 2553.168 | 1.0359 |
+| Sustained 512 groups on tile | 2772.016 | 2716.128 | 2621.888 | 2552.816 | 0.9800 |
+
+Keep all observations including the 843.648 µs final full original sweep. Eleven intervals were below 1 µs, the shortest 64 ns with a 32-tick common divisor. Do not promote broad thread-zero sharing from this. Investigate removing uniform metadata work before dispatch and reducing divergent shader work instead. Full-view overdraw can obscure geometry costs. No material, CPU submission or gameplay percentage inferred.
+
+The [branch experiment](../crates/larp-shader/src/emit/bitcode/opt/repeat_fuse.rs) operates on a repeated pair of conditional regions on one 4d13 mesh. repeat-unit-01 failed a fixture that destroyed too much reuse to reach dependency checking. Move its intentional error into a private trailing use. repeat-unit-02 passed all six tests. With LARP_MESH_REPEAT_FUSE=report, repeat-archive-01 validated all eleven SDK pairs. Only one of 33 files differed from pilot-dynamic-01. The independent [path comparison](../scripts/translation_mesh_repeat.py) enumerates all six paths, retaining addresses and activation sets, sample calls, every outgoing operand and residual operation. The new binary has 4,424 operations versus 4,606. Ten duplicate raw sites removed, eliminating 0, 3, 3, 6, 7 or 10 reads by path. Both arms have 17 sample sites. Estimated peak 131 to 122 by compiler, 131 to 128 by independent model, five unchanged loop tails. Keep disabled pending hardware differential, real inputs and visual checks. This experiment postdates the frozen release.
+
+Full render04 B launched offline at 04:18 UTC with four workers. Check private prepare-full-B/receipt.json and independent audit when the process finishes. No game currently running. Next implement a combined mesh and pixel record which can use the final verified CPU copies of descriptor lists and checked byte offsets under one publication. Preserve ordinary bindings whenever either proof fails. Investigate independent COPY command recording while mapped writes complete, with GPU execution still waiting for all producers.
+
 ## Priorities and next measurements
 
 1. Reduce marked GPU work and gaps on the expensive graphics path. Prioritize the mesh and pixel pairs, check real output and measure both GPU cost and CPU preparation under matched workloads. Confirm that less root traffic outweighs new device reads. Keep the [physical shader interface](windows-dense-user-data.md) available as fallback.
