@@ -12108,6 +12108,16 @@ impl Host {
                 if list.untouched() {
                     crate::allocators::sent_untouched();
                 }
+                // A one-shot read of inherited grading inputs, if requested.
+                // All preceding layouts, including folded barriers, have
+                // been applied under the submission lock. This list's own
+                // commands have not. Preserve the title's fence group.
+                #[cfg(feature = "replay")]
+                if queue == crate::queues::GRAPHICS && !own
+                    && let Some(read) = crate::draw::fullscreen_capture::before_list(list)
+                {
+                    lists.push(Some(read));
+                }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -13520,6 +13530,29 @@ impl HostList {
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
+    }
+
+    /// Called only at the physical probe's draw edge. A move to just
+    /// before the list additionally requires a read-only inherited layout
+    /// at actual submission and a resource outside the alias pool.
+    #[cfg(feature = "replay")]
+    pub(crate) fn capture_inherited_read(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        use std::sync::Arc;
+        let Ok(named) = self.named.lock() else { return false };
+        let Some(n) = named.get(&(Arc::as_ptr(copy) as usize)) else { return false };
+        // last alone can also mean a depth, copy, or resolve read.
+        const SHADERS: u32 = 0x40 | 0x80;
+        if n.write || n.last != TEXTURE_READ || n.seen & SHADERS != SHADERS
+            || named.values().any(|other| !Arc::ptr_eq(&other._copy, copy)
+                && other._copy.texture.as_raw() == copy.texture.as_raw())
+        {
+            return false;
+        }
+        drop(named);
+        // Decline even a barrier for a different mip. This excludes
+        // split/discard entries and commands servicing depth twins.
+        self.entries.lock().is_ok_and(|entries| entries.iter().all(|(held, _, _)|
+            held.texture.as_raw() != copy.texture.as_raw()))
     }
 
     /// The list's number and how often the last use of a texture it names

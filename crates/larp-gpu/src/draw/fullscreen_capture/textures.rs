@@ -6,6 +6,13 @@
 //! Never transition a source. A predecessor recording can still be
 //! unsubmitted, and another queue may concurrently read the same SRV.
 //! A locally guessed before/after layout would not preserve those reads.
+//! If a layout cannot yet be established, an untouched non-aliased input
+//! may instead be checked and copied at the head of this exact recording
+//! at submission. Only an actual read-only layout can take this path.
+
+mod inherited;
+pub(crate) use inherited::note_split;
+pub(super) use inherited::Prelude;
 
 use super::{Copy, HostList, readback};
 use crate::descriptor::host::physical::{Lease, Published};
@@ -226,7 +233,13 @@ fn readable_layout(layout: u32) -> bool {
         )
 }
 
-fn check(list: &HostList, owner: &Lease, r: &Region) -> Result<(), &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Inline,
+    Inherited,
+}
+
+fn check(list: &HostList, owner: &Lease, r: &Region, input: Option<usize>) -> Result<Path, &'static str> {
     if list.compute || list.queries().open() {
         return Err("texture requires graphics outside queries");
     }
@@ -235,22 +248,39 @@ fn check(list: &HostList, owner: &Lease, r: &Region) -> Result<(), &'static str>
             if list.last_use(t) != Some(host::TEXTURE_READ) || t.shape() != r.shape {
                 return Err("texture not a current host reader");
             }
+            if inherited::split_veto(t) {
+                return Err("texture may have a split barrier");
+            }
             match t.rest() {
                 // HostList::own_use returns the loaded handle to this
                 // exact combined state when used via its current SRV.
-                Some(READ) => Ok(()),
+                Some(READ) => Ok(Path::Inline),
                 Some(_) => Err("texture legacy rest cannot prove copy source"),
                 // barriers::side maps the title's shader-resource layout to
                 // generic read. layout_of_now alone can be stale across
                 // unsubmitted lists. Use it only as an additional veto,
                 // together with this draw's actual, already-bound SRV.
-                None if r
-                    .indices()
-                    .all(|sub| list.layout_of_now(t, sub).is_some_and(readable_layout)) =>
-                {
-                    Ok(())
+                None => {
+                    for sub in r.indices() {
+                        let layout = list.layout_of_now(t, sub);
+                        if layout.is_some_and(readable_layout) {
+                            continue;
+                        }
+                        let isolated = crate::poolheap::outside_pool(&t.texture);
+                        let inherited = list.capture_inherited_read(t);
+                        if layout.is_some() && isolated && inherited {
+                            // Never issue an inline command under this proof.
+                            // Recheck *every* selected subresource at submit.
+                            tracing::info!(list = list.id(), ?input, sub, ?layout,
+                                "fullscreen texture awaiting submitted layout");
+                            return Ok(Path::Inherited);
+                        }
+                        tracing::warn!(list = list.id(), ?input, sub, ?layout, isolated, inherited,
+                            format = r.format, "fullscreen texture layout refused");
+                        return Err("texture layout cannot prove simultaneous copy read");
+                    }
+                    Ok(Path::Inline)
                 }
-                None => Err("texture layout cannot prove simultaneous copy read"),
             }
         }
         Lease::Event(e)
@@ -260,7 +290,7 @@ fn check(list: &HostList, owner: &Lease, r: &Region) -> Result<(), &'static str>
                 && host::finished() != u64::MAX
                 && e.settled() =>
         {
-            Ok(())
+            Ok(Path::Inline)
         }
         Lease::Event(_) => Err("event placement, rest or drain not proven"),
         Lease::Buffer(_) => Err("buffer passed as texture"),
@@ -275,6 +305,8 @@ struct Part {
 
 pub(super) struct Plan {
     list: (u64, usize),
+    input: Option<usize>,
+    path: Path,
     region: Region,
     owner: Lease,
     area: Area,
@@ -283,14 +315,14 @@ pub(super) struct Plan {
     bytes: u64,
 }
 
-pub(super) fn plan(list: &HostList, source: &Published, room: u64) -> Result<Plan, &'static str> {
-    prepare(list, source, Area::View, room)
+pub(super) fn plan(list: &HostList, source: &Published, room: u64, input: usize) -> Result<Plan, &'static str> {
+    prepare(list, source, Area::View, room, Some(input))
 }
 
 /// Vertex contract: the upper-left texel of a single ordinary mip-zero
 /// Texture2D. The caller independently checks the vertex program and slot.
 pub(super) fn texel(list: &HostList, source: &Published) -> Result<Plan, &'static str> {
-    prepare(list, source, Area::Texel, MAX_PADDED)
+    prepare(list, source, Area::Texel, MAX_PADDED, None)
 }
 
 fn prepare(
@@ -298,6 +330,7 @@ fn prepare(
     source: &Published,
     area: Area,
     room: u64,
+    input: Option<usize>,
 ) -> Result<Plan, &'static str> {
     if !crate::descriptor::host::physical::enabled() || source.generation == 0 || source.shift != 0
     {
@@ -312,7 +345,7 @@ fn prepare(
     // SAFETY: the upgraded publication retains this exact backing.
     let desc = unsafe { texture.GetDesc() };
     let r = region(&desc, &source.view, area)?;
-    check(list, &owner, &r)?;
+    let path = check(list, &owner, &r, input)?;
     let device = &host::host().ok_or("no device for texture")?.device;
     let query = match area {
         Area::View => desc,
@@ -371,6 +404,8 @@ fn prepare(
     }
     Ok(Plan {
         list: (list.id(), list.list.as_raw() as usize),
+        input,
+        path,
         region: r,
         owner,
         area,
@@ -387,23 +422,21 @@ impl Plan {
 
     // Empty is always a refusal. The caller must reject the entire
     // observation. No texture command is emitted on this path.
-    pub(super) fn record(self, list: &HostList) -> Vec<Copy> {
-        if self.list != (list.id(), list.list.as_raw() as usize)
-            || check(list, &self.owner, &self.region).is_err()
-        {
+    pub(super) fn record(self, list: &HostList, prelude: &mut Prelude) -> Vec<Copy> {
+        if self.list != (list.id(), list.list.as_raw() as usize) {
             return Vec::new();
+        }
+        let Ok(current) = check(list, &self.owner, &self.region, self.input) else {
+            return Vec::new();
+        };
+        // An earlier recording can reach submission between the two
+        // checks. Never turn a deferred check into an inline transfer.
+        if self.path == Path::Inherited || current == Path::Inherited {
+            return prelude.retain(list, self);
         }
         let Some(texture) = self.owner.resource().cloned() else {
             return Vec::new();
         };
-        let crop = (self.area == Area::Texel).then_some(D3D12_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: 1,
-            bottom: 1,
-            back: 1,
-        });
         // The same recording can execute again after its first fence or
         // after a later input invalidates the inventory. Pin the exact
         // owner and all private buffers until physical recording reset.
@@ -413,36 +446,54 @@ impl Plan {
         }
         list.note_gpu_work();
         for (part, output) in self.parts.iter().zip(&self.outputs) {
-            // SAFETY: borrowed COM handles live on the recording. A whole
-            // depth subresource has no box and zero destination offsets.
-            // Each readback is COPY_DEST and its whole padded footprint
-            // fits. No CPU access until the recording's confirmed fence.
-            unsafe {
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: part.sub,
-                    },
-                };
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&output.buffer),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: part.footprint,
-                    },
-                };
-                list.list.CopyTextureRegion(
-                    &dst,
-                    0,
-                    0,
-                    0,
-                    &src,
-                    crop.as_ref().map(std::ptr::from_ref),
-                );
-            }
+            record_part(&list.list, &texture, part, &output.buffer, self.area);
         }
         self.outputs
+    }
+}
+
+fn record_part(
+    commands: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    part: &Part,
+    buffer: &ID3D12Resource,
+    area: Area,
+) {
+    let crop = (area == Area::Texel).then_some(D3D12_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: 1,
+        bottom: 1,
+        back: 1,
+    });
+    // SAFETY: borrowed COM handles live on the recording. A whole
+    // depth subresource has no box and zero destination offsets.
+    // Each readback is COPY_DEST and its whole padded footprint
+    // fits. No CPU access until the recording's confirmed fence.
+    unsafe {
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: part.sub,
+            },
+        };
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: part.footprint,
+            },
+        };
+        commands.CopyTextureRegion(
+            &dst,
+            0,
+            0,
+            0,
+            &src,
+            crop.as_ref().map(std::ptr::from_ref),
+        );
     }
 }
 

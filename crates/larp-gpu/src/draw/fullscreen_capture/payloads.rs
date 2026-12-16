@@ -170,6 +170,7 @@ pub(super) struct Payload {
 pub(super) fn capture(
     state: &State, list: &HostList, target: &ID3D12Resource,
     constants: [u32; 3], packet: &compact::Packet,
+    prelude: &mut textures::Prelude,
 ) -> Result<Payload, &'static str> {
     let (heap, slots) = bundle::sources(state, list, packet)?;
     let shifts = GradeBundle::inspect(&heap, state.record_view_heap, &slots)?;
@@ -248,7 +249,9 @@ pub(super) fn capture(
             }
             (Input::Buffer(Buffer::plan(r, offset, bytes)?), bytes)
         } else {
-            let plan = textures::plan(list, &p, MAX_BYTES - total)?;
+            let plan = textures::plan(list, &p, MAX_BYTES - total, i + 3).inspect_err(|reason| {
+                tracing::warn!(srv = i, input = i + 3, reason = *reason, "fullscreen texture planning refused");
+            })?;
             let bytes = plan.bytes();
             (Input::Texture(plan), bytes)
         };
@@ -271,15 +274,19 @@ pub(super) fn capture(
     let observed = probes.into_iter().map(|b| b.record(list)).collect();
     let files = inputs.into_iter().map(|input| match input {
         Input::Buffer(b) => vec![b.record(list)],
-        Input::Texture(t) => t.record(list),
-    }).collect();
+        Input::Texture(t) => t.record(list, prelude),
+    }).collect::<Vec<_>>();
     barriers::wait(list, barriers::Wait::CopyAfter);
+    if files.iter().any(Vec::is_empty) {
+        return Err("texture proof changed before physical copy");
+    }
     Ok(Payload { report, constants, slots, shifts, observed, files })
 }
 
 #[cfg(not(all(windows, not(feature = "diagnostics"))))]
 pub(super) fn capture(
     _: &State, _: &HostList, _: &ID3D12Resource, _: [u32; 3], _: &compact::Packet,
+    _: &mut textures::Prelude,
 ) -> Result<Payload, &'static str> {
     Err("native replay required")
 }

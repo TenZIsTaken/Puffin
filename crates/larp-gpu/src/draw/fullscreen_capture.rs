@@ -7,6 +7,7 @@ mod call;
 mod compact;
 mod payloads;
 mod textures;
+pub(crate) use textures::note_split;
 mod twin;
 pub(crate) mod vertex;
 
@@ -394,6 +395,7 @@ pub(super) struct Pending {
     twin: Option<twin::Images>,
     vertex: Option<vertex::Payload>,
     pixel: Option<payloads::Payload>,
+    prelude: textures::Prelude,
     original: Option<Arc<crate::pipeline::host::grade::Original>>,
 }
 
@@ -637,8 +639,9 @@ fn record(
     list.note_gpu_work();
     let physical = crate::descriptor::host::physical::enabled();
     let original = if physical { original_state(state, p, shape, &mut report) } else { None };
+    let mut prelude = textures::Prelude::default();
     let vertex = if physical {
-        match observation.and_then(|plan| plan.capture(list)) {
+        match observation.and_then(|plan| plan.capture(list, &mut prelude)) {
             Ok(payload) => Some(payload),
             Err(reason) => {
                 writeln!(report, "vs_payload_unavailable={reason}").ok();
@@ -669,7 +672,9 @@ fn record(
         let inputs = words.as_ref().and_then(|w| Some((w.staged?, w.observed?)));
         let capture = inputs.filter(|_| binding_contract(ps))
             .ok_or("unproven physical tables")
-            .and_then(|(constants, packet)| payloads::capture(state, list, &target.texture, constants, &packet));
+            .and_then(|(constants, packet)| {
+                payloads::capture(state, list, &target.texture, constants, &packet, &mut prelude)
+            });
         match capture {
             Ok(payload) => Some(payload),
             Err(reason) => {
@@ -693,12 +698,30 @@ fn record(
         twin,
         vertex,
         pixel,
+        prelude,
         original,
     })
 }
 
 type Pair = (Box<Pending>, Copy, Arc<Recording>);
 static SUBMITTED: OnceLock<(u64, Mutex<Option<Pair>>)> = OnceLock::new();
+
+/// Called under Host::submit's serialization after this recording's
+/// deferred steps and predecessor preludes, before its layout entries.
+/// With no one-shot capture the fast path has only the OnceLock check.
+#[inline]
+pub(crate) fn before_list(list: &HostList) -> Option<ID3D12CommandList> {
+    let (id, pair) = SUBMITTED.get()?;
+    if *id != list.id() {
+        return None;
+    }
+    let mut submitted = pair.lock().ok()?;
+    let (pending, _, recording) = submitted.as_mut()?;
+    if !recording.single() || !crate::descriptor::host::physical::enabled() {
+        return None;
+    }
+    pending.prelude.attach(list)
+}
 
 // A fence only retires one execution of a recording. The list can submit
 // it again, even after land() has written the files. Keep a reference in
@@ -766,6 +789,16 @@ impl Pending {
 
     fn save(mut self, after: Copy, recording: &Recording) -> io::Result<()> {
         std::fs::create_dir(self.path)?;
+        // A missing or refused helper invalidates the physical set. Do
+        // not map any of its readbacks or publish an FS_PROBE_4 receipt.
+        if let Some(reason) = self.prelude.failure() {
+            if self.vertex.take().is_some() {
+                writeln!(self.report, "vs_payload_unavailable={reason}").map_err(io::Error::other)?;
+            }
+            if self.pixel.take().is_some() {
+                writeln!(self.report, "physical_unavailable={reason}").map_err(io::Error::other)?;
+            }
+        }
         // Distinguish input candidates from the old metadata-only format.
         // Save errors leave no inventory. A final single-use receipt,
         // independent descriptor audit and exact copies are still required.

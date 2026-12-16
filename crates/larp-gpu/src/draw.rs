@@ -6244,11 +6244,11 @@ impl State {
         // next draw. Dispatch advances its epoch when recorded.
         if writes_buffers && !compute {
             #[cfg(feature = "replay")]
-            let grade_vertex = grade_vertex.filter(|v| v.before(self, list, p));
+            let grade_vertex = grade_vertex.map(|v| v.before(self, list, p));
             list.bump_indirect_epoch();
             #[cfg(feature = "replay")]
             if let Some(v) = grade_vertex {
-                self.grade_vertex = v.after(self, list, p);
+                self.grade_vertex = Some(v.after(self, list, p));
             }
         }
         #[cfg(feature = "diagnostics")]

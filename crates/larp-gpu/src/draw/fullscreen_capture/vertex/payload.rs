@@ -1,6 +1,7 @@
 //! Exact VS reads for the private offset strip. No title memory or upload
-//! mapping is read here. All bytes come from the same GPU recording as the
-//! real draw. Do not interpret a cache hit as a resource or an allocation.
+//! mapping is read here. Bytes come from the draw's recording or a proven
+//! unchanged texel at its submission boundary. Do not interpret a cache
+//! hit as a resource or an allocation.
 
 use super::{
     CONSTANT_BYTES, ConstantSource, HEAP_NULL, INDEXED_DIGEST, POSITION_BYTES, Plan, Roots,
@@ -225,7 +226,7 @@ fn texel_size(view: [u32; 10]) -> Option<usize> {
 
 fn source(plan: &Plan<'_>, heap: &descriptor::host::HostHeap) -> Option<ledger::Published> {
     let state = plan.state;
-    let bound = &state.grade_vertex.as_ref()?.0;
+    let bound = state.grade_vertex.as_ref()?.sealed()?;
     let slot = plan.texture_slot;
     if state.tables_gone || slot >= HEAP_NULL || heap.heap.as_raw() as usize != bound.view_heap
         || slot_path(state, heap, &plan.texture_record, slot)? != plan.slot_path
@@ -270,13 +271,13 @@ impl Plan<'_> {
     /// Call after note_gpu_work flushed the original barriers, before any
     /// other copies. The two global waits themselves invalidate the caches.
     pub(in crate::draw::fullscreen_capture) fn capture(
-        &self, list: &HostList,
+        &self, list: &HostList, prelude: &mut textures::Prelude,
     ) -> Result<Payload, &'static str> {
         let state = self.state;
         let epoch_ok = || {
             !list.compute && !list.queries().open()
                 && state.targets_noted == Some((list.uses_key(), 0))
-                && epoch(state, list, self.pipeline) == Some(self.epoch)
+                && epoch(state, list, self.pipeline) == Ok(self.epoch)
         };
         if !ledger::enabled() || !epoch_ok() {
             return Err("VS physical recording");
@@ -370,7 +371,7 @@ impl Plan<'_> {
             }
             list.list.CopyBufferRegion(&constants.buffer, 0, &cb.buffer.resource, cb.offset, CONSTANT_BYTES);
         }
-        let mut result = texel.record(list);
+        let mut result = texel.record(list, prelude);
         barriers::wait(list, Wait::CopyAfter);
         if result.len() != 1 || result[0].row != bytes || result[0].rows != 1 {
             return Err("VS texel copy incomplete");

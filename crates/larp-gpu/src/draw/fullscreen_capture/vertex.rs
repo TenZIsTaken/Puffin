@@ -423,15 +423,53 @@ pub(in crate::draw) struct Bound {
     values: Arguments,
 }
 
-/// The state can only hold the result of a successful post-bump check.
-pub(in crate::draw) struct Witness(Box<Bound>);
+// Preserve the first failure through the bind without logging other draws
+// or publishing process identities. Neither a failed nor a pre-edge
+// observation can be borrowed as a sealed payload.
+type Check = Result<Bound, &'static str>;
+pub(in crate::draw) struct Attempt(Box<Check>);
+pub(in crate::draw) struct Witness(Box<Check>);
+
+impl Attempt {
+    pub(in crate::draw) fn before(mut self, state: &State, list: &HostList, p: &HostPipeline) -> Self {
+        *self.0 = self.0.and_then(|vs| {
+            let now = Bound::read(state, list, p)?;
+            if vs.same_bind(now, state.cbv_cache_key) {
+                Ok(vs)
+            } else {
+                Err(vs.difference(now, "vertex CBV cache changed during pixel binding"))
+            }
+        });
+        self
+    }
+
+    pub(in crate::draw) fn after(mut self, state: &State, list: &HostList, p: &HostPipeline) -> Witness {
+        *self.0 = self.0.and_then(|vs| {
+            let now = Bound::read(state, list, p)?;
+            if vs.exact_edge(now, state.cbv_cache_key) {
+                Ok(vs)
+            } else {
+                Err(vs.advanced().ok_or("vertex indirect epoch overflow")?
+                    .difference(now, "vertex CBV cache changed at invalidation"))
+            }
+        });
+        Witness(self.0)
+    }
+}
+
+impl Witness {
+    fn sealed(&self) -> Option<&Bound> {
+        self.0.as_ref().as_ref().ok()
+    }
+}
 
 impl Bound {
-    fn read(state: &State, list: &HostList, p: &HostPipeline) -> Option<Self> {
-        let [vs, ps] = p.stages.as_slice() else { return None };
+    fn read(state: &State, list: &HostList, p: &HostPipeline) -> Check {
+        let [vs, ps] = p.stages.as_slice() else { return Err("vertex stage pair changed") };
         // Only grade::build can attach this contract, after checking both
         // original binaries, IA layout, store profile and lack of UAVs.
-        let contract = p.grade.as_ref()?.vertex?;
+        let contract = p.grade.as_ref().and_then(|pair| pair.vertex)
+            .ok_or("missing reviewed vertex contract")?;
         #[cfg(all(windows, not(feature = "diagnostics")))]
         let view_heap = state.record_view_heap;
         #[cfg(not(all(windows, not(feature = "diagnostics"))))]
@@ -445,18 +483,18 @@ impl Bound {
             || !state.kept_ptrs.contains(&state.host_roots[0])
             || state.pending_replay
         {
-            return None;
+            return Err("vertex pipeline or held roots changed");
         }
         let ([key], [view]) = (state.targets.as_slice(), state.target_views.as_slice()) else {
-            return None;
+            return Err("missing single vertex target");
         };
         if *key == 0 || view.resource as usize != *key || state.depth != 0 {
-            return None;
+            return Err("vertex target identity or depth changed");
         }
-        let target = crate::resource::host_copy_made(*key as This)?;
-        let roots = roots(vs, contract.0)?;
-        Some(Self {
-            at: sample(state, list)?,
+        let target = crate::resource::host_copy_made(*key as This).ok_or("unresolved vertex target")?;
+        let roots = roots(vs, contract.0).ok_or("unrecognized vertex root mapping")?;
+        Ok(Self {
+            at: sample(state, list).ok_or("inconsistent vertex list, live serial or generation")?,
             pso: state.host_pipeline,
             root: state.host_roots[0],
             heaps: state.heaps,
@@ -465,14 +503,23 @@ impl Bound {
             target_last: list.last_use(&target),
             publication: payload::publication(state, roots, view_heap),
             roots,
-            values: arguments(&state.sent.args[0], roots)?,
+            values: arguments(&state.sent.args[0], roots).ok_or("incomplete vertex root arguments")?,
         })
     }
 
-    /// The pixel stage may also consult the CBV cache. Require the same
-    /// complete VS observation on both sides of that work.
-    pub(in crate::draw) fn before(&self, state: &State, list: &HostList, p: &HostPipeline) -> bool {
-        Self::read(state, list, p).is_some_and(|now| self.same_bind(now, state.cbv_cache_key))
+    // Explanations only. Comparisons above and below still require *all*
+    // fields, even if a new field has no dedicated explanation.
+    fn difference(&self, now: Self, fallback: &'static str) -> &'static str {
+        if self.at.descriptors != now.at.descriptors { return "vertex descriptor sequence advanced"; }
+        if self.at.refresh != now.at.refresh { return "vertex refresh epoch advanced"; }
+        if self.at.textures != now.at.textures { return "unexpected vertex texture write epoch"; }
+        if self.at.indirect != now.at.indirect { return "unexpected vertex indirect epoch"; }
+        if self.at != now.at { return "vertex recording or generation changed"; }
+        if self.target_last != now.target_last { return "vertex target usage changed"; }
+        if self.publication != now.publication { return "vertex publication changed"; }
+        if self.values != now.values { return "vertex arguments changed"; }
+        if self != &now { return "vertex binding identity changed"; }
+        fallback
     }
 
     fn same_bind(&self, now: Self, cache: (u64, u64, u64, u64)) -> bool {
@@ -489,17 +536,7 @@ impl Bound {
         self.advanced() == Some(now) && cache == self.at.cbv_key()
     }
 
-    /// Called immediately after the unconditional production invalidation.
-    /// The list advanced exactly once, the old CBV key must not have moved.
-    pub(in crate::draw) fn after(
-        self: Box<Self>, state: &State, list: &HostList, p: &HostPipeline,
-    ) -> Option<Witness> {
-        self.exact_edge(Self::read(state, list, p)?, state.cbv_cache_key).then_some(Witness(self))
-    }
-
-    fn observed(
-        &self, now: Self, cache: (u64, u64, u64, u64), ia: Option<crate::draw::InputKey>,
-    ) -> Option<Epoch> {
+    fn after_targets(&self) -> Option<Self> {
         let mut expected = self.advanced()?;
         // targets_used runs after the exact edge. HostList::uses counts
         // only a transition *from another use* to writing the one target,
@@ -509,6 +546,13 @@ impl Bound {
             expected.at.textures = expected.at.textures.checked_add(1)?;
         }
         expected.target_last = Some(RENDER_TARGET);
+        Some(expected)
+    }
+
+    fn observed(
+        &self, now: Self, cache: (u64, u64, u64, u64), ia: Option<crate::draw::InputKey>,
+    ) -> Option<Epoch> {
+        let expected = self.after_targets()?;
         (now == expected && cache == self.at.cbv_key() && ia == Some(now.at.ia_key()))
             .then_some(now.at)
     }
@@ -516,20 +560,33 @@ impl Bound {
 
 /// One allocation only on the armed diagnostic path. Numeric identities
 /// are compared only, never dereferenced or used to retain resources.
-pub(in crate::draw) fn bound(state: &State, list: &HostList, p: &HostPipeline) -> Option<Box<Bound>> {
+pub(in crate::draw) fn bound(state: &State, list: &HostList, p: &HostPipeline) -> Option<Attempt> {
     let request = super::request()?;
     if request.claimed.load(std::sync::atomic::Ordering::Relaxed)
         || crate::queue::presented() < request.after.first(0)?
     {
         return None;
     }
-    let vs = Bound::read(state, list, p)?;
-    (state.cbv_cache_key == vs.at.cbv_key()).then(|| Box::new(vs))
+    let first = Bound::read(state, list, p).and_then(|vs| {
+        let cache = state.cbv_cache_key;
+        if cache == vs.at.cbv_key() { Ok(vs) }
+        else if cache.1 != vs.at.refresh { Err("vertex refresh advanced during CBV resolution") }
+        else if cache.3 != vs.at.descriptors { Err("vertex descriptors advanced during CBV resolution") }
+        else { Err("vertex CBV cache missing at bind") }
+    });
+    Some(Attempt(Box::new(first)))
 }
 
-fn epoch(state: &State, list: &HostList, p: &HostPipeline) -> Option<Epoch> {
-    let witness = state.grade_vertex.as_ref()?;
-    witness.0.observed(Bound::read(state, list, p)?, state.cbv_cache_key, state.input_vertex)
+fn epoch(state: &State, list: &HostList, p: &HostPipeline) -> Result<Epoch, &'static str> {
+    let witness = state.grade_vertex.as_ref().ok_or("missing vertex invalidation witness")?;
+    let vs = (*witness.0)?;
+    let now = Bound::read(state, list, p)?;
+    vs.observed(now, state.cbv_cache_key, state.input_vertex).ok_or_else(|| {
+        let Some(expected) = vs.after_targets() else { return "vertex target epoch overflow" };
+        expected.difference(now, if state.input_vertex != Some(now.at.ia_key()) {
+            "vertex IA epoch differs from binding"
+        } else { "vertex CBV cache changed after invalidation" })
+    })
 }
 
 /// One borrowed observation. No ownership or access to the constant or
@@ -600,7 +657,7 @@ pub(super) fn plan<'a>(
     {
         return Err("unsupported original vertex pipeline or invocation");
     }
-    let before = epoch(state, list, p).ok_or("uncertain vertex binding epochs")?;
+    let before = epoch(state, list, p)?;
     // Reuse the original range, identity and retained GPUVA checks.
     call::inputs(state, list, p, draw)?;
     let view = state.vertex[0];
@@ -652,7 +709,7 @@ pub(super) fn plan<'a>(
     {
         return Err("vertex single slot cache generation expired");
     }
-    if epoch(state, list, p) != Some(before) {
+    if epoch(state, list, p)? != before {
         return Err("vertex binding epochs changed");
     }
     Ok(Plan {
@@ -777,6 +834,19 @@ mod tests {
             target: 6, target_last: Some(4), publication: Some(17), roots,
             values: arguments(&args, roots).unwrap(),
         }
+    }
+
+    #[test]
+    fn refusals_keep_the_first_reason_and_never_supply_payloads() {
+        let refused = Witness(Box::new(Err("refused")));
+        assert!(refused.sealed().is_none());
+        let vs = snapshot(SrvTarget::Word(2));
+        let expected = vs.after_targets().unwrap();
+        assert_eq!(expected.difference(expected, "ia"), "ia");
+        let changed = Bound { at: Epoch { descriptors: 99, ..expected.at }, ..expected };
+        assert_eq!(expected.difference(changed, "ia"), "vertex descriptor sequence advanced");
+        assert_eq!(vs.observed(changed, vs.at.cbv_key(), Some(changed.at.ia_key())), None);
+        assert_eq!(std::mem::size_of::<Option<Witness>>(), std::mem::size_of::<usize>());
     }
 
     #[test]

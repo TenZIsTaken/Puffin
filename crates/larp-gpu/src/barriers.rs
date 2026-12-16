@@ -1860,6 +1860,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         let mut invalidates_twin = false;
         for (at, texture, says) in read.statements() {
+            // Either half can publish layout metadata before the split
+            // completes. A diagnostic read may never rely on it.
+            #[cfg(feature = "replay")]
+            if (texture.sync[0] | texture.sync[1]) & SYNC_SPLIT != 0
+                && crate::descriptor::host::physical::enabled()
+            {
+                crate::draw::fullscreen_capture::note_split(&read.copies[at]);
+            }
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
             invalidates_twin |= texture.discards_contents();
         }
