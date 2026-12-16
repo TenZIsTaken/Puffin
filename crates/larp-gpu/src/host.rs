@@ -29,6 +29,8 @@ mod dependency_plan;
 mod framecost;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod record_arena;
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+mod record_device_test;
 mod stream_close;
 mod sweepfree;
 mod twin_cost;
