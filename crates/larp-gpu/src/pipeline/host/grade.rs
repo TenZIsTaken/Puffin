@@ -4,6 +4,9 @@
 use super::*;
 use crate::draw::fullscreen_capture::vertex;
 
+mod original;
+pub(crate) use original::Original;
+
 pub(crate) const ORIGINAL: &str =
     "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e";
 pub(crate) const TRIAL: &str = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54";
@@ -46,6 +49,7 @@ impl Variant {
 pub(crate) struct Twin {
     pub(crate) variant: Variant,
     pub(crate) vertex: Option<vertex::Contract>,
+    pub(crate) original: Option<Arc<Original>>,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) parameters: Vec<Parameter>,
@@ -155,6 +159,7 @@ pub(super) fn build(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    grade_root: (&ID3D12RootSignature, &Arc<[u8]>),
 ) -> Option<Box<Twin>> {
     let (code, variant) = program()?;
     let [vs, ps] = stages else { return None };
@@ -196,6 +201,13 @@ pub(super) fn build(
     // SAFETY: same live shader and input layout passed synchronously to
     // CreateGraphicsPipelineState above. No pointer escapes the contract.
     twin.vertex = unsafe { vertex::Contract::from_pso(desc) };
+    if crate::descriptor::host::physical::enabled() && twin.vertex.is_some() {
+        // SAFETY: this is the accepted original descriptor and its exact
+        // root, still borrowing the same live input and shader slices.
+        twin.original = unsafe {
+            Original::capture(desc, grade_root, params.len(), samplers.len(), flags)
+        };
+    }
     Some(twin)
 }
 
@@ -282,6 +294,7 @@ fn make(
     Some(Box::new(Twin {
         variant,
         vertex: None,
+        original: None,
         root,
         pso,
         parameters,

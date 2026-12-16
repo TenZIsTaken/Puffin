@@ -1,9 +1,12 @@
 //! Private inventory of the original fullscreen draw, with an optional
-//! same-list image comparison. No standalone replay format accepts this.
+//! same-list image comparison. An opt-in complete input snapshot can be
+//! independently checked against the original output before any replays.
 
 mod bundle;
 mod call;
 mod compact;
+mod payloads;
+mod textures;
 mod twin;
 pub(crate) mod vertex;
 
@@ -183,6 +186,7 @@ struct Lookup {
     buffer: ID3D12Resource,
     staged: Option<[u32; 3]>,
     compact: Option<compact::Proof>,
+    observed: Option<compact::Packet>,
 }
 
 fn lookup_words(
@@ -273,11 +277,14 @@ fn lookup_words(
                 .CopyBufferRegion(&buffer, i as u64 * 4, &chunk, u64::from(index) * 4, 4);
         }
     }
-    let compact = p.grade.as_ref()
-        .filter(|t| t.variant != crate::pipeline::host::grade::Variant::Constants && staged.is_some())
-        .and_then(|_| compact::observe(state, list.id(), heap_key, chunk_key, [ud[8], ud[9]], capacity))
-        .and_then(|packet| packet.stage(list, host.shifts_buffer()?));
-    Some(Lookup { buffer, staged, compact })
+    let packed = p.grade.as_ref().is_some_and(|t| t.variant != crate::pipeline::host::grade::Variant::Constants);
+    let observed = if staged.is_some() && (packed || crate::descriptor::host::physical::enabled()) {
+        compact::observe(state, list.id(), heap_key, chunk_key, [ud[8], ud[9]], capacity)
+    } else {
+        None
+    };
+    let compact = observed.filter(|_| packed).and_then(|packet| packet.stage(list, host.shifts_buffer()?));
+    Some(Lookup { buffer, staged, compact, observed })
 }
 
 fn readback(bytes: u64) -> Option<ID3D12Resource> {
@@ -385,6 +392,46 @@ pub(super) struct Pending {
     before: Copy,
     words: Option<ID3D12Resource>,
     twin: Option<twin::Images>,
+    vertex: Option<vertex::Payload>,
+    pixel: Option<payloads::Payload>,
+    original: Option<Arc<crate::pipeline::host::grade::Original>>,
+}
+
+/// Retain semantic inputs to the original PSO only. The table, buffer
+/// and sampler locations must be rebuilt from independently checked
+/// inputs, never replayed as captured GPU addresses.
+fn original_state(
+    state: &State, p: &HostPipeline, shape: Shape, report: &mut String,
+) -> Option<Arc<crate::pipeline::host::grade::Original>> {
+    let original = p.grade.as_ref()?.original.as_ref()?;
+    let ([v], [s], [rt]) = (
+        state.viewports.as_slice(), state.scissors.as_slice(), state.target_views.as_slice()
+    ) else { return None };
+    let dims = [shape.width as f32, shape.height as f32];
+    let viewport = [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth];
+    let scissor = [s.left, s.top, s.right, s.bottom];
+    let blend = state.blend?;
+    let stencil = state.stencil?;
+    let rtv = rt.desc()?;
+    if viewport != [0., 0., dims[0], dims[1], 0., 1.]
+        || scissor != [0, 0, shape.width as i32, shape.height as i32]
+        || blend.iter().any(|x| !x.is_finite()) || stencil > 255
+        || rtv.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D || rtv.Format.0 != 24 || shape.format != 24
+    {
+        return None;
+    }
+    // SAFETY: this exact RTV descriptor selects the Texture2D member.
+    let plane = unsafe { rtv.Anonymous.Texture2D };
+    if plane.MipSlice != 0 || plane.PlaneSlice != 0 { return None; }
+    let (param, width) = p.stages[0].user_data?;
+    let words = &state.sent.args[0];
+    let bound = argument(words, param, Arg::Constants)?;
+    if !matches!(width, 4 | 12) || u32::from(bound.len) != width { return None; }
+    let first = usize::from(bound.first);
+    let vs = words.words.get(first..first + width as usize)?;
+    writeln!(report, "dynamic_viewport={:?}\ndynamic_scissor={scissor:?}\ndynamic_blend={:?}\ndynamic_stencil={stencil}\ndynamic_rtv=[24, 4, 0, 0]\ndynamic_vertex={vs:?}",
+        viewport.map(f32::to_bits), blend.map(f32::to_bits)).ok()?;
+    Some(original.clone())
 }
 
 // Leave only the cached option and claim check on the disabled replay path.
@@ -580,7 +627,7 @@ fn record(
         .and_then(|t| t.vertex.as_ref())
         .ok_or("no audited vertex layout")
         .and_then(|contract| vertex::plan(state, list, p, draw, contract));
-    match observation {
+    match &observation {
         Ok(plan) => plan.describe(&mut report),
         Err(reason) => writeln!(report, "vs_unavailable={reason}"),
     }
@@ -588,6 +635,17 @@ fn record(
     // last_use is the logical state. Native barriers queued by the title
     // must execute before our copies, even if the twin later declines.
     list.note_gpu_work();
+    let physical = crate::descriptor::host::physical::enabled();
+    let original = if physical { original_state(state, p, shape, &mut report) } else { None };
+    let vertex = if physical {
+        match observation.and_then(|plan| plan.capture(list)) {
+            Ok(payload) => Some(payload),
+            Err(reason) => {
+                writeln!(report, "vs_payload_unavailable={reason}").ok();
+                None
+            }
+        }
+    } else { None };
     let mut words = lookup_words(state, p, list, &mut report);
     let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
     let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
@@ -607,6 +665,19 @@ fn record(
             }
         }
     } else { None };
+    let pixel = if physical && twin.is_some() {
+        let inputs = words.as_ref().and_then(|w| Some((w.staged?, w.observed?)));
+        let capture = inputs.filter(|_| binding_contract(ps))
+            .ok_or("unproven physical tables")
+            .and_then(|(constants, packet)| payloads::capture(state, list, &target.texture, constants, &packet));
+        match capture {
+            Ok(payload) => Some(payload),
+            Err(reason) => {
+                writeln!(report, "physical_unavailable={reason}").ok();
+                None
+            }
+        }
+    } else { None };
     tracing::info!(
         presented,
         table = words.is_some(),
@@ -620,6 +691,9 @@ fn record(
         before,
         words: words.map(|v| v.buffer),
         twin,
+        vertex,
+        pixel,
+        original,
     })
 }
 
@@ -692,6 +766,16 @@ impl Pending {
 
     fn save(mut self, after: Copy, recording: &Recording) -> io::Result<()> {
         std::fs::create_dir(self.path)?;
+        // Distinguish input candidates from the old metadata-only format.
+        // Save errors leave no inventory. A final single-use receipt,
+        // independent descriptor audit and exact copies are still required.
+        if self.words.is_some() && self.pixel.is_some() && self.vertex.is_some()
+            && self.original.is_some() && self.twin.is_some()
+        {
+            self.report = self.report.replacen("FS_PROBE_3\n", "FS_PROBE_4\n", 1)
+                .replacen("host_view_identity,raw_shifts,resource_payloads,vertex_and_pso_reconstruction,original_output_replay",
+                    "independent_inputs,original_output_replay", 1);
+        }
         if let Some(buffer) = self.words.take() {
             let words = Copy {
                 buffer,
@@ -706,8 +790,17 @@ impl Pending {
                 .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
                 .collect();
             writeln!(self.report, "table_words={values:?}").map_err(io::Error::other)?;
+            if let Some(payload) = self.pixel {
+                payload.save(self.path, &mut self.report, &values)?;
+            }
         } else {
             self.report.push_str("table_words=unavailable\n");
+        }
+        if let Some(payload) = self.vertex {
+            payload.save(self.path, &mut self.report)?;
+        }
+        if let Some(original) = self.original {
+            original.save(self.path, &mut self.report)?;
         }
         for (name, image) in [("before", self.before), ("after", after)] {
             let file = std::fs::File::create_new(self.path.join(format!("{name}.bin")))?;

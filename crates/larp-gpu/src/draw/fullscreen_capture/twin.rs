@@ -8,7 +8,7 @@ use crate::descriptor::{self, DecodedRecord, View};
 use crate::pipeline::host::grade::{self, Parameter};
 use windows::Win32::Graphics::Direct3D12::*;
 
-const PADDED: [u64; 3] = [85 * 16, 5 * 16, 4 * 16];
+pub(super) const PADDED: [u64; 3] = [85 * 16, 5 * 16, 4 * 16];
 
 /// The bind that supplied t252 kept a CPU copy. Never trust a new read
 /// of a mutable guest table unless it agrees with the placed list. A
@@ -102,14 +102,14 @@ fn inline_word(range: (u64, u64), address: u64, size: u32, needed: u64) -> Optio
     Some(larp_shader::emit::BYTES_IN_HEAP | u32::try_from(offset / 16).ok()?)
 }
 
-struct Constants {
-    word: u32,
-    address: u64,
+pub(super) struct Constants {
+    pub(super) word: u32,
+    pub(super) address: u64,
     gpu: u64,
-    shadow: &'static crate::shadow::Shadow,
+    pub(super) shadow: &'static crate::shadow::Shadow,
 }
 
-fn constants(state: &State) -> Option<[Constants; 3]> {
+pub(super) fn constants(state: &State) -> Option<[Constants; 3]> {
     let &Root::Table(base) = state.graphics.get(1)? else {
         return None;
     };

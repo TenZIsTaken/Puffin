@@ -2,10 +2,13 @@
 //! root or target. The two reviewed binaries have the same IA and reads.
 //! Only the way they select the Texture2D differs.
 //!
-//! A Plan describes the required bytes and the recorded bindings. It cannot
-//! authorize a copy. A CBV GPU address is not a resource or a lifetime. A
-//! shape-matched slot can even contain a null descriptor. Access, aliasing,
-//! actual descriptor creation, transitions and retirement still need proof.
+//! A Plan describes the required bytes and the recorded bindings. A CBV GPU
+//! address is not a resource or a lifetime. Even a shape-matched slot can
+//! contain a null descriptor. The separate opt-in payload path must prove
+//! the allocation, live publication, access, aliasing and retirement first.
+
+mod payload;
+pub(super) use payload::Payload;
 
 use super::{Arg, Draw, HostList, HostPipeline, Root, RootArgs, State, This, argument, call};
 use crate::descriptor::{self, DecodedRecord, View, stage};
@@ -28,6 +31,8 @@ pub(super) const CONSTANT_BYTES: u64 = 48;
 const SHAPE_2D: u8 = 2;
 const HEAP_RAW: u32 = 606_783;
 const HEAP_NULL: u32 = 999_999;
+const TABLE_DIGEST: &str = "b28abf91dd5404cbba4d68ec64b6651fa40c9461fe24e75881e5443d28b6fec1";
+const INDEXED_DIGEST: &str = "539c479722729aef42bb37b67e0e5703ce035c42b3f7cd83c702325d09351670";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -83,12 +88,8 @@ impl Contract {
         // See docs/windows-grade-eligibility.md. Keep the existing independent
         // program, store profile and sibling PSO checks in grade::build.
         match (size, digest) {
-            (3697, "b28abf91dd5404cbba4d68ec64b6651fa40c9461fe24e75881e5443d28b6fec1") => {
-                Some(Self(Mode::Table))
-            }
-            (3641, "539c479722729aef42bb37b67e0e5703ce035c42b3f7cd83c702325d09351670") => {
-                Some(Self(Mode::Indexed))
-            }
+            (3697, TABLE_DIGEST) => Some(Self(Mode::Table)),
+            (3641, INDEXED_DIGEST) => Some(Self(Mode::Indexed)),
             _ => None,
         }
     }
@@ -149,7 +150,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Roots {
     data: u32,
     cbv: u32,
@@ -197,8 +198,17 @@ struct Physical {
     texture_slot: u32,
 }
 
-fn physical(args: &RootArgs, roots: Roots, first: u64, step: u64) -> Option<Physical> {
-    if args.generation == 0 || first == 0 || step == 0 {
+/// Root generation alone doesn't detect a setter under the same signature.
+/// Keep the complete VS values including the selector's dynamic zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Arguments {
+    cbv_gpu: u64,
+    words: [u32; 12],
+    table: Option<u64>,
+}
+
+fn arguments(args: &RootArgs, roots: Roots) -> Option<Arguments> {
+    if args.generation == 0 {
         return None;
     }
     let cbv_gpu = argument(args, roots.cbv, Arg::Cbv)?.value;
@@ -209,19 +219,33 @@ fn physical(args: &RootArgs, roots: Roots, first: u64, step: u64) -> Option<Phys
     let b0 = argument(args, roots.data, Arg::Constants)?;
     let start = usize::from(b0.first);
     let words = args.words.get(start..start + usize::from(b0.len))?;
-    let texture_slot = match (roots.texture, words) {
+    let table = match (roots.texture, words) {
         (SrvTarget::Table(param), words) if words.len() == 12 => {
-            let handle = argument(args, param, Arg::Table)?.value;
-            let delta = handle.checked_sub(first)?;
-            if !delta.is_multiple_of(step) {
-                return None;
-            }
-            u32::try_from(delta / step).ok()?
+            Some(argument(args, param, Arg::Table)?.value)
         }
         // The indexed DXIL uses b0[b0[0].y].z. Four dwords are bound,
         // so only row zero is available. Do not follow an arbitrary index.
-        (SrvTarget::Word(2), [_, 0, slot, _]) => *slot,
+        (SrvTarget::Word(2), [_, 0, _, _]) => None,
         _ => return None,
+    };
+    let mut saved = [0; 12];
+    saved[..words.len()].copy_from_slice(words);
+    Some(Arguments { cbv_gpu, words: saved, table })
+}
+
+fn physical(args: &RootArgs, roots: Roots, first: u64, step: u64) -> Option<Physical> {
+    if first == 0 || step == 0 {
+        return None;
+    }
+    let Arguments { cbv_gpu, words, table } = arguments(args, roots)?;
+    let texture_slot = if let Some(handle) = table {
+        let delta = handle.checked_sub(first)?;
+        if !delta.is_multiple_of(step) {
+            return None;
+        }
+        u32::try_from(delta / step).ok()?
+    } else {
+        words[2]
     };
     // Both promoted binders use single or staged slots, never the title
     // region or the permanently reserved raw view.
@@ -345,18 +369,26 @@ struct Epoch {
     generation: u32,
 }
 
-fn epoch(state: &State, list: &HostList) -> Option<Epoch> {
+impl Epoch {
+    fn cbv_key(self) -> (u64, u64, u64, u64) {
+        (self.list, self.refresh, self.indirect, self.descriptors)
+    }
+
+    fn ia_key(self) -> crate::draw::InputKey {
+        ((self.list, self.refresh), self.descriptors, self.frame, 1)
+    }
+}
+
+fn sample(state: &State, list: &HostList) -> Option<Epoch> {
     let (id, refresh) = list.refresh_key();
     let indirect = list.indirect_epoch();
     let descriptors = stage::seq();
     let frame = crate::frame::current();
     let live = state.live.serial();
-    if live == 0
+    if id == 0 || live == 0 || state.sent.args[0].generation == 0
         || state.kept_list != id
         || state.seen.list != id
         || state.seen.live != live
-        || state.cbv_cache_key != (id, refresh, indirect, descriptors)
-        || state.input_vertex != Some(((id, refresh), descriptors, frame, 1))
     {
         return None;
     }
@@ -373,9 +405,139 @@ fn epoch(state: &State, list: &HostList) -> Option<Epoch> {
     })
 }
 
+/// The guest fetch call conservatively marks this VS as a writer. The
+/// original root values were resolved *before* bind_impl invalidates the
+/// indirect epoch for later draws. Record those values at the VS itself.
+/// No generation is rebased or published to the ordinary binding caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::draw) struct Bound {
+    at: Epoch,
+    pso: usize,
+    root: usize,
+    heaps: [usize; 2],
+    view_heap: usize,
+    target: usize,
+    target_last: Option<u32>,
+    publication: Option<u64>,
+    roots: Roots,
+    values: Arguments,
+}
+
+/// The state can only hold the result of a successful post-bump check.
+pub(in crate::draw) struct Witness(Box<Bound>);
+
+impl Bound {
+    fn read(state: &State, list: &HostList, p: &HostPipeline) -> Option<Self> {
+        let [vs, ps] = p.stages.as_slice() else { return None };
+        // Only grade::build can attach this contract, after checking both
+        // original binaries, IA layout, store profile and lack of UAVs.
+        let contract = p.grade.as_ref()?.vertex?;
+        #[cfg(all(windows, not(feature = "diagnostics")))]
+        let view_heap = state.record_view_heap;
+        #[cfg(not(all(windows, not(feature = "diagnostics"))))]
+        let view_heap = 0;
+        if view_heap == 0 || p.compute || p.mesh || list.compute
+            || vs.shader.hash != "7affbd5bbaa830f3" || ps.shader.hash != "7c649c422f6208e4"
+            || state.host_pipeline != p.pso.as_raw() as usize
+            || state.host_roots[0] != p.root.as_raw() as usize
+            || state.host_heaps != state.heaps || state.heaps[0] == 0
+            || !state.kept_ptrs.contains(&state.host_pipeline)
+            || !state.kept_ptrs.contains(&state.host_roots[0])
+            || state.pending_replay
+        {
+            return None;
+        }
+        let ([key], [view]) = (state.targets.as_slice(), state.target_views.as_slice()) else {
+            return None;
+        };
+        if *key == 0 || view.resource as usize != *key || state.depth != 0 {
+            return None;
+        }
+        let target = crate::resource::host_copy_made(*key as This)?;
+        let roots = roots(vs, contract.0)?;
+        Some(Self {
+            at: sample(state, list)?,
+            pso: state.host_pipeline,
+            root: state.host_roots[0],
+            heaps: state.heaps,
+            view_heap,
+            target: Arc::as_ptr(&target) as usize,
+            target_last: list.last_use(&target),
+            publication: payload::publication(state, roots, view_heap),
+            roots,
+            values: arguments(&state.sent.args[0], roots)?,
+        })
+    }
+
+    /// The pixel stage may also consult the CBV cache. Require the same
+    /// complete VS observation on both sides of that work.
+    pub(in crate::draw) fn before(&self, state: &State, list: &HostList, p: &HostPipeline) -> bool {
+        Self::read(state, list, p).is_some_and(|now| self.same_bind(now, state.cbv_cache_key))
+    }
+
+    fn same_bind(&self, now: Self, cache: (u64, u64, u64, u64)) -> bool {
+        now == *self && cache == self.at.cbv_key()
+    }
+
+    fn advanced(&self) -> Option<Self> {
+        let mut next = *self;
+        next.at.indirect = self.at.indirect.checked_add(1)?;
+        Some(next)
+    }
+
+    fn exact_edge(&self, now: Self, cache: (u64, u64, u64, u64)) -> bool {
+        self.advanced() == Some(now) && cache == self.at.cbv_key()
+    }
+
+    /// Called immediately after the unconditional production invalidation.
+    /// The list advanced exactly once, the old CBV key must not have moved.
+    pub(in crate::draw) fn after(
+        self: Box<Self>, state: &State, list: &HostList, p: &HostPipeline,
+    ) -> Option<Witness> {
+        self.exact_edge(Self::read(state, list, p)?, state.cbv_cache_key).then_some(Witness(self))
+    }
+
+    fn observed(
+        &self, now: Self, cache: (u64, u64, u64, u64), ia: Option<crate::draw::InputKey>,
+    ) -> Option<Epoch> {
+        let mut expected = self.advanced()?;
+        // targets_used runs after the exact edge. HostList::uses counts
+        // only a transition *from another use* to writing the one target,
+        // neither its first use nor a repeat RT write. No other drift.
+        const RENDER_TARGET: u32 = 4;
+        if self.target_last.is_some_and(|last| last != RENDER_TARGET) {
+            expected.at.textures = expected.at.textures.checked_add(1)?;
+        }
+        expected.target_last = Some(RENDER_TARGET);
+        (now == expected && cache == self.at.cbv_key() && ia == Some(now.at.ia_key()))
+            .then_some(now.at)
+    }
+}
+
+/// One allocation only on the armed diagnostic path. Numeric identities
+/// are compared only, never dereferenced or used to retain resources.
+pub(in crate::draw) fn bound(state: &State, list: &HostList, p: &HostPipeline) -> Option<Box<Bound>> {
+    let request = super::request()?;
+    if request.claimed.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::queue::presented() < request.after.first(0)?
+    {
+        return None;
+    }
+    let vs = Bound::read(state, list, p)?;
+    (state.cbv_cache_key == vs.at.cbv_key()).then(|| Box::new(vs))
+}
+
+fn epoch(state: &State, list: &HostList, p: &HostPipeline) -> Option<Epoch> {
+    let witness = state.grade_vertex.as_ref()?;
+    witness.0.observed(Bound::read(state, list, p)?, state.cbv_cache_key, state.input_vertex)
+}
+
 /// One borrowed observation. No ownership or access to the constant or
 /// texture backing is established by this type. No resource is created.
 pub(super) struct Plan<'a> {
+    state: &'a State,
+    pipeline: &'a HostPipeline,
+    texture_record: descriptor::Record,
     pub(super) ia: &'a Arc<crate::shadow::Shadow>,
     pub(super) positions: [u64; 3],
     pub(super) cbv_gpu: u64,
@@ -422,7 +584,7 @@ pub(super) fn plan<'a>(
     // The ordinary replay bind records the physical view heap and fed hold.
     // Neither witness is available on a diagnostics build.
     if !cfg!(all(windows, feature = "replay", not(feature = "diagnostics")))
-        || p.grade.is_none()
+        || p.grade.as_ref().and_then(|t| t.vertex.as_ref()) != Some(contract)
         || vs.shader.hash != "7affbd5bbaa830f3"
         || ps.shader.hash != "7c649c422f6208e4"
         || p.compute || p.mesh || list.compute || list.queries().open()
@@ -438,7 +600,7 @@ pub(super) fn plan<'a>(
     {
         return Err("unsupported original vertex pipeline or invocation");
     }
-    let before = epoch(state, list).ok_or("uncertain vertex binding epochs")?;
+    let before = epoch(state, list, p).ok_or("uncertain vertex binding epochs")?;
     // Reuse the original range, identity and retained GPUVA checks.
     call::inputs(state, list, p, draw)?;
     let view = state.vertex[0];
@@ -450,7 +612,8 @@ pub(super) fn plan<'a>(
     // The active root cache, nonzero live serial and matching seen.list
     // require State::bind to have initialized this heap already.
     let heap = descriptor::heap(state.heaps[0] as This);
-    let host = heap.host().ok_or("missing bound vertex view heap")?;
+    let owner = heap.published_owner().ok_or("missing bound vertex view heap")?;
+    let host = owner.as_ref();
     if heap.samplers() || host.is_sampler()
         || host.title_null().checked_add(1) != Some(HEAP_RAW)
         || larp_shader::emit::heap_view_slot() != HEAP_RAW
@@ -489,10 +652,11 @@ pub(super) fn plan<'a>(
     {
         return Err("vertex single slot cache generation expired");
     }
-    if epoch(state, list) != Some(before) {
+    if epoch(state, list, p) != Some(before) {
         return Err("vertex binding epochs changed");
     }
     Ok(Plan {
+        state, pipeline: p, texture_record,
         ia, positions, cbv_gpu, cbv_record, cbv_source, texture_slot,
         slot_path, epoch: before, roots, view,
     })
@@ -600,6 +764,132 @@ mod tests {
             }
         }
         (args, roots)
+    }
+
+    fn snapshot(texture: SrvTarget) -> Bound {
+        let (args, roots) = args(texture);
+        Bound {
+            at: Epoch {
+                list: 3, refresh: 2, indirect: 11, descriptors: 42, textures: 5,
+                frame: 66, part: 9, live: 7, generation: args.generation,
+            },
+            pso: 1, root: 2, heaps: [3, 4], view_heap: 5,
+            target: 6, target_last: Some(4), publication: Some(17), roots,
+            values: arguments(&args, roots).unwrap(),
+        }
+    }
+
+    #[test]
+    fn exact_vs_edge_requires_the_prewrite_cache_and_a_single_nonwrapping_bump() {
+        let vs = snapshot(SrvTarget::Word(2));
+        let key = (3, 2, 11, 42);
+        let mut post = vs;
+        post.at.indirect = 12;
+        assert!(vs.same_bind(vs, key));
+        assert!(!vs.same_bind(post, key));
+        assert!(vs.exact_edge(post, key));
+        for stale in [(4, 2, 11, 42), (3, 3, 11, 42), (3, 2, 10, 42), (3, 2, 12, 42), (3, 2, 11, 43)] {
+            assert!(!vs.same_bind(vs, stale));
+            assert!(!vs.exact_edge(post, stale));
+            assert_eq!(vs.observed(post, stale, Some(post.at.ia_key())), None);
+        }
+        for epoch in [0, 10, 11, 13, u64::MAX] {
+            let bad = Bound { at: Epoch { indirect: epoch, ..post.at }, ..post };
+            assert!(!vs.exact_edge(bad, key));
+            assert_eq!(vs.observed(bad, key, Some(post.at.ia_key())), None);
+        }
+        let last = Bound { at: Epoch { indirect: u64::MAX, ..vs.at }, ..vs };
+        let wrapped = Bound { at: Epoch { indirect: 0, ..vs.at }, ..vs };
+        assert!(!last.exact_edge(wrapped, last.at.cbv_key()));
+        assert_eq!(last.observed(wrapped, last.at.cbv_key(), Some(vs.at.ia_key())), None);
+    }
+
+    #[test]
+    fn vertex_edge_rejects_any_different_recording_or_binding_on_either_side() {
+        let vs = snapshot(SrvTarget::Table(2));
+        let key = vs.at.cbv_key();
+        let at = vs.at;
+        for changed in [
+            Bound { at: Epoch { list: 13, ..at }, ..vs },
+            Bound { at: Epoch { refresh: 7, ..at }, ..vs },
+            Bound { at: Epoch { descriptors: 2, ..at }, ..vs },
+            Bound { at: Epoch { frame: 88, ..at }, ..vs },
+            Bound { at: Epoch { generation: 7, ..at }, ..vs },
+            Bound { at: Epoch { live: 8, ..at }, ..vs },
+            Bound { at: Epoch { textures: 6, ..at }, ..vs },
+            Bound { at: Epoch { part: 10, ..at }, ..vs },
+            Bound { pso: 55, ..vs },
+            Bound { root: 55, ..vs },
+            Bound { heaps: [3, 55], ..vs },
+            Bound { view_heap: 55, ..vs },
+            Bound { target: 55, ..vs },
+            Bound { target_last: None, ..vs },
+            Bound { publication: None, ..vs },
+            Bound { publication: Some(18), ..vs },
+            Bound { roots: Roots { cbv: 9, ..vs.roots }, ..vs },
+            snapshot(SrvTarget::Word(2)),
+        ] {
+            assert!(!vs.same_bind(changed, key));
+            let changed = changed.advanced().unwrap();
+            assert!(!vs.exact_edge(changed, key));
+            assert_eq!(vs.observed(changed, key, Some(changed.at.ia_key())), None);
+        }
+    }
+
+    #[test]
+    fn generation_alone_does_not_cover_later_setters_under_the_same_signature() {
+        for texture in [SrvTarget::Table(2), SrvTarget::Word(2)] {
+            let vs = snapshot(texture);
+            let (mut args, roots) = args(texture);
+            let verify = |a: &RootArgs| {
+                assert_eq!(a.generation, vs.at.generation);
+                let changed = Bound { values: arguments(a, roots).unwrap(), ..vs };
+                assert!(!vs.same_bind(changed, vs.at.cbv_key()));
+                assert!(!vs.exact_edge(changed.advanced().unwrap(), vs.at.cbv_key()));
+            };
+            args.change(1, Arg::Cbv, 0x600);
+            verify(&args);
+            args.change(1, Arg::Cbv, 0x500);
+            let first = usize::from(args.params[0].first);
+            args.words[first] ^= 1;
+            verify(&args);
+            args.words[first] ^= 1;
+            match texture {
+                SrvTarget::Table(param) => {
+                    args.change(param, Arg::Table, FIRST + STEP * u64::from(SLOT + 1));
+                }
+                SrvTarget::Word(_) => args.words[first + 2] += 1,
+            }
+            verify(&args);
+        }
+    }
+
+    #[test]
+    fn ia_and_single_target_must_follow_the_sealed_vertex_edge() {
+        let vs = snapshot(SrvTarget::Word(2));
+        let key = vs.at.cbv_key();
+        let ia = ((3, 2), 42, 66, 1);
+        let post = vs.advanced().unwrap();
+        for invalid in [
+            None, Some(((4, 2), 42, 66, 1)), Some(((3, 3), 42, 66, 1)),
+            Some(((3, 2), 43, 66, 1)), Some(((3, 2), 42, 67, 1)), Some(((3, 2), 42, 66, 2)),
+        ] {
+            assert_eq!(vs.observed(post, key, invalid), None);
+        }
+        for (last, writes) in [(None, 5), (Some(4), 5), (Some(crate::host::TEXTURE_READ), 6)] {
+            let before = Bound { target_last: last, ..vs };
+            for textures in [4, 5, 6, 7] {
+                let now = Bound { at: Epoch { textures, ..post.at }, ..post };
+                assert_eq!(before.observed(now, key, Some(ia)), (textures == writes).then_some(now.at));
+                assert_eq!(before.observed(Bound { target_last: None, ..now }, key, Some(ia)), None);
+            }
+        }
+        let full = Bound {
+            at: Epoch { textures: u64::MAX, ..vs.at },
+            target_last: Some(crate::host::TEXTURE_READ), ..vs
+        };
+        let wrapped = Bound { at: Epoch { textures: 0, ..post.at }, ..post };
+        assert_eq!(full.observed(wrapped, key, Some(ia)), None);
     }
 
     #[test]

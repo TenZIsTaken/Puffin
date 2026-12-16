@@ -73,9 +73,9 @@ fn single(state: &State, heap: usize, table: usize, k: u32, slot: u32) -> Option
 }
 
 #[cfg(all(windows, not(feature = "diagnostics")))]
-pub(super) fn publish(
+pub(super) fn sources(
     state: &State, list: &HostList, packet: &compact::Packet,
-) -> Result<Box<GradeBundle>, &'static str> {
+) -> Result<(Arc<crate::descriptor::host::HostHeap>, [u32; 23]), &'static str> {
     use crate::descriptor::{self, stage};
     let heap = state.heaps[0];
     let live = state.live.serial();
@@ -101,6 +101,14 @@ pub(super) fn publish(
             return Err("unproven dynamic grading view");
         }
     }
+    Ok((owner, slots))
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+pub(super) fn publish(
+    state: &State, list: &HostList, packet: &compact::Packet,
+) -> Result<Box<GradeBundle>, &'static str> {
+    let (owner, slots) = sources(state, list, packet)?;
     // SAFETY: compact::observe checked all unmodified words against both
     // physical table placements. No state mutator intervened. The staged
     // region and held singles publish via the CPU shadow. The returned

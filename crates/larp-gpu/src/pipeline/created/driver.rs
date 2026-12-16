@@ -181,6 +181,18 @@ fn archived_graphics_driver() {
                 }).collect::<Vec<_>>());
         }
         twins += usize::from(pso.grade.is_some());
+        if let Some(dir) = env::var_os("LARP_TEST_ORIGINAL_DIR")
+            && let Some(twin) = pso.grade.as_deref()
+        {
+            use std::io::Write as _;
+            let original = twin.original.as_ref().expect("original grading pipeline not captured");
+            let dir = PathBuf::from(dir).join(&key);
+            fs::create_dir(&dir).unwrap();
+            let mut report = String::new();
+            original.save(&dir, &mut report).unwrap();
+            fs::File::create_new(dir.join("receipt.txt")).unwrap().write_all(report.as_bytes()).unwrap();
+            eprintln!("original grading pipeline matched {key}");
+        }
         eprintln!(
             "accepted {key} {first}+{ps} words={words} replacements={replacements} twin={}",
             pso.grade.is_some()

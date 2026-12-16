@@ -12,6 +12,8 @@ use std::sync::Mutex;
 
 #[cfg(feature = "replay")]
 pub(crate) mod grade_bundle;
+#[cfg(feature = "replay")]
+pub(crate) mod physical;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1818,6 +1820,10 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
+        #[cfg(feature = "replay")]
+        if let Some(shadow) = &self.shadow {
+            shadow.forget(first, n);
+        }
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
         let given = guard.clear_range_count(start, end);
         if given > 0 {
@@ -1894,7 +1900,10 @@ impl HostHeap {
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let at = self.write_cpu(index);
-        let kept = make_shaped(view, at)?;
+        #[cfg(feature = "replay")]
+        let writer = self.shadow.as_ref().and_then(|s| s.writer(index));
+        let kept = make_inner(view, at, #[cfg(feature = "replay")] writer)?
+            .map(|(kept, shift, shape, _)| (kept, shift, shape));
         let (stand_in, fallback_shape) = if kept.is_none() {
             neutral_for(view, at)
         } else {
@@ -2703,7 +2712,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(at, found.take());
+                let event = make_event_found(at, found.take(), #[cfg(feature = "replay")] None);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3216,6 +3225,8 @@ impl<B> Shifts<B> {
 #[derive(Clone)]
 pub(super) struct ViewShadow {
     _heap: ID3D12DescriptorHeap,
+    #[cfg(feature = "replay")]
+    ledger: Option<std::sync::Arc<physical::Ledger>>,
     cpu: usize,
     step: usize,
     first: u32,
@@ -3236,7 +3247,11 @@ impl ViewShadow {
         let heap = create()?;
         // SAFETY: the returned shadow owns this CPU-only heap.
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-        Ok(Some(Self { _heap: heap, cpu, step: step as usize, first }))
+        Ok(Some(Self {
+            _heap: heap, cpu, step: step as usize, first,
+            #[cfg(feature = "replay")]
+            ledger: physical::Ledger::requested(),
+        }))
     }
 
     #[inline]
@@ -3698,12 +3713,14 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    #[cfg(feature = "replay")] writer: Option<physical::Writer<'_>>,
 ) -> MakeResult<MadeView> {
     let Some(shadow) = crate::shadow::try_found(address, len)? else {
         null_buffer(buffer_null::NO_COPY);
         return Ok(None);
     };
-    let Some((on_grid, shift, shape)) = buffer_srv_on(&shadow, address, len, desc, at) else {
+    let Some((on_grid, shift, shape)) = buffer_srv_on(&shadow, address, len, desc, at,
+        #[cfg(feature = "replay")] writer) else {
         return Ok(None);
     };
     let kept = on_grid.unwrap_or_else(|| shadow.buffer.clone());
@@ -3776,11 +3793,12 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// window's heap of its own for stride-12 views — issue #266), and the
 /// bytes its raw view begins early by.
 fn buffer_srv_on(
-    shadow: &crate::shadow::Shadow,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    #[cfg(feature = "replay")] writer: Option<physical::Writer<'_>>,
 ) -> Option<(Option<ID3D12Resource>, u32, u8)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
@@ -3894,6 +3912,10 @@ fn buffer_srv_on(
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
     let confirmed = crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    #[cfg(feature = "replay")]
+    if confirmed && on_grid.is_none() && let Some(writer) = writer {
+        writer.buffer(shadow, &desc, shift);
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4305,11 +4327,11 @@ fn constant_bytes(size: u32) -> u32 {
 /// or `Ok(None)` if refused. An upload failure must not cache a null.
 #[allow(dead_code)]
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(Kept, u32)> {
-    Ok(make_inner(view, at)?.map(|(kept, shift, _, _)| (kept, shift)))
+    Ok(make_inner(view, at, #[cfg(feature = "replay")] None)?.map(|(kept, shift, _, _)| (kept, shift)))
 }
 
 fn make_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(Kept, u32, u8)> {
-    Ok(make_inner(view, at)?.map(|(kept, shift, shape, _)| (kept, shift, shape)))
+    Ok(make_inner(view, at, #[cfg(feature = "replay")] None)?.map(|(kept, shift, shape, _)| (kept, shift, shape)))
 }
 
 /// [`make_shaped`], forcing buffer UAVs (including typed ones) to be emitted as
@@ -4350,7 +4372,10 @@ pub(super) fn make_resolved(
     range: Option<(u64, u64)>,
 ) -> MakeResult<(Kept, u32, Option<super::stage::Resolved>)> {
     let write_at = at.shadow.at(at.index);
-    let Some((kept, shift, shape, found)) = make_inner(view, write_at)? else { return Ok(None) };
+    #[cfg(feature = "replay")]
+    let writer = at.shadow.writer(at.index);
+    let Some((kept, shift, shape, found)) = make_inner(view, write_at, #[cfg(feature = "replay")] writer)?
+        else { return Ok(None) };
     let resolved = if let (Some((start, end)), Some((shadow, base, width))) = (range, found)
         && let Some((address, len)) = buffer_range(view)
         && len != 0
@@ -4374,7 +4399,11 @@ pub(super) fn make_resolved(
     Ok(Some((kept, shift, resolved)))
 }
 
-fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeView> {
+fn make_inner(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    #[cfg(feature = "replay")] writer: Option<physical::Writer<'_>>,
+) -> MakeResult<MadeView> {
     let Some(host) = host() else { return Ok(None) };
     let device = &host.device;
     Ok(match view {
@@ -4448,12 +4477,16 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
+                #[cfg(feature = "replay")]
+                if let (Some(writer), Some(d)) = (writer, &desc) {
+                    writer.texture(&copy, d);
+                }
                 let shape = srv_desc_shape(desc.as_ref(), Some(texture));
                 Some((Some(texture.clone()), 0, shape, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                return buffer_srv(data as u64, len, srv_desc(desc), at);
+                return buffer_srv(data as u64, len, srv_desc(desc), at, #[cfg(feature = "replay")] writer);
             } else {
                 None
             }
@@ -4542,10 +4575,11 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return Ok(make_event(view, at).map(|(kept, _, shape)| (kept, 0, shape, None)));
+                return Ok(make_event_found(at, crate::texevents::lookup(view), #[cfg(feature = "replay")] writer)
+                    .map(|(kept, _, shape)| (kept, 0, shape, None)));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make_inner(&view, at);
+                let made = make_inner(&view, at, #[cfg(feature = "replay")] writer);
                 #[cfg(feature = "diagnostics")]
                 if matches!(made, Ok(None))
                     && let View::Shader(r, _) = view
@@ -4577,7 +4611,7 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             return if *unordered {
                 buffer_uav(address, len, uav_desc(words), at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv(address, len, srv_desc(words), at, #[cfg(feature = "replay")] writer)
             };
         }
     })
@@ -4587,19 +4621,13 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
 /// texture, with the view's levels moved to those it holds; with the entry's
 /// texture. `None` (a null view): no entry of the view's description at its
 /// address, or a view the host refuses.
-fn make_event(
-    view: &View,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
-    make_event_found(at, crate::texevents::lookup(view))
-}
-
-/// [`make_event`] of what the registry had for the view when it was read
+/// Use what the registry had for the view when it was read
 /// (`crate::texevents` `lookup`; a title slot's making: what
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    #[cfg(feature = "replay")] writer: Option<physical::Writer<'_>>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4636,6 +4664,10 @@ fn make_event_found(
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
+    #[cfg(feature = "replay")]
+    if let Some(writer) = writer {
+        writer.event(&hosted, texture, &desc);
+    }
     let shape = srv_desc_shape(Some(&desc), Some(texture));
     Some((Some(texture.clone()), hosted, shape))
 }
@@ -4960,6 +4992,8 @@ fn null_for_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
+    #[cfg(feature = "replay")]
+    at.shadow.forget(at.index, 1);
     let write_at = at.shadow.at(at.index);
     let shape = null_for_shaped(view, write_at);
     #[cfg(test)]
@@ -4972,6 +5006,8 @@ pub(super) fn null_for(view: &View, at: StagedTarget<'_>) {
 /// [`null_for`] for a slot whose title object may already have been freed:
 /// the host resource the slot still holds says whether its view is a buffer.
 pub(super) fn null_for_retired(view: &View, at: StagedTarget<'_>, resource: &ID3D12Resource) {
+    #[cfg(feature = "replay")]
+    at.shadow.forget(at.index, 1);
     let write_at = at.shadow.at(at.index);
     let shape = write_null(view, write_at, |_| {
         // SAFETY: the staging slot retains this host reference through the descriptor write.

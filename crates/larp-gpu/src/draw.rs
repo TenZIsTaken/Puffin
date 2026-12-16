@@ -684,6 +684,10 @@ pub(crate) struct State {
     /// the original recording's staged views and single-slot resources.
     #[cfg(feature = "replay")]
     grade_lease: Option<Box<crate::descriptor::host::grade_bundle::GradeBundle>>,
+    /// For the optional one-shot binding inventory only. Never a cache key
+    /// or a resource hold. Cleared before even a failed or partial bind.
+    #[cfg(feature = "replay")]
+    grade_vertex: Option<fullscreen_capture::vertex::Witness>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -4207,6 +4211,8 @@ impl State {
             record_view_heap,
             #[cfg(feature = "replay")]
             grade_lease,
+            #[cfg(feature = "replay")]
+            grade_vertex,
             heap_tables,
             dynamic,
             held,
@@ -4312,6 +4318,7 @@ impl State {
         #[cfg(feature = "replay")]
         {
             *grade_lease = None;
+            *grade_vertex = None;
         }
         dynamic.reuse();
         held.reuse();
@@ -5347,6 +5354,8 @@ impl State {
     }
 
     fn bind_impl(&mut self, list: &HostList, p: &HostPipeline, compute: bool, _mesh_bind: MeshBind) -> bool {
+        #[cfg(feature = "replay")]
+        { self.grade_vertex = None; }
         // Reserve the entire shared record before any bind effects. On
         // allocation failure select the original PSO with no replay.
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -5514,6 +5523,8 @@ impl State {
             None
         };
         let mut writes_buffers = false;
+        #[cfg(feature = "replay")]
+        let mut grade_vertex = None;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -6018,6 +6029,10 @@ impl State {
                     // SAFETY: an open list; the GPU VA is 256-byte aligned in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
+                #[cfg(feature = "replay")]
+                if p.grade.is_some() && !compute && std::ptr::eq(stage, &p.stages[0]) {
+                    grade_vertex = fullscreen_capture::vertex::bound(self, list, p);
+                }
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -6136,7 +6151,13 @@ impl State {
         // advance after the last CBV/SRV lookup, so none survive into the
         // next draw. Dispatch advances its epoch when recorded.
         if writes_buffers && !compute {
+            #[cfg(feature = "replay")]
+            let grade_vertex = grade_vertex.filter(|v| v.before(self, list, p));
             list.bump_indirect_epoch();
+            #[cfg(feature = "replay")]
+            if let Some(v) = grade_vertex {
+                self.grade_vertex = v.after(self, list, p);
+            }
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {

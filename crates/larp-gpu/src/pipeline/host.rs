@@ -1702,6 +1702,10 @@ impl HostPipeline {
                 None
             }
         };
+        // Retain the exact bytes paired with this native root. The name
+        // below also includes private placement data, outside the DXBC.
+        #[cfg(feature = "replay")]
+        let grade_root = (&root, &root_blob);
         // Only names the cached blobs from here on.
         let root_blob: Cow<'_, [u8]> = if places.is_empty() {
             Cow::Borrowed(&root_blob)
@@ -2052,7 +2056,7 @@ impl HostPipeline {
             table_sibling: None,
             #[cfg(feature = "replay")]
             grade: if !depth_bounds && !zero_gs_rect && rect_gs.is_none() {
-                grade::build(&host.device, &bound, &desc, &params, &samplers, flags)
+                grade::build(&host.device, &bound, &desc, &params, &samplers, flags, grade_root)
             } else { None },
             bind_trace: BindTrace::new(blob),
             compute: false,

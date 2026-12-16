@@ -335,15 +335,26 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const POOL_OWNER: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// A distinct COM identity alone cannot exclude overlapping pool ranges.
+/// Accept only explicit absence of the mandatory placement marker. Never
+/// obtain or dereference the stored interface.
+#[cfg(feature = "replay")]
+pub(crate) fn outside_pool(resource: &ID3D12Resource) -> bool {
+    let mut size = 0;
+    // SAFETY: a size-only query on the live resource, with no destination.
+    unsafe { resource.GetPrivateData(&POOL_OWNER, &mut size, None) }
+        .is_err_and(|e| e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND)
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&POOL_OWNER, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();

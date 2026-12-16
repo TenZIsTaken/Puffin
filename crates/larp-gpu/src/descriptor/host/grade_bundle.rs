@@ -94,6 +94,20 @@ impl GradeBundle {
         bound: usize,
         slots: [u32; 23],
     ) -> Result<Self, &'static str> {
+        let shifts = Self::inspect(&heap, bound, &slots)?;
+        let shadow = heap.shadow.as_ref().ok_or("missing grading descriptor shadow")?;
+        let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 23];
+        for (handle, &slot) in src.iter_mut().zip(&slots) {
+            *handle = shadow.get(slot).ok_or("grading descriptor outside shadow")?;
+        }
+        // SAFETY: src comes from this exact shadow under the caller's
+        // publication and liveness contract.
+        unsafe { Self::copy(heap, slots, src, shifts) }
+    }
+
+    pub(crate) fn inspect(
+        heap: &HostHeap, bound: usize, slots: &[u32; 23],
+    ) -> Result<[u32; 3], &'static str> {
         let actual = heap.heap.as_raw() as usize;
         if cfg!(feature = "diagnostics")
             || !physical_heap(bound, actual, heap.sampler, heap.dynamic_base, heap.dynamic)
@@ -117,7 +131,7 @@ impl GradeBundle {
         let staged_here = stage::region_in(&heap.heap);
         let shifts = {
             let allocated = heap.next.lock().map_err(|_| "grading descriptor allocator")?;
-            checked_sources(&slots, |slot| {
+            checked_sources(slots, |slot| {
                 if !occupied(&allocated, slot, staged_here) {
                     return None;
                 }
@@ -125,10 +139,13 @@ impl GradeBundle {
                 Some((table.shape.get(i)?.load(Ordering::Relaxed), table.held.get(i)?.load(Ordering::Relaxed)))
             })?
         };
-        let mut src = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 23];
-        for (handle, &slot) in src.iter_mut().zip(&slots) {
-            *handle = shadow.get(slot).ok_or("grading descriptor outside shadow")?;
-        }
+        Ok(shifts)
+    }
+
+    unsafe fn copy(
+        heap: Arc<HostHeap>, slots: [u32; 23],
+        src: [D3D12_CPU_DESCRIPTOR_HANDLE; 23], shifts: [u32; 3],
+    ) -> Result<Self, &'static str> {
         let host = crate::host::host().ok_or("grading descriptor device")?;
         let first = heap.dynamic(COUNT).ok_or("no grading descriptor run")?;
         // Take ownership before any further failure is possible. Drop also

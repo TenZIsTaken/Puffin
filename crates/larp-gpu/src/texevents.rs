@@ -692,7 +692,7 @@ impl Hosted {
             entries: Default::default(),
             early: Early::new(),
             early_state: Default::default(),
-            rest: SHADER_READ,
+            rest: shader_read(),
             heap: AtomicU64::new(0),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         }
@@ -4374,6 +4374,14 @@ pub(crate) fn take() -> Option<Drained> {
 
 /// The host state of the registry's textures after a drain.
 pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
+    // The isolated grading inventory can observe any ordinary event
+    // texture. Keep it readable by both engines from its first drain,
+    // as for_loaded does. A transition around one graphics copy would
+    // be unsafe with concurrent shader readers on another queue.
+    #[cfg(feature = "replay")]
+    if crate::descriptor::host::physical::enabled() {
+        return D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+    }
     SHADER_READ
 }
 
