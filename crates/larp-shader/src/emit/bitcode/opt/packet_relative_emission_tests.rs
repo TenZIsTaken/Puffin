@@ -19,6 +19,7 @@ fn observe_fixture(
     let _reset = Reset;
     REQUEST.set(Some(Request {
         stage,
+        batch: false,
         selected: *blake3::hash(original).as_bytes(),
         target,
         result: None,

@@ -176,6 +176,64 @@ fn fixture() -> (Shader, [V; 5]) {
     (s, [h, zero, a, add, b])
 }
 
+fn batch_fixture(axis: u32) -> Shader {
+    let (mut s, _) = fixture();
+    s.pixel = false;
+    s.threads = Some([128, 1, 1]);
+    s.mesh = Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 });
+    let (k, i, count) = (s.m.i32(0), s.m.i32(axis), s.m.i32(1));
+    s.op(0, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[i]);
+    s.op(0, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[count, count]);
+    s.op(0, "emitIndices", Attr::NoUnwind, s.t.void, 169, &[k, k, k, k]);
+    s
+}
+
+#[test]
+fn mesh_batch_moves_every_read_including_bootstrap_without_losing_order() {
+    let mut s = batch_fixture(0);
+    let proof = trace(&s, HwStage::Ms).unwrap();
+    let body = s.m.blocks[0].body.clone();
+    let load_at = |s: &Shader, read: &Read| {
+        let Op::Call(_, args) = &s.m.insts[read.id as usize].op else { panic!() };
+        args[2]
+    };
+    let saved: Vec<_> = proof.reads.iter().map(|r| load_at(&s, r)).collect();
+    let first = s.m.insts.len() as u32;
+    assert_eq!(mesh_batch::expand(&mut s, &proof), Some(32));
+    assert_eq!(s.user_data, 32);
+    assert!(s.m.blocks[0].body.iter().filter(|&&id| id < first).eq(body.iter()));
+    let Op::Call(_, args) = &s.m.insts[first as usize].op else { panic!() };
+    assert_eq!(literal(&s.m, args[1]), Some(1));
+    let Op::Bin(Bin::Mul, V::Inst(y), stride) = s.m.insts[first as usize+1].op else { panic!() };
+    assert_eq!(y, first);
+    assert_eq!(literal(&s.m, stride), Some(2));
+    for (old, r) in saved.iter().zip(&proof.reads) {
+        let V::Inst(id) = load_at(&s, r) else { panic!() };
+        let Op::Bin(Bin::Add, unchanged, V::Inst(base)) = s.m.insts[id as usize].op else { panic!() };
+        assert!(unchanged == *old && base == first + 1);
+        assert!(s.m.blocks[0].body.windows(2).any(|pair| pair == [id, r.id]));
+        for draw in 0..4 {
+            assert!((draw*2 + r.row)*4 < s.user_data);
+        }
+    }
+    assert!(mesh_batch::expand(&mut s, &proof).is_none());
+}
+
+#[test]
+fn mesh_batch_rejects_consumed_axes_and_unknown_operations_before_editing() {
+    for axis in [1, 2, 0] {
+        let mut s = batch_fixture(axis);
+        if axis == 0 {
+            let zero = s.m.i32(0);
+            s.op(0, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        }
+        let proof = trace(&s, HwStage::Ms).unwrap();
+        let before = s.m.insts.len();
+        assert!(mesh_batch::expand(&mut s, &proof).is_none());
+        assert_eq!(before, s.m.insts.len());
+    }
+}
+
 fn target() -> Target {
     let [m, p] = sample();
     let plan = pack_inline(&m, &p).unwrap();

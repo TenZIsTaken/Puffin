@@ -466,6 +466,40 @@ fn archived_column_pairs() {
 }
 
 #[test]
+#[ignore = "three trusted original MS programs, exact private control archives and a fresh output"]
+fn archived_mesh_batches() {
+    let sdk = Validator::default_path().unwrap();
+    let mut check = Validator::load(Some(&sdk)).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (pairs, data) = recordings(&keys);
+    let dest = std::path::PathBuf::from(std::env::var_os("LARP_TEST_BATCH_DIR").unwrap());
+    let reference = std::path::PathBuf::from(std::env::var_os("LARP_TEST_BATCH_CONTROL").unwrap());
+    assert!(dest.is_absolute() && reference.is_absolute());
+    std::fs::create_dir(&dest).unwrap();
+    let mut seen = HashSet::new();
+    for (first, _) in pairs {
+        assert!(seen.insert(first));
+        let source = &data[first];
+        let mut shader = emit::translate(source).unwrap();
+        let path = reference.join(format!("{first}.packed.dxil"));
+        assert!(shader.dxil == std::fs::read(path).unwrap(), "ordinary control changed {first}");
+        verify(&mut check, &shader);
+        eprintln!("ordinary {first} width={} uav={:?} indexed={:?} half={}",
+            shader.user_data_dwords(), shader.root_uavs, shader.root_indexed_views.len(), shader.half_accesses);
+        let bytes = emit::batch_mesh_stage(source, &shader, &shader.dxil)
+            .unwrap_or_else(|| panic!("batch proof refused {first}"));
+        assert!(emit::batch_mesh_stage(source, &shader, &bytes).is_none());
+        shader.dxil = bytes;
+        verify(&mut check, &shader);
+        std::fs::write(dest.join(format!("{first}.batch.dxil")), &shader.dxil).unwrap();
+        eprintln!("batched {first} bytes={}", shader.dxil.len());
+    }
+    assert_eq!(seen.len(), 3);
+}
+
+#[test]
 #[ignore = "selected trusted stage records and fresh private directory for SDK inspection"]
 fn archived_packed_records() {
     let sdk = Validator::default_path().unwrap();
