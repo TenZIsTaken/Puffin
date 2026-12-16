@@ -66,7 +66,7 @@ def invocation(fields):
 
 def parse(data):
     lines = data.splitlines()
-    if not lines or lines[0] not in ("FS_PROBE_1", "FS_PROBE_2"):
+    if not lines or lines[0] not in ("FS_PROBE_1", "FS_PROBE_2", "FS_PROBE_3"):
         raise ValueError("unknown probe format")
     fields = {}
     for line in lines[1:]:
@@ -80,6 +80,13 @@ def parse(data):
     ):
         if fields[key] != expected:
             raise ValueError("unexpected draw or unsupported eligibility claim")
+    if lines[0] == "FS_PROBE_3":
+        if (fields.get("submission_receipt") != "launcher"
+                or not re.fullmatch("[1-9][0-9]{0,19}", fields.get("list", ""))
+                or int(fields["list"]) >= 2**64):
+            raise ValueError("missing recording identity")
+    elif "submission_receipt" in fields:
+        raise ValueError("unexpected recording evidence in legacy inventory")
     if lines[0] == "FS_PROBE_1":
         if (fields.get("draw") != "[3, 1, 0, 0]" or
                 {"draw_kind", "vertex_capacity", "index_format", "index_bytes"}.intersection(fields)):
@@ -175,11 +182,28 @@ def twin(fields, hashes, verified):
                 scope="one draw on one command list")
 
 
+def recording(directory, fields, digest):
+    """The first readback fence does not exclude subsequent submissions."""
+    prefix = "fullscreen recording closed"
+    expected = f' once list={fields["list"]} inventory={digest}'
+    receipts = []
+    with (directory.parent / "launcher.log").open(encoding="utf-8-sig") as log:
+        for line in log:
+            if "fullscreen recording submitted again" in line:
+                raise ValueError("repeated recording")
+            if prefix in line:
+                receipts.append(line.rstrip("\r\n").partition(prefix)[2])
+    if receipts != [expected]:
+        raise ValueError("missing, duplicate or mismatched recording receipt")
+    return dict(list=int(fields["list"]), submissions=1, inventory_blake3=digest)
+
+
 def inspect(directory):
     path = directory / "inventory.txt"
     if path.stat().st_size > 65536:
         raise ValueError("oversized inventory")
-    fields = parse(path.read_text(encoding="utf-8"))
+    data = path.read_bytes()
+    fields = parse(data.decode("utf-8"))
     width, height, fmt, stride = (int(fields[k]) for k in ("width", "height", "format", "row_bytes"))
     bpp = 8 if 9 <= fmt <= 14 else 4 if 23 <= fmt <= 32 or fmt in (87, 88, 90, 91, 92, 93) else None
     if not bpp or not 0 < width <= 4096 or not 0 < height <= 2160 or stride != width * bpp:
@@ -188,6 +212,11 @@ def inspect(directory):
         import blake3
     except ImportError:
         blake3 = None
+    receipt = None
+    if "submission_receipt" in fields:
+        if not blake3:
+            raise ValueError("BLAKE3 required for recording receipt")
+        receipt = recording(directory, fields, blake3.blake3(data).hexdigest())
     hashes = {}
     names = ["before", "after"]
     paired = any(k in fields for k in ("twin_blake3", "twin_expected", "trial_blake3", "repeat_blake3"))
@@ -214,6 +243,8 @@ def inspect(directory):
                 target_changed=hashes["before"] != hashes["after"], tables=tables(fields))
     if "draw_kind" in fields:
         result["draw"] = invocation(fields)
+    if receipt:
+        result["recording"] = receipt
     if paired:
         result["twin"] = twin(fields, hashes, bool(blake3))
     elif "twin_unavailable" in fields:

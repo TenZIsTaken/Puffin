@@ -49,6 +49,44 @@ class TwinChecks(unittest.TestCase):
         report = inventory.twin(self.fields, {**self.hashes, "trial": "2"}, True)
         self.assertFalse(report["exact"])
 
+    def test_inventory_requires_final_recording_receipt_after_first_fence(self):
+        try:
+            from blake3 import blake3
+        except ImportError:
+            self.skipTest("blake3 unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade.fsprobe"
+            path.mkdir()
+            log = path.parent / "launcher.log"
+            data = ("FS_PROBE_3\ncomplete=false\nreplay_allowed=false\nsubmission_receipt=launcher\n"
+                    "list=382\nvertex=7affbd5bbaa830f3\npixel=7c649c422f6208e4\npixel_blake3="
+                    + inventory.ORIGINAL + "\ntopology=Some(5)\ntitle_topology=5\nexpanded=false\n"
+                    "draw_kind=direct\ndraw=[3, 1, 3, 0]\nvertex_capacity=6\nmissing=raw_shifts\n"
+                    "width=1\nheight=1\nformat=24\nrow_bytes=4\ntable_words=unavailable\npresents_at_record=7\n")
+            for name, blob in (("before", b"1234"), ("after", b"5678")):
+                (path / (name + ".bin")).write_bytes(blob)
+                data += f"{name}_blake3={blake3(blob).hexdigest()}\n"
+            report = path / "inventory.txt"
+            report.write_bytes(data.encode())
+            digest = blake3(data.encode()).hexdigest()
+            good = f"2026-12-16T00:00:00Z INFO test: fullscreen recording closed once list=382 inventory={digest}\n"
+            log.write_text(good, encoding="utf-8")
+            self.assertEqual(inventory.inspect(path)["recording"],
+                             dict(list=382, submissions=1, inventory_blake3=digest))
+            for invalid in ("", good * 2, good.replace("list=382", "list=381"), good.replace("once", "twice"),
+                            good + "fullscreen recording submitted again list=382\n", good.replace(digest, "b" * 64)):
+                log.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    inventory.inspect(path)
+            log.write_text(good, encoding="utf-8")
+            report.write_bytes(data.replace("\n", "\r\n").encode())
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                inventory.inspect(path)
+            for bad in (data.replace("PROBE_3", "PROBE_2"), data.replace("list=382", "list=0"),
+                        data.replace("list=382", f"list={2**64}"), data.replace("submission_receipt=launcher\n", "")):
+                with self.assertRaises(ValueError):
+                    inventory.parse(bad)
+
     def test_four_images_and_corruption(self):
         try:
             from blake3 import blake3

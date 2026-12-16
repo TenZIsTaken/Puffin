@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -501,7 +501,7 @@ fn record(
     let shape = shape(desc).ok_or("unsupported target shape")?;
     let rtv = view.desc().map(|v| (v.Format.0, v.ViewDimension.0));
     let mut report = format!(
-        "FS_PROBE_2\nreplay_allowed=false\ncomplete=false\n\
+        "FS_PROBE_3\nreplay_allowed=false\ncomplete=false\nsubmission_receipt=launcher\n\
         missing=host_view_identity,raw_shifts,resource_payloads,vertex_and_pso_reconstruction,original_output_replay\n\
         presents_at_record={presented}\nlist={}\nvertex={}\npixel={}\npixel_blake3={digest}\n\
         state={:?}\nsample_mask={}\nvertex_slots={}\ninputs={}\ntopology={:?}\n\
@@ -562,9 +562,49 @@ fn record(
     })
 }
 
-type Pair = (Box<Pending>, Copy);
+type Pair = (Box<Pending>, Copy, Arc<Recording>);
 static SUBMITTED: OnceLock<(u64, Mutex<Option<Pair>>)> = OnceLock::new();
-static REPEATED: AtomicBool = AtomicBool::new(false);
+
+// A fence only retires one execution of a recording. The list can submit
+// it again, even after land() has written the files. Keep a reference in
+// the deferred host step until reset/release drops the recording. The
+// other reference belongs to land(). Only the last drop can certify it.
+struct Recording {
+    id: u64,
+    submissions: std::sync::atomic::AtomicU8,
+    saved: OnceLock<blake3::Hash>,
+}
+
+impl Recording {
+    fn new(id: u64) -> Self {
+        Self { id, submissions: 0.into(), saved: OnceLock::new() }
+    }
+
+    fn submit(&self) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let previous = self.submissions.fetch_update(AcqRel, Relaxed, |n| (n < 2).then_some(n + 1));
+        if previous == Ok(1) {
+            tracing::warn!(list = self.id, "fullscreen recording submitted again");
+        }
+        previous == Ok(0)
+    }
+
+    fn single(&self) -> bool {
+        self.submissions.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
+
+    fn receipt(&self) -> Option<&blake3::Hash> {
+        self.saved.get().filter(|_| self.single())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(hash) = self.receipt() {
+            tracing::info!(list = self.id, inventory = %hash, "fullscreen recording closed once");
+        }
+    }
+}
 
 impl Pending {
     pub(super) fn finish(self: Box<Self>, list: &HostList) {
@@ -574,20 +614,22 @@ impl Pending {
         };
         let id = list.id();
         let pair = Mutex::new(Some((self, after)));
+        let recording = Arc::new(Recording::new(id));
         tracing::info!(list = id, "fullscreen inventory awaiting submission");
         // A recording abandoned before submit drops its callback and
         // consumes the one-shot request without publishing anything.
         list.defer_host(move || {
-            if let Some(pair) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let _ = SUBMITTED.set((id, Mutex::new(Some(pair))));
+            if !recording.submit() {
+                return;
+            }
+            if let Some((pending, after)) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = SUBMITTED.set((id, Mutex::new(Some((pending, after, recording.clone())))));
                 tracing::info!(list = id, "fullscreen inventory awaiting retirement");
-            } else {
-                REPEATED.store(true, std::sync::atomic::Ordering::Release);
             }
         });
     }
 
-    fn save(mut self, after: Copy) -> io::Result<()> {
+    fn save(mut self, after: Copy, recording: &Recording) -> io::Result<()> {
         std::fs::create_dir(self.path)?;
         if let Some(buffer) = self.words.take() {
             let words = Copy {
@@ -614,12 +656,15 @@ impl Pending {
         if let Some(images) = self.twin {
             images.save(self.path, &mut self.report)?;
         }
-        if REPEATED.load(std::sync::atomic::Ordering::Acquire) {
+        if !recording.single() {
             return Err(io::Error::other("repeated fullscreen recording"));
         }
         // Last file is the inventory, never a replay-ready marker.
         let mut file = std::fs::File::create_new(self.path.join("inventory.txt"))?;
-        file.write_all(self.report.as_bytes())
+        file.write_all(self.report.as_bytes())?;
+        drop(file);
+        let _ = recording.saved.set(blake3::hash(self.report.as_bytes()));
+        Ok(())
     }
 }
 
@@ -674,14 +719,14 @@ pub(crate) fn land(list: &HostList) {
     if list.id() != *id {
         return;
     }
-    let Some((pending, after)) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some((pending, after, recording)) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    if REPEATED.load(std::sync::atomic::Ordering::Acquire) {
+    if !recording.single() {
         tracing::warn!("fullscreen inventory rejected after repeated submission");
         return;
     }
-    match pending.save(after) {
+    match pending.save(after, &recording) {
         Ok(()) => tracing::info!("fullscreen inventory saved, replay remains disabled"),
         Err(error) => tracing::warn!(%error,"fullscreen inventory incomplete"),
     }
@@ -690,6 +735,23 @@ pub(crate) fn land(list: &HostList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_resubmit_invalidates_even_a_saved_inventory() {
+        let state = Arc::new(Recording::new(1));
+        assert!(!state.single());
+        assert!(state.submit());
+        assert!(state.receipt().is_none());
+        let land = state.clone();
+        let digest = blake3::hash(b"inventory");
+        land.saved.set(digest).unwrap();
+        drop(land);
+        assert_eq!(state.receipt(), Some(&digest));
+        for _ in 0..512 {
+            assert!(!state.submit());
+            assert!(state.receipt().is_none());
+        }
+    }
 
     #[test]
     fn command_notices_are_bounded_and_do_not_claim_the_capture() {
