@@ -11,6 +11,12 @@ new program the matching values must come from USER_ZERO-dependent suffix
 lanes in dominating blocks outside natural loops. Compare the residual SSA
 stream and ABI. Keep the packed word and unselected shifts unchanged.
 
+With --common, require all five pilot pairs and a control containing all
+of their mesh hashes' partners. Recompute selection from each trusted
+host receipt's slot/entry map. Prove the complete original root inventory,
+then leave every unselected binding, shift, load and use in the residual
+comparison. The Xbox table mapping itself is metadata from the SDK run.
+
 A real draw must publish base_byte + 4*((packed >> (2*i)) & 3) for each
 projected root i, with valid ownership, view-relative alignment, bounds and
 no 32-bit overflow. These host requirements, operation counts at runtime,
@@ -19,10 +25,11 @@ from shader binaries alone.
 """
 import argparse
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -35,8 +42,64 @@ import translation_pixel_projection as fed
 from translation_pixel_projection import CB, RAW, num
 
 
-def receipt(log):
+@dataclass(frozen=True)
+class CommonPlan:
+    offset: int
+    suffix: int
+    heap: int
+    raw: tuple
+    selectors: tuple
+
+    def __post_init__(self):
+        # The pilot's original ABI is the contiguous full-root profile.
+        # Retain its independent size, register and signature checks.
+        complete = self.complete
+        require(all(0 <= s < 64 and 0 <= e < 2**32 for _, s, e, _ in self.selectors)
+                and len({(s, e) for _, s, e, _ in self.selectors}) == len(complete.raw),
+                "bad or duplicate promoted selector")
+        chosen = tuple((r, n) for r, s, e, n in self.selectors if s == 0 and e in (50, 55))
+        require(len(chosen) == 2 and self.raw == chosen, "wrong common subset or order")
+
+    @property
+    def complete(self):
+        return fed.Plan(self.offset, self.suffix, self.heap, tuple((r, n) for r, _, _, n in self.selectors))
+
+    @property
+    def width(self):
+        return model.padded(self.suffix + len(self.raw))
+
+    @property
+    def regs(self):
+        return {r for r, _ in self.raw}
+
+
+def common_receipt(log):
+    plans = {}
+    pair = r"([0-9a-f]{16}\+[0-9a-f]{16})"
+    args = r" offset=(\d+) suffix=(\d+) heap=(\d+) raw=(\d+:\d+,\d+:\d+)"
+    mapping = r" selectors=(\d+:\d+:\d+:\d+(?:,\d+:\d+:\d+:\d+){1,15})"
+    summaries = []
+    for line in log.splitlines():
+        require(not line.startswith(("skipped ", "declined ", "biased ")), "mixed or incomplete common run")
+        if line.startswith("biased-common projection "):
+            summaries.append(line)
+        elif line.startswith("biased-common "):
+            m = re.fullmatch("biased-common " + pair + args + mapping, line)
+            require(m and m[1] not in plans, "bad or duplicate common pair")
+            raw, selectors = [tuple(tuple(map(int, x.split(":"))) for x in field.split(","))
+                              for field in (m[5], m[6])]
+            plans[m[1]] = CommonPlan(int(m[2]), int(m[3]), int(m[4]), raw, selectors)
+    require(len(plans) == 5 and len({p.heap for p in plans.values()}) == 1
+            and summaries == ["biased-common projection pairs=5 accepted=5"]
+            and "test result: ok. 1 passed; 0 failed;" in log, "incomplete common SDK receipt")
+    return plans, {}
+
+
+def receipt(log, common=False):
     require("fed projection pairs=" not in log and "projected " not in log, "mixed projection variants")
+    if common:
+        return common_receipt(log)
+    require("biased-common " not in log, "common subset needs --common")
     rows = []
     for line in log.splitlines():
         if line.startswith("biased projection "):
@@ -54,7 +117,26 @@ def marker(reg):
 def control(trace, plan):
     # The original verifier proves the entire singleton root, exact shift
     # graph for register k, packed extraction identity and logical end.
-    extent = fed.original(trace, plan)
+    if isinstance(plan, CommonPlan):
+        extent = fed.original(trace, plan.complete)
+        # Undo normalization for all ordinary roots. Both handles, every
+        # address operation and every read must match instruction for
+        # instruction, including their original root registers.
+        for bind in trace.ops:
+            if bind.name != fed.BIND or bind.result not in trace.omit:
+                continue
+            reg = model.words(bind.args[1])[0]
+            if reg in plan.regs:
+                continue
+            ann, = trace.users[bind.result]
+            trace.omit.remove(bind.result)
+            trace.omit.remove(ann.result)
+            for load in trace.users[ann.result]:
+                require(trace.change.pop(load.result).args[1] == ("raw", reg), "other raw read escaped")
+            del extent[reg]
+        require(extent.keys() == plan.regs, "wrong retained roots")
+    else:
+        extent = fed.original(trace, plan)
     private = set()
     shared, consumers = {}, Counter()
     for site, op in list(trace.change.items()):
@@ -192,14 +274,19 @@ def check_pair(dynamic, biased, layout, plan):
                 after=dict(ops=len(b.ops), **model.pressure(b.ops)))
 
 
-def audit(folder, reference):
+def audit(folder, reference, common=False):
     def read(path):
         require(0 < path.stat().st_size <= dx.MAX_BYTES, "bad shader or receipt size")
         return path.read_bytes()
     log, control_log = [read(path.with_name(path.name+".log")) for path in (folder, reference)]
-    plans, skipped = receipt(log.decode("utf8"))
-    prior, _ = packet.receipt(control_log.decode("utf8"))
-    require(plans.keys() | skipped.keys() == prior.keys(), "different pair inventory")
+    plans, skipped = receipt(log.decode("utf8"), common)
+    prior, failures = packet.receipt(control_log.decode("utf8"))
+    expected = prior.keys()
+    if common:
+        meshes = {key.split("+")[0] for key in plans}
+        require(not failures, "declined pilot control")
+        expected = {key for key in prior if key.split("+")[0] in meshes}
+    require(plans.keys() | skipped.keys() == expected, "different pair inventory")
     require(all((reason == "skipped") == ("vs" in prior[key]) for key, reason in skipped.items()),
             "wrong non-mesh skips")
     accepted, files = [], set()
@@ -213,6 +300,9 @@ def audit(folder, reference):
         dynamic, biased = (read(folder / name) for name in names)
         require(dynamic == read(reference / f"{stem}.shifted.dxil"), "dynamic bytes differ")
         result = check_pair(dynamic, biased, slots["ps"], spec)
+        if common:
+            result["retained_roots"] = sorted(spec.complete.regs - spec.regs)
+            result["selected_entries"] = [(r, e) for r, _, e, _ in spec.selectors if r in spec.regs]
         accepted.append(dict(**result, offset=spec.offset, suffix=spec.suffix, width=spec.width,
                              heap=spec.heap, max_bytes=dict(spec.raw)))
     require(files == {f.name for f in folder.glob("*.dxil")}, "unexpected shader inventory")
@@ -223,5 +313,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--common", action="store_true", help="require the five-pair slot-0 common pilot")
     args = parser.parse_args()
-    print(json.dumps(audit(args.folder, args.reference), indent=2))
+    print(json.dumps(audit(args.folder, args.reference, args.common), indent=2))

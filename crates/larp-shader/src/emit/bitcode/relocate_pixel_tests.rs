@@ -411,12 +411,17 @@ fn archived_relocate_pixel() {
 #[test]
 #[ignore = "private archived pairs and Windows SDK, no device"]
 fn archived_fed_packets() {
+    // The pilot selects by table location, not SRV number. Keep the full
+    // inventory in its receipt so an independent decoder can reselect the
+    // same two inputs and verify that every other raw binding remains.
+    let common = std::env::var_os("LARP_TEST_COMMON").is_some();
+    assert!(!common || std::env::var_os("LARP_TEST_BIASED").is_some());
     let (project, ext, action) = if std::env::var_os("LARP_TEST_BIASED").is_some() {
         (
             emit::project_biased_pixel
                 as fn(&[u8], &HostShader, u32, bool, &[u8], u32) -> Option<Vec<u8>>,
             "biased",
-            "biased",
+            if common { "biased-common" } else { "biased" },
         )
     } else {
         (
@@ -472,9 +477,29 @@ fn archived_fed_packets() {
         };
         let baseline = dynamic(source, &ps, offset).unwrap();
         sdk.validate(&mut baseline.clone()).unwrap();
-        let regs = ps.promoted_srvs.iter().map(|v| v.0).collect::<Vec<_>>();
-        let raw = ps
+        let mut selected = ps
             .promoted_srvs
+            .iter()
+            .copied()
+            .filter(|&(_, slot, entry, _)| !common || (slot == 0 && matches!(entry, 50 | 55)))
+            .collect::<Vec<_>>();
+        let inventory = if common {
+            selected.sort_unstable_by_key(|v| v.0);
+            assert_eq!(selected.len(), 2, "incomplete common pair {first}+{pixel}");
+            assert_ne!(selected[0].2, selected[1].2);
+            let mut all = ps.promoted_srvs.clone();
+            all.sort_unstable_by_key(|v| v.0);
+            let mapping = all
+                .iter()
+                .map(|(r, slot, entry, bound)| format!("{r}:{slot}:{entry}:{bound}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" selectors={mapping}")
+        } else {
+            String::new()
+        };
+        let regs = selected.iter().map(|v| v.0).collect::<Vec<_>>();
+        let raw = selected
             .iter()
             .map(|v| format!("{}:{}", v.0, v.3))
             .collect::<Vec<_>>()
@@ -491,9 +516,15 @@ fn archived_fed_packets() {
         let stem = format!("{first}.{pixel}.{offset}");
         std::fs::write(dir.join(format!("{stem}.dynamic.dxil")), baseline).unwrap();
         std::fs::write(dir.join(format!("{stem}.{ext}.dxil")), result).unwrap();
-        eprintln!("{action} {first}+{pixel} offset={offset} suffix={suffix} heap={heap} raw={raw}");
+        eprintln!(
+            "{action} {first}+{pixel} offset={offset} suffix={suffix} heap={heap} raw={raw}{inventory}"
+        );
         accepted += 1;
     }
-    eprintln!("{ext} projection pairs={} accepted={accepted}", pairs.len());
+    let label = if common { action } else { ext };
+    eprintln!("{label} projection pairs={} accepted={accepted}", pairs.len());
     assert!(accepted > 0);
+    if common {
+        assert_eq!(accepted, pairs.len());
+    }
 }

@@ -6,6 +6,9 @@
 use super::*;
 use crate::emit::bitcode::opt::table_projection::fed::{test_finish, test_finish_biased};
 
+#[path = "packet_fed_transitions.rs"]
+mod transitions;
+
 // Mesh and PS payloads in DWORDs, followed by the selected register count.
 const SHAPES: [(usize, usize, usize); 3] = [(8, 8, 2), (4, 12, 3), (12, 8, 4)];
 const SLOT: u32 = 5;
@@ -505,7 +508,7 @@ fn preflight(biased: bool) {
     );
 }
 
-fn ordinary_root(device: &ID3D12Device, n: usize) -> ID3D12RootSignature {
+fn ordinary_root(device: &ID3D12Device, n: usize, shared: bool) -> ID3D12RootSignature {
     let descriptor = |kind, visibility, register, space| D3D12_ROOT_PARAMETER1 {
         ParameterType: kind,
         ShaderVisibility: visibility,
@@ -513,7 +516,11 @@ fn ordinary_root(device: &ID3D12Device, n: usize) -> ID3D12RootSignature {
             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                 ShaderRegister: register,
                 RegisterSpace: space,
-                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                Flags: if shared && kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                } else {
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                },
             },
         },
     };
@@ -619,16 +626,22 @@ fn run(device: &ID3D12Device, list: &ID3D12GraphicsCommandList6) {
 #[test]
 #[ignore = "isolated native Windows D3D12 mesh and projected pixel readback, --exact"]
 fn fed_packet_readback() {
-    readback(false);
+    readback(false, false);
 }
 
 #[test]
 #[ignore = "isolated native Windows D3D12 mesh and CPU-biased pixel readback, --exact"]
 fn biased_fed_packet_readback() {
-    readback(true);
+    readback(true, false);
 }
 
-fn readback(biased: bool) {
+#[test]
+#[ignore = "isolated native Windows D3D12 shared-root transitions and GPU writes, --exact"]
+fn shared_root_fed_packet_readback() {
+    readback(true, true);
+}
+
+fn readback(biased: bool, shared: bool) {
     assert!(!larp_core::host::on_wine() && std::env::var_os("LARP_WARP").is_none());
     let _settings = Settings::isolate();
     let host = Host::new().unwrap();
@@ -655,20 +668,32 @@ fn readback(biased: bool) {
     let mut states = Vec::new();
     for (shape, &(m, p, n)) in SHAPES.iter().enumerate() {
         let [ms, ps, fed] = &modules[shape];
-        let ordinary = ordinary_root(device, n);
-        let joint = root(device, m, p, Arm::Joint);
+        let ordinary = ordinary_root(device, n, shared);
+        let joint = if shared {
+            ordinary.clone()
+        } else {
+            root(device, m, p, Arm::Joint)
+        };
         let direct = host.mesh_pipeline_with(&ordinary, ms, ps).unwrap();
         let indexed = host.mesh_pipeline_with(&joint, ms, fed).unwrap();
         states.push([(ordinary, direct), (joint, indexed)]);
     }
-    let Inputs { raw, cbv, strips } = inputs(biased);
+    let mut data = inputs(biased);
+    let transitions = shared.then(|| {
+        assert!(biased);
+        transitions::Shared::new(device, &mut data)
+    });
+    let Inputs { raw, cbv, strips } = data;
     let rows = strips.len() + 2;
     let image = allocation(device, D3D12_HEAP_TYPE_DEFAULT, rows);
     let back = allocation(device, D3D12_HEAP_TYPE_READBACK, rows);
     let records = upload(device, &cbv);
-    let source = upload(device, &raw);
+    let source = match &transitions {
+        Some(t) => t.source.clone(),
+        None => upload(device, &raw),
+    };
     let poison = upload(device, &vec![[0x3f7f_ffff; 64]; raw.len()]);
-    // SAFETY: all heap slots point into live, initialized buffers. Every
+    // SAFETY: all heap slots point into live buffers initialized before first use. Every
     // root VA is aligned, in bounds for both branches, and retained. The
     // complete upload, PSO and descriptor sets remain immutable until run.
     let actual = unsafe {
@@ -740,8 +765,12 @@ fn readback(biased: bool) {
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         for (y, strip) in strips.iter().enumerate() {
             let (signature, state) = &states[strip.shape][strip.projected as usize];
-            list.SetGraphicsRootSignature(signature);
-            list.SetPipelineState(state);
+            if let Some(t) = &transitions {
+                t.bind(&list, y, strip, signature, state);
+            } else {
+                list.SetGraphicsRootSignature(signature);
+                list.SetPipelineState(state);
+            }
             list.RSSetScissorRects(&[RECT {
                 left: 0,
                 top: (y + 1) as i32,
@@ -760,7 +789,7 @@ fn readback(biased: bool) {
                 0,
                 cb_base.checked_add((strip.record * PITCH) as u64).unwrap(),
             );
-            if !strip.projected {
+            if !shared && !strip.projected {
                 for (k, &at) in strip.roots[..SHAPES[strip.shape].2].iter().enumerate() {
                     assert!(at % 4 == 0 && at + 3 + 36 + 2 * k <= raw.len() * 64);
                     list.SetGraphicsRootShaderResourceView(
@@ -805,6 +834,10 @@ fn readback(biased: bool) {
                 strip.expected[j]
             );
         }
+    }
+    if let Some(t) = transitions {
+        t.report(&actual);
+        return;
     }
     let per_turn = if biased { BIASED_PER_TURN } else { PER_TURN };
     for (group, shape) in actual[1..rows - 1]
