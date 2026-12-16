@@ -15,6 +15,8 @@ use super::{Shader, host::translation};
 use crate::shader_cache::TranslationMode;
 
 pub(super) mod columns;
+#[cfg(any(test, all(windows, feature = "replay", not(feature = "diagnostics"))))]
+pub(crate) mod table_words;
 
 /// Both translated source and final DXIL matter. A lean retry must never
 /// inherit an earlier pair's promoted root ABI, even with identical DXIL.
@@ -249,12 +251,16 @@ static LINKED: Mutex<Option<LinkCache>> = Mutex::new(None);
 /// Empties [`pruned_mesh`]'s cache; the bytes of linked code it held. Pairs
 /// asked for again are linked again.
 pub(crate) fn clear_link_cache() -> u64 {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let extra = super::host::table_sibling::clear();
+    #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+    let extra = 0;
     let mut guard = LINKED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(cache) = guard.take() else { return 0 };
+    let Some(cache) = guard.take() else { return extra };
     let stored = LINK_STORED.swap(0, Ordering::Relaxed);
     drop(guard);
     drop(cache);
-    stored
+    stored + extra
 }
 
 // How well [`pruned_mesh`]'s cache pays: lookups that found a pair, links

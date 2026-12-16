@@ -232,6 +232,46 @@ fn recordings(keys: &str) -> (Vec<(&str, &str)>, HashMap<String, Vec<u8>>) {
 }
 
 #[test]
+#[ignore = "trusted archived mesh inputs, SDK and fresh private sibling output"]
+fn archived_table_siblings() {
+    let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (pairs, data) = recordings(&keys);
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_TABLE_DIR").unwrap());
+    assert!(dir.is_absolute());
+    std::fs::create_dir(&dir).unwrap();
+    let mut accepted = 0;
+    let mut checked = 0;
+    for (first, _) in pairs {
+        let source = &data[first];
+        let base = emit::translate(source).unwrap();
+        verify(&mut check, &base);
+        std::fs::write(dir.join(format!("{first}.base.dxil")), &base.dxil).unwrap();
+        if let Some(sibling) = emit::project_mesh_tables(source, &base) {
+            assert_ne!(&first[..4], "b7a8");
+            eprintln!(
+                "sibling {first} width={} entries={:?}",
+                sibling.width, sibling.entries
+            );
+            assert_ne!(base.dxil, sibling.dxil);
+            check.validate(&mut sibling.dxil.clone()).unwrap();
+            std::fs::write(dir.join(format!("{first}.sibling.dxil")), &sibling.dxil).unwrap();
+            accepted += 1;
+        } else {
+            eprintln!("declined {first}");
+        }
+        assert!(
+            emit::translate(source).unwrap() == base,
+            "sibling leaked into base"
+        );
+        checked += 1;
+    }
+    assert_eq!((accepted, checked), (2, 3));
+}
+
+#[test]
 #[ignore = "trusted mesh/pixel sources, SDK validation and a new private dump directory"]
 fn archived_column_pairs() {
     let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();

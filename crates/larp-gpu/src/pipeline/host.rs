@@ -26,6 +26,8 @@ pub(crate) mod compiler_guard;
 
 #[cfg(feature = "replay")]
 pub(crate) mod grade;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod table_sibling;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -960,6 +962,8 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) table_sibling: Option<Box<table_sibling::Alternate>>,
     #[cfg(feature = "replay")]
     pub(crate) grade: Option<Box<grade::Twin>>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
@@ -1741,6 +1745,8 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                table_sibling: None,
                 #[cfg(feature = "replay")]
                 grade: None,
                 bind_trace: BindTrace::new(name),
@@ -1823,7 +1829,28 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let mut result = mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let projected = if !metal && !quad && !fallback && !lean && linked.is_none() {
+                table_sibling::build(
+                    &host.device, &bound, &params, &samplers, flags, &places, &state, ms_code, ps_code,
+                    g, sample_mask, depth_bounds,
+                )
+            } else { None };
+            let baseline = || mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let (root, mut result, table_sibling) = match projected {
+                Some(pair) => {
+                    name = pair.name;
+                    bound[0].user_data = Some((pair.param, pair.sibling.width));
+                    (pair.root, pair.baseline, Some(pair.sibling))
+                }
+                None => {
+                    let made = baseline();
+                    (root, made, None)
+                }
+            };
+            #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+            let mut result = baseline();
             if !metal && let Some(pair) = &linked {
                 super::mesh_prune::columns::report(ms, pair, result.is_ok());
                 // A refused optimization must never become a dropped draw.
@@ -1843,6 +1870,8 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                table_sibling,
                 #[cfg(feature = "replay")]
                 grade: None,
                 bind_trace: BindTrace::new(name),
@@ -1993,6 +2022,8 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            table_sibling: None,
             #[cfg(feature = "replay")]
             grade: if !depth_bounds && !zero_gs_rect && rect_gs.is_none() {
                 grade::build(&host.device, &bound, &desc, &params, &samplers, flags)

@@ -423,6 +423,8 @@ fn inc_promoted_table_srv(idx: usize) {
 }
 
 pub(crate) fn promoted_srv_report(frames: f64) {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    crate::pipeline::host::table_sibling::report();
     fn take<const N: usize>(frames: f64, field: impl Fn(&DrawCounterShard) -> &[AtomicU64; N]) -> [f64; N] {
         std::array::from_fn(|i| {
             DRAW_COUNTERS.iter().map(|shard| field(shard)[i].swap(0, Ordering::Relaxed)).sum::<u64>() as f64 / frames
@@ -708,6 +710,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// A scratch view without an affirmative creation receipt. Sticky
+    /// while list_views or its MRU may be reused, including after cuts
+    /// and partial rollbacks. Only the optional projected PSO needs this.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    unverified_list_view: bool,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
@@ -1852,6 +1859,10 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            self.unverified_list_view = false;
+        }
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
@@ -4099,6 +4110,8 @@ impl State {
             lent,
             singles,
             list_views,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            unverified_list_view,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -4200,6 +4213,10 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            *unverified_list_view = false;
+        }
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -5000,6 +5017,7 @@ impl State {
             list,
             p,
             false,
+            mesh,
             #[cfg(feature = "diagnostics")]
             PrepPath::Direct,
         )
@@ -5012,6 +5030,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         indexed: bool,
+        direct_mesh: bool,
         #[cfg(feature = "diagnostics")] path: PrepPath,
     ) -> bool {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
@@ -5019,7 +5038,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind_impl(list, p, false, direct_mesh) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
@@ -5196,6 +5215,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_impl(list, p, compute, false)
+    }
+
+    fn bind_impl(&mut self, list: &HostList, p: &HostPipeline, compute: bool, _direct_mesh: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -5245,10 +5268,14 @@ impl State {
         let pipeline = p.pso.as_raw() as usize;
         let root_changed = self.host_roots[usize::from(compute)] != root;
         let pipeline_changed = self.host_pipeline != pipeline;
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let deferred = _direct_mesh && p.mesh && !compute && p.table_sibling.is_some();
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+        let deferred = false;
         let list_id = list.id();
         #[cfg(feature = "replay")]
         root_replay::start(&mut self.sent.probe, list_id, compute, root_changed);
-        if (root_changed || pipeline_changed) && self.kept_list != list_id {
+        if (root_changed || pipeline_changed || deferred) && self.kept_list != list_id {
             self.kept_list = list_id;
             self.kept_ptrs.clear();
             self.noted_pipelines.clear();
@@ -5270,7 +5297,7 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if pipeline_changed {
+        if pipeline_changed && !deferred {
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
             if let Some(trace) = &p.bind_trace {
@@ -5411,6 +5438,32 @@ impl State {
             // binders use this stage-local buffer and leave indexed SRVs in
             // place. No value or heap address survives this bind.
             let mut stack_values = [0u32; 64];
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if deferred && std::ptr::eq(stage, &p.stages[0])
+                && let Some(alternate) = p.table_sibling.as_deref()
+            {
+                let projected = list_view.is_some() && list_ctx.is_some_and(|(_, _, heap, _, id, serial)| {
+                    self.table_constants(alternate, t.host.user_data.len(), &made,
+                        (heap, id, serial), &mut stack_values).is_some()
+                });
+                crate::pipeline::host::table_sibling::chosen(projected);
+                let (chosen, keep) = if projected {
+                    (&alternate.pso, Some(&alternate.unknown))
+                } else {
+                    (&p.pso, p.pso_unk.as_ref())
+                };
+                let id = chosen.as_raw() as usize;
+                if self.host_pipeline != id {
+                    // SAFETY: both PSOs use this same live root. Retain the
+                    // one selected after the original table effects exactly once.
+                    unsafe { l.SetPipelineState(chosen) };
+                    self.host_pipeline = id;
+                    if self.noted_pipelines.insert(id) {
+                        list.used_pipeline(&p.name);
+                        self.keep_unk(list, id, keep);
+                    }
+                }
+            }
             let mut promoted_srv_shifts = 0u32;
             if !stage.promoted_srvs.is_empty() {
                 self.seen.objects_now();
@@ -8603,6 +8656,46 @@ impl State {
         handle
     }
 
+    /// Only the addresses that survived the current table convergence are
+    /// authoritative. An own-list cache hit can name a different slice from
+    /// its standing table. Without its exact CPU mirror use the base PSO.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    fn table_constants(
+        &self,
+        alternate: &crate::pipeline::host::table_sibling::Alternate,
+        first: usize,
+        made: &[(u8, u32)],
+        (heap, list, live): (usize, u64, u64),
+        values: &mut [u32; 64],
+    ) -> Option<()> {
+        use crate::pipeline::table_words::{Mirror, publish};
+        if self.unverified_list_view {
+            return None;
+        }
+        let scratch = self.scratch.tables.as_deref()?;
+        if scratch.starts.len() != made.len() {
+            return None;
+        }
+        let target = scratch.starts.first()?.chunk;
+        let views = scratch.starts.iter().filter_map(|p| {
+            let words = match p.source {
+                Source::Own(start) => scratch.words.get(start..start.checked_add(p.len)?)?,
+                Source::Table(at) => {
+                    let b = self.built_ref(false, at);
+                    if !b.made || (b.part, b.list, b.live, b.heap) != (self.part, list, live, heap)
+                        || (b.chunk, b.offset) != (p.chunk, p.offset)
+                    {
+                        return None;
+                    }
+                    b.words.as_slice()
+                }
+            };
+            Some(Mirror { slot: p.slot, len: p.len, chunk: p.chunk, offset: p.offset, words })
+        });
+        let values = values.get_mut(..alternate.width as usize)?;
+        publish(&alternate.entries, first, made, target, views, values).then_some(())
+    }
+
     #[inline]
     fn with_table_scratch<T>(&mut self, bind: impl FnOnce(&mut Self, &mut TableScratch) -> T) -> T {
         let mut scratch = self.scratch.tables.take().unwrap_or_default();
@@ -9652,6 +9745,13 @@ impl State {
         false
     }
 
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[inline]
+    fn note_list_view(&mut self, width: u64, confirmed: bool) {
+        // The t252 raw SRV must span the complete, untruncated chunk.
+        self.unverified_list_view |= !confirmed || width == 0 || width % 4 != 0 || width / 4 > u64::from(u32::MAX);
+    }
+
     /// Room for `n` words of lists in `list`'s scratch memory: the chunk
     /// they lie in (its buffer, as a number), their byte offset there and
     /// their CPU address. The chunk's raw view, what a stage reads its
@@ -9689,7 +9789,9 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, buffer, 0, width);
+                let _confirmed = host.raw_at(view, buffer, 0, width);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                self.note_list_view(width, _confirmed);
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -10461,6 +10563,7 @@ impl State {
                     list,
                     pipeline,
                     !expand_rects,
+                    false,
                     #[cfg(feature = "diagnostics")]
                     PrepPath::Direct,
                 )
@@ -10765,6 +10868,7 @@ impl State {
                 list,
                 p,
                 exec_kind == INDEXED,
+                false,
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
@@ -12151,6 +12255,33 @@ mod tests {
                     assert!(Own::of(bits) == own);
                 }
             }
+        }
+    }
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn table_words_require_confirmed_views_until_the_full_cache_is_released() {
+        for reset in [State::tables_done, State::clear] {
+            let mut state = State::default();
+            state.note_list_view(4 << 20, true);
+            assert!(!state.unverified_list_view);
+            state.note_list_view(256 << 10, false);
+            state.list_views.insert((7, 2), 10);
+            assert!(state.has_list_view(7, 2));
+            assert!(state.has_list_view(7, 2));
+            assert!(state.unverified_list_view);
+            state.note_list_view(4 << 20, true);
+            assert!(state.try_table_slots(|_| None).is_none());
+            assert!(state.has_list_view(7, 2));
+            assert!(state.unverified_list_view);
+            reset(&mut state);
+            assert!(!state.has_list_view(7, 2));
+            assert!(!state.unverified_list_view);
+        }
+        for width in [0, 3, 9, 1 << 34, u64::MAX] {
+            let mut state = State::default();
+            state.note_list_view(width, true);
+            assert!(state.unverified_list_view);
         }
     }
 

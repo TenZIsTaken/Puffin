@@ -1507,6 +1507,8 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod mesh_prune;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) use mesh_prune::table_words;
 mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;

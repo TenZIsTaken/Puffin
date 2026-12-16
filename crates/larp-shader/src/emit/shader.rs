@@ -1019,7 +1019,7 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        let mut ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
@@ -1059,6 +1059,9 @@ impl Shader {
             self.m.optimise(passes);
             if self.mesh.is_some() && self.lds.is_none() && passes & super::bitcode::opt::DEAD != 0 {
                 super::bitcode::opt::mesh_shared_prefix::run(&mut self);
+            }
+            if self.mesh.is_some() && super::table_sibling::apply(&mut self) {
+                ud_size = self.user_data.next_multiple_of(4) * 4;
             }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()

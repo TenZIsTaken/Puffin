@@ -72,6 +72,7 @@ mod packed;
 mod predicate;
 mod stride;
 pub(in crate::emit) mod table_forward;
+pub(in crate::emit) mod table_projection;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.

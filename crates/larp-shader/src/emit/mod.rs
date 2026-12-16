@@ -130,6 +130,8 @@ mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
+mod table_sibling;
+pub use table_sibling::{ProjectedMesh, project_mesh_tables};
 mod shader;
 mod threading;
 pub mod validator;

@@ -541,6 +541,21 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// A supplemental mesh PSO is always optional. The baseline with the
+/// selected signature remains the sole manifest entry for this pipeline.
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn supplemental_mesh<T>(make: impl FnOnce() -> T) -> T {
+    struct Restore((bool, bool), Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WARMING.set(self.0);
+            LAST_NAME.with(|last| *last.borrow_mut() = self.1.take());
+        }
+    }
+    let _restore = Restore(WARMING.replace((false, false)), take_last_name());
+    make()
+}
+
 /// Record the name once for the manifest and check the cache when warming.
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
