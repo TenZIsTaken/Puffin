@@ -129,6 +129,17 @@ def make_run(root, arm, number):
 
 
 class PlanTests(unittest.TestCase):
+    def test_hot_switch_and_page_filters_are_explicit(self):
+        for candidate in [{}, {"LARP_DENSE_USER_DATA": "1"},
+                          {"LARP_DENSE_USER_DATA": "1", "LARP_INDEXED_SRVS": "1"}]:
+            with self.assertRaises(ValueError):
+                v.validate_plan({"A": {}, "B": dict(candidate, LARP_HOT_TABLES="loops")})
+        v.validate_plan({"A": {}, "B": dict(PLAN["B"], LARP_HOT_TABLES="loops")})
+        pair = "a" * 16 + "+" + "b" * 16
+        self.assertEqual(v.draw_records("pages:" + pair), ("pages", frozenset([pair])))
+        for invalid in ["pages", "pages:1", "pages:" + "a"*16, "pages:" + pair + "," + pair]:
+            self.assertRaises(ValueError, v.draw_records, invalid)
+
     def test_route_mouse_activity_requires_ordered_complete_capture_and_no_new_movement(self):
         rows = list(right_stick_steps(lambda n: (FIRST + timedelta(seconds=n)).isoformat()))
         self.assertEqual(v.check_mouse_activity(rows), dict(anchors=6, movements=0, capture_releases=0))

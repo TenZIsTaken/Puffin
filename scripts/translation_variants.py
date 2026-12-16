@@ -20,6 +20,7 @@ from translation_stats import complete_report
 SWITCHES = {
     "LARP_BOUNDED_STRIDE_LOADS": ("1",),
     "LARP_DENSE_USER_DATA": ("1",),
+    "LARP_HOT_TABLES": ("loops",),
     "LARP_INDEXED_SRVS": ("1", "adaptive"),
     "LARP_MESH_EARLY_COUNTS": ("1",),
     "LARP_MESH_FINAL_INDICES": ("1",),
@@ -86,13 +87,15 @@ def fingerprint(obj):
 
 # Optional host PSOs have independent preparation receipts. Keep these
 # separate from compiler SWITCHES and from every scored plan.
-RAW_RECORD_MODES = frozenset(("fed", "fed0", "common", "biased", "biased-common"))
+RAW_RECORD_MODES = frozenset(("fed", "fed0", "common", "biased", "biased-common", "pages"))
 
 
 def draw_records(value):
     """Decode an exact LARP_DRAW_RECORDS plan. An empty set selects all meshes."""
     require(isinstance(value, str) and value, "empty draw record plan")
     head, colon, tail = value.partition(":")
+    if head == "pages":
+        require(colon and "+" in tail, "pages requires explicit mesh and pixel pairs")
     if head in RAW_RECORD_MODES or head in ("inline", "fixed"):
         mode = head
         targets = tail if colon else "1"
@@ -117,6 +120,8 @@ def validate_plan(plan):
                 and all(v in SWITCHES.get(k, ()) for k, v in switches.items()), "unsupported compiler switch or value")
         require("LARP_INDEXED_SRVS" not in switches or switches.get("LARP_DENSE_USER_DATA") == "1",
                 "indexed SRVs require dense user data")
+        require("LARP_HOT_TABLES" not in switches or switches.get("LARP_INDEXED_SRVS") == "adaptive",
+                "hot tables require adaptive indexing")
     return plan
 
 

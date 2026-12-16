@@ -305,7 +305,8 @@ def options(argv, env):
             expected[key] = actual[key]
     treatment = {k: val for k, val in actual.items() if supported_switch(k, val)}
     require(actual == {**expected, **treatment} and
-            ("LARP_INDEXED_SRVS" not in treatment or "LARP_DENSE_USER_DATA" in treatment),
+            ("LARP_INDEXED_SRVS" not in treatment or "LARP_DENSE_USER_DATA" in treatment) and
+            ("LARP_HOT_TABLES" not in treatment or treatment.get("LARP_INDEXED_SRVS") == "adaptive"),
             "unexpected profile or experiment")
     return exe, cache, settings, jobs, limit, actual
 

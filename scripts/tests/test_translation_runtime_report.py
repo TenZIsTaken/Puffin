@@ -265,7 +265,8 @@ class Records(unittest.TestCase):
         pilot = patch.object(history, "PILOT_PAIRS", v.fingerprint(pairs))
         pilot.start()
         self.addCleanup(pilot.stop)
-        self.plan = {k: ("adaptive" if k == "LARP_INDEXED_SRVS" else "1") for k in v.SWITCHES}
+        self.plan = {k: ("adaptive" if k == "LARP_INDEXED_SRVS" else "1") for k in v.SWITCHES
+                     if k != "LARP_HOT_TABLES"}
         self.plan["LARP_DRAW_RECORDS"] = "biased-common:" + ",".join(pairs)
         extra = dict(mode="biased-common", switches_sha256=v.fingerprint(self.plan), states_sha256=history.PILOT_STATES,
                      blake3=digest, candidates=12, record=12, raw=12, count=24,
@@ -328,6 +329,41 @@ class Records(unittest.TestCase):
 
     def analyze(self):
         return rr.analyze_records(self.root, self.plan, self.prepared, detail=True)
+
+    def test_pages_require_exact_compiler_diagnostic_and_original_strip(self):
+        self.plan["LARP_DRAW_RECORDS"] = self.plan["LARP_DRAW_RECORDS"].replace("biased-common:", "pages:")
+        self.plan["LARP_HOT_TABLES"] = "loops"
+        self.prepared["supplemental"].update(mode="pages", switches_sha256=v.fingerprint(self.plan))
+        meta = v.load(self.root / "run.json")
+        meta["command"][0] = meta["command"][0].replace("render04", "render05")
+        meta["prepared"]["path"] = meta["prepared"]["path"].replace("render04", "render05")
+        meta["grading"].update(
+            original_sha256="3f8f6d98b5080bb337212e0bde2cf40dd069fbb05be940c1905b0864f3c0258c",
+            trial_sha256="d19bd15493e848942477799f91ff90e70df2492ec2e47ab87d59b4b3e2be0faa",
+            trial=r"C:\lab\fullscreen\trial-cbv\shader-replace\7c649c422f6208e4.pixel.dxil")
+        meta["env"] = {k: x.replace("render04", "render05") for k, x in meta["env"].items()}
+        meta["env"].update(self.plan, LARP_FULLSCREEN_TWIN=meta["grading"]["trial"],
+                           LARP_STREAM_UNIFIED="high_water", LARP_WATER_ELIGIBILITY="1")
+        report = v.load(self.root / "discovery.json")
+        draw = report["grading"]["draw"]
+        draw.update(topology=5, vertex_capacity=6, args=[3, 1, 3, 0])
+        receipt = dict(submissions=1, list=108, inventory_blake3="b" * 64)
+        report["grading"]["recording"] = receipt
+        def check():
+            save(self.root / "run.json", meta)
+            save(self.root / "discovery.json", report)
+            seal(self.root)
+            return self.analyze()
+        self.assertFalse(check()["score"])
+        for owner, key, value in [
+                (draw, "args", [3, 1, 0, 0]), (draw, "kind", "indexed"),
+                (draw, "topology", 4), (draw, "vertex_capacity", 5),
+                (receipt, "submissions", 2), (receipt, "inventory_blake3", ""),
+                (meta["env"], "LARP_WATER_ELIGIBILITY", "0"),
+                (meta["env"], "LARP_HOT_TABLES", "1"), (meta["grading"], "trial_sha256", "b"*64)]:
+            previous, owner[key] = owner[key], value
+            self.assertRaises(ValueError, check)
+            owner[key] = previous
 
     def test_complete_windows_and_signed_setter_change(self):
         self.assertRaises(ValueError, rr.analyze, self.root)

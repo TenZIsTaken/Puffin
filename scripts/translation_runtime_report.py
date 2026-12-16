@@ -41,6 +41,7 @@ RECORD_FIELDS = {
 PAGE_FIELDS = ("charged peak making retiring created reused freed at_limit under_pressure make_failed list_full "
                "storage_failed").split()
 PILOT_COMPILER = "581bf7cbe198bef308aa074feba4fb1448b39a87a08f6e1c1fd13d6b121d2460"
+PAGES_COMPILER = "c79b0b6f5133f13d6911880b07cc0e89118caca18af2b9075f04ec3256229269"
 BACKING = 16 << 20
 GAUGES = ("live_bytes", "peak_bytes", "compiled_total", "backings", "busy_bytes")
 FIELDS = {
@@ -79,14 +80,17 @@ def pan_windows(lines, env):
 
 
 def record_profile(meta, report, expected, prepared, settings):
-    """A separate, unscored render04 gate. prepared is the already verified full after.json."""
+    """Check each unscored campaign against its own verified full after.json."""
     import translation_history_audit as history
     mode, targets = v.draw_records(expected.get(history.RECORDS))
     cohort = v.fingerprint(sorted(targets))
     sizes = [1, 1, 1, 3, 6] if cohort == history.PILOT_PAIRS else [1, 2, 9]
     shader = {k: x for k, x in expected.items() if k != history.RECORDS}
-    require(mode != "inline" and cohort in (history.PILOT_MESHES, history.PILOT_PAIRS)
-            and v.fingerprint(shader) == PILOT_COMPILER, "wrong draw record pilot")
+    pages = mode == "pages"
+    cohorts = (history.PILOT_PAIRS,) if pages else (history.PILOT_MESHES, history.PILOT_PAIRS)
+    require(mode != "inline" and cohort in cohorts
+            and v.fingerprint(shader) == (PAGES_COMPILER if pages else PILOT_COMPILER),
+            "wrong draw record pilot")
     raw = mode in v.RAW_RECORD_MODES
     prep = meta["prepared"]
     manifest = prepared["manifest"]
@@ -113,16 +117,31 @@ def record_profile(meta, report, expected, prepared, settings):
                  COPY_REPLAY_CAPTURE=str(local / "copies.vku"), STREAM_TRACE=str(local / "stream.bin"),
                  CACHE_DIR=str(stage.parent / "cache-B"))
     paths = {"LARP_" + k for k in (*v.ASSETS, *v.LOCAL, "GAME_DIR")}
-    require(stage.name == "stage" and stage.parent.name == "render04"
+    campaign = "render05" if pages else "render04"
+    if pages:
+        flags.update(STREAM_UNIFIED="high_water", WATER_ELIGIBILITY="1")
+        require(meta["grading"]["original_sha256"] == "3f8f6d98b5080bb337212e0bde2cf40dd069fbb05be940c1905b0864f3c0258c"
+                and meta["grading"]["trial_sha256"] == "d19bd15493e848942477799f91ff90e70df2492ec2e47ab87d59b4b3e2be0faa"
+                and v.windows(flags["FULLSCREEN_TWIN"]).parts[-3:-1] == ("trial-cbv", "shader-replace"),
+                "unrecognized grade pair")
+    require(stage.name == "stage" and stage.parent.name == campaign
             and v.windows(prep["path"]) == stage.parent / "prepare-full-B"
             and v.windows(flags["FULLSCREEN_TWIN"]).name == "7c649c422f6208e4.pixel.dxil"
             and {k: value for k, value in env.items() if k not in paths}
             == {**{"LARP_" + k: x for k, x in flags.items()}, **expected},
-            "unexpected render04 diagnostic configuration")
+            f"unexpected {campaign} diagnostic configuration")
     grade = report["grading"]
     require(grade["draw"]["kind"] in ("direct", "indexed") and grade["draw"]["args"][:2] == [3, 1]
             and grade["size"] == [2560, 1440] and grade["capture_digests_verified"] is True
             and grade["target_changed"] is True, "missing v2 grading evidence")
+    if pages:
+        draw = grade["draw"]
+        receipt = grade.get("recording") or {}
+        require(draw["kind"] == "direct" and draw["args"] == [3, 1, 3, 0]
+                and draw.get("topology") == 5 and draw.get("vertex_capacity", 0) >= 6
+                and receipt.get("submissions") == 1 and receipt.get("list", 0) > 0
+                and v.HEX.fullmatch(receipt.get("inventory_blake3", "")),
+                "missing verified original strip submission")
 
 
 def check_warm(lines, first, report):
@@ -578,7 +597,7 @@ def analyze(root, detail=False):
 
 
 def analyze_records(root, expected_switches, prepared, *, detail=False):
-    """Require the frozen render04 B plan and independently verified full after.json."""
+    """Require a frozen B plan and independently verified full after.json."""
     return _analyze(root, detail, (expected_switches, prepared))
 
 
