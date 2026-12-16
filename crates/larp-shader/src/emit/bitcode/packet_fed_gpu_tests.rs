@@ -6,7 +6,7 @@
 use super::*;
 use crate::emit::bitcode::opt::table_projection::fed::{test_finish, test_finish_biased};
 
-#[path = "packet_fed_transitions.rs"]
+#[path = "packet_fed_transition_tests.rs"]
 mod transitions;
 
 // Mesh and PS payloads in DWORDs, followed by the selected register count.
