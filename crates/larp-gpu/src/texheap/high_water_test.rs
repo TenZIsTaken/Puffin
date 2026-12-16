@@ -1,4 +1,4 @@
-//! Direct WARP tests of private allocator and final-release behavior.
+//! Direct tests of private allocator and final-release behavior.
 use super::*;
 use std::sync::Mutex;
 use windows::Win32::Graphics::{
@@ -33,7 +33,7 @@ struct Fixture {
     device: ID3D12Device,
     heaps: *mut c_void,
 }
-// SAFETY: one immutable shim and WARP device. The only concurrent
+// SAFETY: one immutable shim and device. The only concurrent
 // operations are thread-safe texture placement and final COM release.
 unsafe impl Sync for Fixture {}
 
@@ -41,10 +41,22 @@ impl Fixture {
     fn new() -> Self {
         // SAFETY: live COM outputs. The isolated allocator lives to exit.
         unsafe {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory4>()
-                .unwrap()
-                .EnumWarpAdapter::<IDXGIAdapter>()
-                .expect("WARP required");
+            let factory = CreateDXGIFactory1::<IDXGIFactory4>().unwrap();
+            let adapter = if let Some(id) = std::env::var_os("LARP_TEST_WATER_ADAPTER") {
+                assert_eq!(id, "10de:2c05");
+                let mut matches = Vec::new();
+                for i in 0..32 {
+                    let Ok(a) = factory.EnumAdapters(i) else { break };
+                    let desc = a.GetDesc().unwrap();
+                    if (desc.VendorId, desc.DeviceId) == (0x10de, 0x2c05) {
+                        matches.push(a);
+                    }
+                }
+                assert_eq!(matches.len(), 1);
+                matches.pop().unwrap()
+            } else {
+                factory.EnumWarpAdapter::<IDXGIAdapter>().expect("WARP required")
+            };
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
             let device = device.unwrap();
@@ -98,7 +110,7 @@ impl Fixture {
                 &mut saved,
             )
             .ok()
-            .expect("WARP placement");
+            .expect("texture placement");
             assert!(!out.is_null());
             let r = ID3D12Resource::from_raw(out);
             assert_eq!((bytes, saved), (size * MIB, 0));
@@ -136,6 +148,14 @@ impl Fixture {
         assert_eq!(&pairs[..2], &[cap * MIB, live * MIB]);
         assert_eq!(pairs[2..10], [0; 8]);
         assert_eq!(&pairs[10..], &[total, occupied]);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            // SAFETY: this fixture holds the allocator throughout.
+            let state = unsafe { survey::snapshot_raw(self.heaps) }.unwrap();
+            assert_eq!(state.pages.len() as u64, blocks);
+            assert_eq!(state.pages.iter().map(|p| u64::from(p.units) * survey::UNIT).sum::<u64>(), total);
+            assert_eq!(state.pages.iter().map(|p| u64::from(p.used) * survey::UNIT).sum::<u64>(), occupied);
+        }
         pairs
     }
 
@@ -181,7 +201,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "isolated WARP, real 1 GiB high-water crossing and private trace"]
+#[ignore = "isolated D3D12, real 1 GiB high-water crossing and private trace"]
 fn high_water_tracks_reservations_until_the_last_com_reference() {
     assert!(std::env::args_os().any(|a| a == "--exact"));
     let path = std::path::PathBuf::from(std::env::var_os("LARP_TEST_WATER_TRACE").unwrap());
@@ -256,7 +276,7 @@ fn high_water_tracks_reservations_until_the_last_com_reference() {
     assert_ne!(f.location(&target).0, f.location(&last).0);
     drop((target, own, last));
     let mut pairs = [0; 12];
-    // SAFETY: all placements have retired. WARP resources received no
+    // SAFETY: all placements have retired. Resources received no
     // GPU commands and the device is still alive.
     unsafe {
         trace::larp_d3d12ma_trace_stats(f.heaps, pairs.as_mut_ptr())
@@ -286,7 +306,8 @@ fn high_water_tracks_reservations_until_the_last_com_reference() {
     );
     trace::write_test_capture(&path, taken, pairs);
     println!(
-        "WARP high water births={} releases={} textures={} events={}",
+        "{} high water births={} releases={} textures={} events={}",
+        std::env::var("LARP_TEST_WATER_ADAPTER").unwrap_or_else(|_| "WARP".to_owned()),
         count(10),
         count(11),
         count(3),

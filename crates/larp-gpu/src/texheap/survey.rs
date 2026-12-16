@@ -161,11 +161,17 @@ fn active() -> Option<*mut c_void> {
 }
 
 pub(crate) fn snapshot() -> Option<Census> {
-    let raw = active()?;
+    // SAFETY: active returns a process-lifetime allocator.
+    unsafe { snapshot_raw(active()?) }
+}
+
+/// # Safety
+/// The allocator must be live until the snapshot is complete.
+pub(super) unsafe fn snapshot_raw(raw: *mut c_void) -> Option<Census> {
     let mut rows = Vec::<Row>::new();
     rows.try_reserve_exact(MAX_PAGES).ok()?;
     let (mut revision, mut count) = (0, 0);
-    // SAFETY: process-lifetime allocator, writable outputs and capacity
+    // SAFETY: caller holds the allocator, writable outputs and capacity
     // for MAX_PAGES complete Row values. No Rust lock is held here.
     let ok = unsafe {
         larp_d3d12ma_water_survey(
