@@ -1147,6 +1147,10 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
     make::peek(&pipeline(this).host)
 }
 
+pub(crate) fn record_lookahead() -> bool {
+    make::lookahead::enabled()
+}
+
 /// Best-effort preparation from the title's retained list arguments. This
 /// never binds a PSO, reports a draw or waits for compilation.
 ///
@@ -1163,12 +1167,13 @@ pub(crate) unsafe fn hint_recorded(this: This, mask: Option<u64>) {
     if p.builder {
         return;
     }
-    make::hint(&p.host, "record");
+    make::lookahead::record(&p.host);
     if let Some(mask) = mask
         && p.host.graphics.as_deref().is_some_and(|g| g.hint_quad_variant(mask))
+        && make::lookahead::consider_quad(&p.host, p.quad.get().is_some())
         && let Some(q) = make::quad(&p.host, &p.quad, true)
     {
-        make::hint(q, "record");
+        make::lookahead::record(q);
     }
 }
 

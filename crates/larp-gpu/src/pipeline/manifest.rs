@@ -130,6 +130,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MACOS_PSO_HINTS",
     "LARP_MACOS_PSO_LATE",
     "LARP_PSO_HINT_TRACE",
+    "LARP_PSO_LOOKAHEAD",
+    "LARP_PSO_BACKGROUND",
+    "LARP_PSO_RESIDENCY",
+    "LARP_THIN_PACKED",
     "LARP_DRAW_SCALE",
     "LARP_MACOS_DESPECKLE",
     "LARP_MACOS_SMALL_HEAPS",
@@ -677,7 +681,7 @@ fn finish_snapshot(bytes: &mut [u8]) {
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1106,6 +1110,7 @@ mod tests {
             "LARP_MACOS_PRELOAD_EXTRA", "LARP_DRAW_SCALE", "LARP_MACOS_DESPECKLE", "LARP_DSTORAGE_WORKERS",
             "LARP_STORAGE_DIRECT",
             "LARP_MACOS_PRELOAD_RANK", "LARP_MACOS_PSO_HINTS", "LARP_MACOS_PSO_LATE", "LARP_PSO_HINT_TRACE",
+            "LARP_PSO_LOOKAHEAD", "LARP_PSO_BACKGROUND", "LARP_PSO_RESIDENCY", "LARP_THIN_PACKED",
             "LARP_MACOS_SMALL_HEAPS", "LARP_MACOS_SHARE_STATES", "LARP_SHARE_STATES", "LARP_MACOS_RECLAIM",
             "LARP_MACOS_LAZY_ALIAS", "LARP_MACOS_SMALL_SLABS", "LARP_MIPS_READ_POOL_MB",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",

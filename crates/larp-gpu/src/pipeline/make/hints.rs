@@ -1,24 +1,194 @@
 //! Opportunistic PSO requests. Leave first-use accounting, waiting,
 //! claiming and the no-worker fallback to replay (`ready`).
 
-use super::{Arc, Instant, Mutex, OnceLock, Ordering, Pending, QUEUE, Queue, REQUESTED, WORKER_POOL};
+use super::{Arc, Duration, HINTED, Instant, Mutex, OnceLock, Ordering, Pending, QUEUE, Queue, REQUESTED, WORKER_POOL, Work};
 
 // An abandoned recording or a zero-count indirect command might never
 // reach ready(). Bound additional retention across all hint sources.
 // Reclaim credits only at admission, keeping the hot draw path unchanged.
 const UNCONFIRMED_LIMIT: usize = 64;
+const FORECAST_LIMIT: usize = 16;
+const PER_SAMPLE: usize = 16;
+const RECORDED_ONLY: usize = 4;
+const RECORDED_MARGIN: u64 = 128 << 20;
+const MIN_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_AGE: Duration = Duration::from_millis(250);
 
-fn room(queue: &mut Queue) -> bool {
-    if queue.unconfirmed.len() >= UNCONFIRMED_LIMIT {
-        queue
-            .unconfirmed
-            .retain(|w| w.upgrade().is_some_and(|p| p.asked.load(Ordering::Relaxed) == u64::MAX));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
+    Closed,
+    Recorded,
+    Full,
+}
+
+impl Grant {
+    pub(super) fn for_sample(
+        memory: Option<(u64, u64)>,
+        card: Option<crate::cardmem::Figures>,
+        pressure: u32,
+    ) -> Self {
+        if pressure != 0 {
+            return Self::Closed;
+        }
+        if super::prediction_room(memory, card) {
+            return Self::Full;
+        }
+        // A recorded draw can be imminent even on a smaller laptop. Leave
+        // the card's own budget margin intact plus a further 128 MiB, and
+        // never trade commit or physical memory below 2 GiB for speculation.
+        if memory.is_some_and(|(commit, ram)| commit.min(ram) >= super::COMMIT_LOW_BYTES)
+            && card.is_some_and(|f| f.target().saturating_sub(f.used) >= RECORDED_MARGIN)
+        {
+            Self::Recorded
+        } else {
+            Self::Closed
+        }
     }
-    queue.unconfirmed.len() < UNCONFIRMED_LIMIT
+}
+
+/// A worker publishes a short-lived, bounded allowance. Neither frame
+/// recording nor a title creation callback ever queries DXGI or free RAM.
+/// Already admitted work always drains, even during memory pressure or a
+/// phase transition: WAITING must never depend on a future memory sample.
+pub(super) struct Budget {
+    slots: usize,
+    sample: Option<Instant>,
+    grant: Grant,
+    remaining: usize,
+    refresh: bool,
+    sampling: bool,
+}
+
+impl Budget {
+    pub(super) fn install(queue: &mut Queue, slots: usize) {
+        let provisioned = slots > 1
+            && queue.hinted.try_reserve_exact(UNCONFIRMED_LIMIT).is_ok()
+            && queue.unconfirmed.try_reserve_exact(UNCONFIRMED_LIMIT).is_ok();
+        queue.hint_budget = Some(Self {
+            slots: if provisioned { slots } else { 0 },
+            sample: None,
+            grant: Grant::Closed,
+            remaining: 0,
+            refresh: provisioned,
+            sampling: false,
+        });
+    }
+
+    pub(super) fn ordinary_cap(&self, cap: usize) -> usize {
+        if self.slots > 1 { cap.min(self.slots - 1) } else { cap }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.sample = None;
+        self.remaining = 0;
+        self.refresh = self.slots > 1;
+    }
+
+    pub(super) fn needs_sample(&self) -> bool {
+        self.refresh && !self.sampling
+    }
+
+    // A quiet interval is often followed by the first draw in a new area.
+    // Refresh ahead of expiry on one idle worker, otherwise the first hint
+    // after every such interval would only wake a sampler and be lost.
+    pub(super) fn idle_refresh(&mut self, now: Instant) -> Option<Duration> {
+        if self.slots <= 1 {
+            return None;
+        }
+        if self.sampling {
+            return Some(MAX_AGE);
+        }
+        let at = self.sample?;
+        let interval = if self.remaining == 0 && self.grant != Grant::Closed {
+            MIN_INTERVAL
+        } else {
+            MAX_AGE - MIN_INTERVAL
+        };
+        let delay = interval.saturating_sub(now.saturating_duration_since(at));
+        if delay.is_zero() {
+            self.invalidate();
+        }
+        Some(delay)
+    }
+
+    pub(super) fn begin_sample(&mut self) -> bool {
+        if !self.needs_sample() {
+            return false;
+        }
+        self.refresh = false;
+        self.sampling = true;
+        true
+    }
+
+    pub(super) fn finish_sample(&mut self, at: Instant, grant: Grant) {
+        self.sampling = false;
+        if !self.refresh {
+            self.sample = Some(at);
+            self.grant = grant;
+            self.remaining = match grant {
+                Grant::Full => PER_SAMPLE,
+                Grant::Recorded => RECORDED_ONLY,
+                Grant::Closed => 0,
+            };
+        }
+    }
+
+    fn take(&mut self, source: &str, now: Instant, wake: impl FnOnce()) -> bool {
+        let Some(at) = self.sample else { return false };
+        let age = now.saturating_duration_since(at);
+        let depleted = self.grant != Grant::Closed && self.remaining == 0;
+        if age >= MAX_AGE || (depleted && age >= MIN_INTERVAL) {
+            self.invalidate();
+            wake();
+            return false;
+        }
+        if self.remaining == 0 || (self.grant == Grant::Recorded && source != "record") {
+            return false;
+        }
+        self.remaining -= 1;
+        if self.remaining == 0 && age >= MIN_INTERVAL {
+            self.invalidate();
+            wake();
+        }
+        true
+    }
+}
+
+fn forecast(source: &str) -> bool {
+    matches!(source, "stream" | "history")
+}
+
+pub(super) fn can_predict_quad() -> bool {
+    if super::recovering_preloads() || crate::cardmem::pressure_level() != 0 {
+        return false;
+    }
+    let Ok(mut queue) = QUEUE.try_lock() else { return false };
+    queue.hint_budget.as_ref().is_some_and(|b| {
+        b.remaining != 0 && b.sample.is_some_and(|at| at.elapsed() < MAX_AGE)
+    }) && room(&mut queue, "record")
+}
+
+fn room(queue: &mut Queue, source: &'static str) -> bool {
+    let limited = queue.hint_budget.is_some() && forecast(source);
+    let mut forecasts = 0;
+    let threshold = if limited { FORECAST_LIMIT } else { UNCONFIRMED_LIMIT };
+    if queue.unconfirmed.len() >= threshold {
+        queue.unconfirmed.retain(|w| {
+            let Some(p) = w.upgrade() else { return false };
+            if p.asked.load(Ordering::Relaxed) != u64::MAX {
+                return false;
+            }
+            if limited && p.hint.get().is_some_and(|h| forecast(h.source)) {
+                forecasts += 1;
+            }
+            true
+        });
+    }
+    forecasts < FORECAST_LIMIT && queue.unconfirmed.len() < UNCONFIRMED_LIMIT
 }
 
 pub(super) struct Hint {
-    source: &'static str,
+    pub(super) source: &'static str,
     prior: u8,
     at: Option<Instant>,
 }
@@ -36,8 +206,7 @@ pub(super) fn trace() -> bool {
 }
 
 /// Never start the pool or compile synchronously on the recording thread.
-/// One caller can promote a preload or keep a warm-up in progress. Queue
-/// accounting and wake-ups are identical to a first demand request.
+/// One caller can promote a preload or keep a warm-up in progress. Queue accounting is shared with real demand.
 #[inline]
 pub(in crate::pipeline) fn hint(p: &Arc<Pending>, source: &'static str) -> bool {
     if p.made.get().is_some() || p.requested_or_hinted() {
@@ -61,9 +230,19 @@ fn admit(
     }
     let tracing = trace();
     let Ok(mut queue) = queue.try_lock() else { return false };
-    if p.made.get().is_some() || p.requested_or_hinted() || !room(&mut queue) {
+    if p.made.get().is_some() || p.requested_or_hinted() || !room(&mut queue, source) {
         return false;
     }
+    let priority = if let Some(budget) = &mut queue.hint_budget {
+        if super::recovering_preloads() || crate::cardmem::pressure_level() != 0
+            || !budget.take(source, Instant::now(), || Work::Any.signal().notify_one())
+        {
+            return false;
+        }
+        HINTED
+    } else {
+        REQUESTED
+    };
     // This lock also guards release_if_unasked. Even an already running
     // warm-up must observe our intent to keep its result before releasing.
     let hint = Hint {
@@ -75,7 +254,7 @@ fn admit(
         return false;
     }
     queue.unconfirmed.push(Arc::downgrade(p));
-    enqueue(&mut queue, p, REQUESTED);
+    enqueue(&mut queue, p, priority);
     true
 }
 
@@ -111,6 +290,215 @@ mod tests {
 
     fn pending() -> Arc<Pending> {
         Arc::new(Pending::new(Vec::new(), None))
+    }
+
+    fn sampled(slots: usize) -> Queue {
+        let mut q = Queue::new();
+        Budget::install(&mut q, slots);
+        let budget = q.hint_budget.as_mut().unwrap();
+        if budget.begin_sample() {
+            budget.finish_sample(Instant::now(), Grant::Full);
+        }
+        q
+    }
+
+    #[test]
+    fn idle_sampling_refreshes_before_the_next_area_without_waking_a_single_worker() {
+        let mut q = sampled(2);
+        let budget = q.hint_budget.as_mut().unwrap();
+        let at = budget.sample.unwrap();
+        let delay = budget.idle_refresh(at).unwrap();
+        assert!(delay >= MIN_INTERVAL && delay < MAX_AGE);
+        assert_eq!(budget.idle_refresh(at + delay), Some(Duration::ZERO));
+        assert!(budget.begin_sample());
+        budget.finish_sample(at + delay, Grant::Full);
+        assert!(budget.take("record", at + MAX_AGE, || panic!("first hint was lost")));
+        assert_eq!(sampled(1).hint_budget.as_mut().unwrap().idle_refresh(at), None);
+    }
+
+    #[test]
+    fn background_prefers_demand_then_hints_then_bulk_without_duplicate_claims() {
+        let (bulk, hinted, requested, promoted) = (pending(), pending(), pending(), pending());
+        let mut q = sampled(3);
+        assert_eq!(q.push(&bulk, QUEUED), Some(true));
+        assert_eq!(q.push(&hinted, QUEUED), Some(true));
+        assert_eq!(q.push(&hinted, HINTED), Some(false));
+        assert_eq!(q.push(&requested, REQUESTED), Some(true));
+        assert_eq!(q.push(&promoted, HINTED), Some(true));
+        assert_eq!(q.push(&promoted, REQUESTED), Some(false));
+        assert_eq!(q.hinted.len(), 1);
+        assert_eq!(q.push(&promoted, HINTED), None);
+        let (first, urgent) = q.pop_any(0).unwrap();
+        assert!(urgent && Arc::ptr_eq(&first, &requested));
+        assert!(Arc::ptr_eq(&q.pop_requested(2).unwrap(), &promoted));
+        assert!(q.pop_requested(2).is_none());
+        let (second, urgent) = q.pop_any(0).unwrap();
+        assert!(!urgent && Arc::ptr_eq(&second, &hinted));
+        assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &bulk));
+        assert!(q.pop(0).is_none());
+        assert!(!q.has_jobs());
+    }
+
+    #[test]
+    fn background_admission_fails_closed_but_real_demand_never_needs_a_sample() {
+        let p = pending();
+        let one = Mutex::new(sampled(1));
+        let pool = OnceLock::from(true);
+        assert!(!admit(&p, "record", &pool, &one, |_, _, _| panic!("reserved worker")));
+        assert!(p.hint.get().is_none());
+        assert_eq!(one.lock().unwrap().push(&p, REQUESTED), Some(true));
+        let mut q = sampled(3);
+        let budget = q.hint_budget.as_mut().unwrap();
+        let now = Instant::now();
+        budget.invalidate();
+        assert!(budget.begin_sample());
+        assert!(!budget.begin_sample());
+        assert!(!budget.take("record", now, || panic!("sampling twice")));
+        budget.finish_sample(now, Grant::Closed);
+        assert!(!budget.take("record", now, || panic!("negative sample still fresh")));
+        let expiry = now + MAX_AGE;
+        let mut wakes = 0;
+        assert!(!budget.take("record", expiry, || wakes += 1));
+        assert_eq!(wakes, 1);
+        assert!(budget.begin_sample());
+        // A sample started before a phase change cannot reopen admission.
+        budget.invalidate();
+        budget.finish_sample(expiry, Grant::Full);
+        assert!(budget.begin_sample());
+        budget.finish_sample(expiry, Grant::Full);
+        for _ in 0..PER_SAMPLE {
+            assert!(budget.take("history", expiry, || wakes += 1));
+        }
+        assert_eq!(wakes, 1);
+        assert!(!budget.take("record", expiry + MIN_INTERVAL, || wakes += 1));
+        assert!(!budget.take("record", expiry + MIN_INTERVAL, || panic!("repeat wake")));
+        assert_eq!(wakes, 2);
+        assert!(budget.begin_sample());
+        assert!(!budget.take("record", expiry, || panic!("no credit while sampling")));
+        let urgent = pending();
+        assert_eq!(q.push(&urgent, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&q.pop_requested(2).unwrap(), &urgent));
+    }
+
+    #[test]
+    fn background_memory_tiers_require_both_ram_limits_and_card_margin() {
+        let mut card = crate::cardmem::Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        let low = 2 << 30;
+        let high = 4 << 30;
+        let full = Some((high, high));
+        let small = Some((low, low));
+        card.used = card.target() - card.reserve();
+        assert_eq!(Grant::for_sample(full, Some(card), 0), Grant::Full);
+        assert_eq!(Grant::for_sample(small, Some(card), 0), Grant::Recorded);
+        assert_eq!(Grant::for_sample(full, Some(card), 1), Grant::Closed);
+        assert_eq!(Grant::for_sample(full, None, 0), Grant::Closed);
+        assert_eq!(Grant::for_sample(None, Some(card), 0), Grant::Closed);
+        for m in [(high, low - 1), (low - 1, high)] {
+            assert_eq!(Grant::for_sample(Some(m), Some(card), 0), Grant::Closed);
+        }
+        card.used += 1;
+        assert_eq!(Grant::for_sample(full, Some(card), 0), Grant::Recorded);
+        card.used = card.target() - RECORDED_MARGIN;
+        assert_eq!(Grant::for_sample(small, Some(card), 0), Grant::Recorded);
+        card.used += 1;
+        assert_eq!(Grant::for_sample(full, Some(card), 0), Grant::Closed);
+        card.budget = 0;
+        card.used = 0;
+        assert_eq!(Grant::for_sample(full, Some(card), 0), Grant::Closed);
+    }
+
+    #[test]
+    fn background_tight_memory_only_allows_four_fresh_recordings_per_sample() {
+        let mut queue = sampled(3);
+        let budget = queue.hint_budget.as_mut().unwrap();
+        let now = Instant::now();
+        budget.invalidate();
+        assert!(budget.begin_sample());
+        budget.finish_sample(now, Grant::Recorded);
+        for source in ["stream", "history", "unknown"] {
+            assert!(!budget.take(source, now, || panic!("unnecessary resample")));
+        }
+        for _ in 0..4 {
+            assert!(budget.take("record", now, || panic!("resampled too soon")));
+        }
+        assert!(!budget.take("record", now, || panic!("resampled too soon")));
+        assert!(!budget.take("record", now + MIN_INTERVAL, || {}));
+        assert!(budget.begin_sample());
+        budget.finish_sample(now + MIN_INTERVAL, Grant::Recorded);
+        assert!(!budget.take("record", now + MIN_INTERVAL + MAX_AGE, || {}));
+        assert!(budget.begin_sample());
+    }
+
+    #[test]
+    fn background_reserves_only_steady_slots_and_bulk_drains_accepted_hints() {
+        for slots in 2..=8 {
+            let mut q = sampled(slots);
+            let ordinary = q.hint_budget.as_ref().unwrap().ordinary_cap(slots);
+            assert_eq!(ordinary, slots - 1);
+            assert!(matches!(Work::for_worker(0, ordinary, slots, false), Work::Any));
+            let reserved = Work::for_worker(ordinary, ordinary, slots, false);
+            assert!(matches!(reserved, Work::Requested));
+            assert!(!Work::wake_targets(HINTED).contains(&reserved));
+            assert!(Work::wake_targets(REQUESTED).contains(&reserved));
+            assert!(matches!(Work::for_worker(ordinary, ordinary, slots, true), Work::Any));
+            let p = pending();
+            assert_eq!(q.push(&p, HINTED), Some(true));
+            q.end_phase(false);
+            assert!(q.has_jobs());
+            assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &p));
+            assert!(!q.has_jobs());
+        }
+    }
+
+    #[test]
+    fn background_stream_and_history_share_a_limit_and_preserve_record_slots() {
+        let pool = OnceLock::from(true);
+        let queue = Mutex::new(sampled(3));
+        let request = |p: &Arc<Pending>, source| {
+            admit(p, source, &pool, &queue, |q, p, priority| {
+                assert_eq!(priority, HINTED);
+                assert_eq!(q.push(p, priority), Some(true));
+            })
+        };
+        let mut expected = Vec::new();
+        for i in 0..FORECAST_LIMIT {
+            let p = pending();
+            assert!(request(&p, if i % 2 == 0 { "stream" } else { "history" }));
+            expected.push(p);
+        }
+        let refresh = || {
+            let mut lock = queue.lock().unwrap();
+            let budget = lock.hint_budget.as_mut().unwrap();
+            budget.invalidate();
+            assert!(budget.begin_sample());
+            budget.finish_sample(Instant::now(), Grant::Full);
+        };
+        refresh();
+        let extra = pending();
+        assert!(!request(&extra, "history"));
+        assert!(!request(&extra, "stream"));
+        assert!(extra.hint.get().is_none());
+        assert!(request(&extra, "record"));
+        assert!(!request(&extra, "stream"));
+        expected[0].asked.store(1, Ordering::Relaxed);
+        let mut q = queue.lock().unwrap();
+        assert_eq!(q.push(&expected[0], REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&q.pop_requested(2).unwrap(), &expected[0]));
+        drop(q);
+        assert!(request(&pending(), "stream"));
+        assert_eq!(queue.lock().unwrap().unconfirmed.len(), FORECAST_LIMIT + 1);
+    }
+
+    #[test]
+    fn background_stolen_hint_cannot_be_claimed_again_by_worker() {
+        let p = pending();
+        let mut q = sampled(3);
+        assert_eq!(q.push(&p, HINTED), Some(true));
+        assert!(super::super::claim(&p));
+        assert!(!super::super::claim(&p));
+        assert!(q.pop_any(0).is_none());
+        assert_eq!(q.push(&p, REQUESTED), None);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
     #[test]

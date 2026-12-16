@@ -181,6 +181,7 @@ fn vkd3d_host() -> Option<&'static str> {
 pub(crate) fn save_created() {
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::make::lookahead::flush();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -1309,7 +1310,7 @@ pub(crate) fn save_soon() {
 }
 
 fn metadata_pending() -> bool {
-    super::created::waiting() || super::manifest::waiting()
+    super::created::waiting() || super::manifest::waiting() || super::make::lookahead::dirty()
 }
 
 /// Cumulative shader-translation and pipeline-blob cache counts since start

@@ -57,6 +57,7 @@ pub(super) fn trace_hints() -> bool {
     hints::trace()
 }
 mod hints;
+pub(super) mod lookahead;
 pub(super) use hints::hint;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -521,6 +522,7 @@ impl Pending {
     fn pending_state(&self) -> Option<&'static str> {
         match self.queue_state.load(Ordering::Relaxed) {
             QUEUED => Some("queued"),
+            HINTED => Some("hinted"),
             REQUESTED => Some("requested"),
             MAKING if self.made.get().is_none() => Some("making"),
             _ => None,
@@ -1000,6 +1002,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 if p.preload_tier() == TIER_METAL_PREDICTED && made.is_some() {
                     metal_preload::hit(p.base.is_some());
                 }
+                if made.is_some() {
+                    lookahead::first_use(p, frame, None);
+                }
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
                 }
@@ -1025,7 +1030,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    let started = (first && hints::trace()).then(Instant::now);
+    let started = (first && (hints::trace() || lookahead::tracking())).then(Instant::now);
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
@@ -1045,7 +1050,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let result = p.made.get();
     if let Some(started) = started {
-        hints::report(p, frame, started, false);
+        if matches!(result, Some(Some(_))) {
+            lookahead::first_use(p, frame, Some(started.elapsed()));
+        }
+        if hints::trace() {
+            hints::report(p, frame, started, false);
+        }
     }
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1445,7 +1455,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if !matches!(state, QUEUED | HINTED | REQUESTED) {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1778,6 +1788,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     let plan = predictions();
     START.call_once(|| {
+        lookahead::initialize();
         let replay_drawn = lazy
             && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
             && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
@@ -1806,6 +1817,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
+    }
+    if lookahead::enabled() {
+        lookahead::streamed(&p);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
@@ -2512,13 +2526,27 @@ fn wait(p: &Pending, frame: u64) {
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Opt-in for native Windows replay builds. Never change Metal's preload
+/// budgeting or the priority of its first-use hints.
+pub(super) fn background() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(all(windows, feature = "replay", not(feature = "diagnostics")))
+            && !larp_core::host::on_wine()
+            && !larp_core::host::on_macos()
+            && std::env::var_os("LARP_PSO_BACKGROUND").is_some_and(|s| s == "1")
+    })
+}
+
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Anticipated during recording. A real draw can still promote or claim it.
+const HINTED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into the graphics lane [`Queue::pop_any`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -2537,6 +2565,9 @@ struct Queue {
     /// Remaining non-depth-tested graphics pipelines (`graphics_no_depth`).
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
+    hinted: VecDeque<Arc<Pending>>,
+    // Installed once the actual number of surviving workers is known.
+    hint_budget: Option<hints::Budget>,
     requested: VecDeque<Arc<Pending>>,
     /// Speculative requests not yet confirmed by actual replay.
     unconfirmed: Vec<std::sync::Weak<Pending>>,
@@ -2564,6 +2595,8 @@ impl Queue {
             preload_shadows: VecDeque::new(),
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
+            hinted: VecDeque::new(),
+            hint_budget: None,
             requested: VecDeque::new(),
             unconfirmed: Vec::new(),
             compiling: Vec::new(),
@@ -2582,7 +2615,7 @@ impl Queue {
     }
 
     fn has_jobs(&self) -> bool {
-        !(self.requested.is_empty() && self.compute_queued.is_empty()
+        !(self.requested.is_empty() && self.hinted.is_empty() && self.compute_queued.is_empty()
             && self.preload_drawn.is_empty() && self.preload_shadows.is_empty()
             && self.preload_other.is_empty() && self.queued.is_empty())
     }
@@ -2601,6 +2634,9 @@ impl Queue {
         self.recovery = None;
         if !still_bulk {
             self.bulk_limit = BulkLimit::Full;
+            if let Some(budget) = &mut self.hint_budget {
+                budget.invalidate();
+            }
         }
     }
 
@@ -2712,7 +2748,7 @@ impl Queue {
         while self.compute_queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
             self.compute_queued.pop_front();
         }
-        if !self.requested.is_empty() || !self.compute_queued.is_empty() {
+        if !self.requested.is_empty() || !self.hinted.is_empty() || !self.compute_queued.is_empty() {
             return None;
         }
         if self.preload_deadline.is_some_and(|end| now >= end) {
@@ -2742,11 +2778,21 @@ impl Queue {
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            // Move a promoted hint's queue reference instead of accumulating
+            // stale rows behind urgent requests. This lane has a hard cap.
+            let job = if prev == HINTED {
+                self.hinted.iter().position(|h| Arc::ptr_eq(h, p)).and_then(|i| self.hinted.remove(i))
+            } else {
+                None
+            };
+            self.requested.push_back(job.unwrap_or_else(|| p.clone()));
+        } else if priority == HINTED {
+            self.hinted.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
             match p.preload_tier() {
+                TIER_DRAWN if lookahead::priority(p.key()) => self.preload_drawn.push_front(p.clone()),
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
                 TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_METAL_PREDICTED => self.preload_other.push_back(p.clone()),
@@ -2793,6 +2839,10 @@ impl Queue {
         // lookahead to avoid compiling the same brand-new shader on two workers.
         let is_requested = requested.is_some();
         let p = requested
+            .or_else(|| {
+                std::iter::from_fn(|| self.hinted.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == HINTED)
+            })
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
@@ -3088,7 +3138,28 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
                 .unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
-        let work = Work::for_worker(worker, cap, req_cap, bulk);
+        // Reserve the last eligible steady worker exclusively for actual
+        // demand. During a bulk phase every available worker still drains.
+        let ordinary = queue.hint_budget.as_ref().map_or(cap, |budget| budget.ordinary_cap(cap));
+        let work = Work::for_worker(worker, ordinary, req_cap, bulk);
+        if !bulk && matches!(work, Work::Any)
+            && queue.requested.is_empty() && queue.hinted.is_empty()
+            && queue.hint_budget.as_mut().is_some_and(hints::Budget::begin_sample)
+        {
+            // One worker refreshes admission after expiry. Never acquire
+            // DXGI/card memory locks under QUEUE or on a recording thread.
+            queue.done(worker);
+            drop(queue);
+            let now = Instant::now();
+            let grant = hints::Grant::for_sample(
+                avail_memory_headroom(), crate::cardmem::fresh_figures(), crate::cardmem::pressure_level(),
+            );
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(budget) = &mut queue.hint_budget {
+                budget.finish_sample(now, grant);
+            }
+            continue;
+        }
         // At phase creation HOLD may have cleared. Only workers eligible
         // to pop a preload can wait here or consume a compute notification.
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()
@@ -3117,6 +3188,21 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
             // immediately donate priority, even before the first make call.
             let slot = &PIPELINE_WORKER_SLOTS.get().unwrap()[worker];
             return Some(PipelineOwnerGuard::begin(p, slot, worker, requested, bulk, current_bulk));
+        }
+        // A promotion or a title claim can leave only stale rows. Pop
+        // discarded them, so service the pending refresh before sleeping.
+        if !bulk && matches!(work, Work::Any)
+            && queue.hint_budget.as_ref().is_some_and(hints::Budget::needs_sample)
+        {
+            continue;
+        }
+        if !bulk && worker == 0 && lookahead::enabled()
+            && let Some(delay) = queue.hint_budget.as_mut().and_then(|b| b.idle_refresh(Instant::now()))
+        {
+            if !delay.is_zero() {
+                queue = work.signal().wait_timeout(queue, delay).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            continue;
         }
         queue = work.signal().wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -3816,8 +3902,18 @@ fn workers() -> bool {
         }
         // start() cannot enqueue until this OnceLock returns. Use the
         // actual contiguous pool size in case some spawns failed.
-        if plan.spawn > plan.initial {
-            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
+        if plan.spawn > plan.initial || background() {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if plan.spawn > plan.initial {
+                queue.finish_spawning(plan.initial, started);
+            }
+            if background() && started > 0 {
+                hints::Budget::install(&mut queue, started.min(plan.steady).min(in_world_requested_cap()));
+                // A worker may already have slept with a different cap.
+                for work in [Work::Any, Work::Requested, Work::Parked] {
+                    work.signal().notify_all();
+                }
+            }
         }
         started != 0
     })
@@ -4234,7 +4330,7 @@ mod tests {
     fn stalled_tail_ignores_unqueued_released_and_failed_pipelines() {
         let p = Pending::new(Vec::new(), None);
         assert_eq!(p.pending_state(), None);
-        for (state, name) in [(QUEUED, "queued"), (REQUESTED, "requested"), (MAKING, "making")] {
+        for (state, name) in [(QUEUED, "queued"), (HINTED, "hinted"), (REQUESTED, "requested"), (MAKING, "making")] {
             p.queue_state.store(state, Ordering::Relaxed);
             assert_eq!(p.pending_state(), Some(name));
         }
