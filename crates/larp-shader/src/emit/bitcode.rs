@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 mod indexed_srvs;
 mod link;
+pub(super) mod mesh_indices;
 pub(crate) use link::Kept;
 pub mod loops;
 pub mod opt;

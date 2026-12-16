@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+pub(in crate::emit) mod mesh_schedule;
 mod metal_interpolation;
 mod predicate;
 mod stride;
@@ -2325,6 +2326,7 @@ impl Module {
                 if remat || schedule {
                     self.relieve_pressure(remat, schedule);
                 }
+                mesh_schedule::run(self);
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.

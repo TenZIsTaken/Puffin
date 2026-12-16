@@ -5030,6 +5030,18 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
+        // Only exact-count mesh programs, before pair expansion or cleanup.
+        // The original prologue and export guards are still explicit here.
+        if self.mesh_mode == MeshExact::Live
+            && let (Some(block), Some((_, p)), Some(flat), Some([threads, 1, 1])) =
+                (self.mesh_call, self.mesh_counts, self.flat, self.s.threads)
+            && !PROMOTE_CBVS_DISABLED.get()
+            && !larp_core::host::on_macos()
+            && !LANE_PAIRS.get()
+            && super::bitcode::mesh_indices::enabled()
+        {
+            self.s.m.final_mesh_indices(block, flat, p, threads);
+        }
         // Relocate only complete programs, before lane pairing can duplicate
         // reads and before finish seals the size of the annotated buffer.
         let promotion_user_dwords = self.s.user_data.next_multiple_of(4);

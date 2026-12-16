@@ -1,6 +1,8 @@
 //! Preselected high-cost pairs, supplied by digest. Test compiler metadata
 //! and SDK validity only. Does not time, execute or infer image equivalence.
 use crate::HwStage;
+use crate::emit::bitcode::mesh_indices::{FOLDS, TEST_FINAL};
+use crate::emit::bitcode::opt::mesh_schedule::TEST_DISABLED;
 use crate::emit::{self, HostShader, validator::Validator};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
@@ -40,49 +42,148 @@ fn lower_pair(
     candidate: bool,
     check: &mut Validator,
 ) -> (HostShader, HostShader, bool, bool) {
-    crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(candidate), || {
-        let mode = if !candidate {
-            emit::lower::IndexMode::Off
-        } else if std::env::var("LARP_TEST_GRAPHICS_MODE").as_deref() == Ok("adaptive") {
-            emit::lower::IndexMode::Adaptive
+    crate::with_translation_setting(&TEST_DISABLED, true, || {
+        crate::with_translation_setting(&TEST_FINAL, Some(false), || {
+            crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(candidate), || {
+                let mode = if !candidate {
+                    emit::lower::IndexMode::Off
+                } else if std::env::var("LARP_TEST_GRAPHICS_MODE").as_deref() == Ok("adaptive") {
+                    emit::lower::IndexMode::Adaptive
+                } else {
+                    emit::lower::IndexMode::All
+                };
+                crate::with_translation_setting(&emit::lower::TEST_INDEXED_SRVS, Some(mode), || {
+                    let geometry = emit::translate(first).unwrap();
+                    let ps = if masked {
+                        emit::translate_quad_masked(pixel)
+                    } else {
+                        emit::translate(pixel)
+                    }
+                    .unwrap();
+                    assert!(matches!(geometry.stage, HwStage::Ms | HwStage::Vs));
+                    assert_eq!(ps.stage, HwStage::Ps);
+                    verify(check, &geometry);
+                    verify(check, &ps);
+                    let mut linked = false;
+                    let mut pruned = false;
+                    if geometry.stage == HwStage::Ms {
+                        if let Some(ms) =
+                            emit::link_mesh(first, &geometry.dxil, &ps.dxil, false).unwrap()
+                        {
+                            let compact = emit::link_pixel(pixel, masked, false).unwrap();
+                            assert_eq!(metadata(&ms), metadata(&geometry));
+                            assert_eq!(metadata(&compact), metadata(&ps));
+                            verify(check, &ms);
+                            verify(check, &compact);
+                            linked = true;
+                        } else if emit::mesh_declared_savings(&geometry.dxil, &ps.dxil).unwrap() > 0
+                        {
+                            let ms = emit::link_mesh_declared(first, &ps.dxil).unwrap();
+                            assert_eq!(metadata(&ms), metadata(&geometry));
+                            assert!(
+                                emit::mesh_declared_contract(&geometry.dxil, &ms.dxil, &ps.dxil)
+                                    .unwrap()
+                            );
+                            verify(check, &ms);
+                            pruned = true;
+                        }
+                    }
+                    (geometry, ps, linked, pruned)
+                })
+            })
+        })
+    })
+}
+
+/// Isolate the mesh passes from descriptor relocation. Each uses the same
+/// unmodified physical layout as the ordinary stage.
+fn mesh_variants(first: &[u8], base: &HostShader, check: &mut Validator) {
+    if base.stage != HwStage::Ms {
+        return;
+    }
+    let compile = |final_indices| {
+        crate::with_translation_setting(&TEST_FINAL, Some(final_indices), || {
+            crate::with_translation_setting(&emit::lower::TEST_DENSE_ROWS, Some(false), || {
+                emit::translate(first).unwrap()
+            })
+        })
+    };
+    FOLDS.set(0);
+    let merged = crate::with_translation_setting(&TEST_DISABLED, true, || compile(true));
+    let folds = FOLDS.get();
+    verify(check, &merged);
+    assert_eq!(metadata(base), metadata(&merged));
+    if folds == 0 {
+        assert!(base.dxil == merged.dxil);
+    }
+    eprintln!(
+        "mesh export lowerings={folds} changed={} bytes={}->{}",
+        base.dxil != merged.dxil,
+        base.dxil.len(),
+        merged.dxil.len()
+    );
+    if std::env::var("LARP_MESH_SCHEDULE").as_deref() == Ok("report") {
+        let scheduled = compile(false);
+        verify(check, &scheduled);
+        assert_eq!(metadata(base), metadata(&scheduled));
+        eprintln!(
+            "mesh scheduling changed={} bytes={}->{}",
+            base.dxil != scheduled.dxil,
+            base.dxil.len(),
+            scheduled.dxil.len()
+        );
+        let both = compile(true);
+        verify(check, &both);
+        assert_eq!(metadata(base), metadata(&both));
+        eprintln!(
+            "mesh combined changed={} bytes={}->{}",
+            base.dxil != both.dxil,
+            base.dxil.len(),
+            both.dxil.len()
+        );
+    }
+}
+
+// A declined replacement may have selected the unpromoted interface for
+// just one stage. Require an actual relink in each of the four variants.
+fn mixed_links(first: &[u8], pixel: &[u8], masked: bool, check: &mut Validator) {
+    for (mesh_lean, pixel_lean) in [(false, false), (true, false), (false, true), (true, true)] {
+        eprintln!("link mesh_lean={mesh_lean} pixel_lean={pixel_lean}");
+        let ms = if mesh_lean {
+            emit::with_promote_cbvs_disabled(|| emit::translate(first))
         } else {
-            emit::lower::IndexMode::All
-        };
-        crate::with_translation_setting(&emit::lower::TEST_INDEXED_SRVS, Some(mode), || {
-            let geometry = emit::translate(first).unwrap();
-            let ps = if masked {
+            emit::translate(first)
+        }
+        .unwrap();
+        let translate = || {
+            if masked {
                 emit::translate_quad_masked(pixel)
             } else {
                 emit::translate(pixel)
             }
-            .unwrap();
-            assert!(matches!(geometry.stage, HwStage::Ms | HwStage::Vs));
-            assert_eq!(ps.stage, HwStage::Ps);
-            verify(check, &geometry);
-            verify(check, &ps);
-            let mut linked = false;
-            let mut pruned = false;
-            if geometry.stage == HwStage::Ms {
-                if let Some(ms) = emit::link_mesh(first, &geometry.dxil, &ps.dxil, false).unwrap() {
-                    let compact = emit::link_pixel(pixel, masked, false).unwrap();
-                    assert_eq!(metadata(&ms), metadata(&geometry));
-                    assert_eq!(metadata(&compact), metadata(&ps));
-                    verify(check, &ms);
-                    verify(check, &compact);
-                    linked = true;
-                } else if emit::mesh_declared_savings(&geometry.dxil, &ps.dxil).unwrap() > 0 {
-                    let ms = emit::link_mesh_declared(first, &ps.dxil).unwrap();
-                    assert_eq!(metadata(&ms), metadata(&geometry));
-                    assert!(
-                        emit::mesh_declared_contract(&geometry.dxil, &ms.dxil, &ps.dxil).unwrap()
-                    );
-                    verify(check, &ms);
-                    pruned = true;
-                }
-            }
-            (geometry, ps, linked, pruned)
-        })
-    })
+        };
+        let ps = if pixel_lean {
+            emit::with_promote_cbvs_disabled(translate)
+        } else {
+            translate()
+        }
+        .unwrap();
+        let mesh = emit::link_mesh(first, &ms.dxil, &ps.dxil, mesh_lean)
+            .unwrap()
+            .expect("required relink");
+        let compact = emit::link_pixel(pixel, masked, pixel_lean).unwrap();
+        assert_eq!(metadata(&mesh), metadata(&ms));
+        assert_eq!(metadata(&compact), metadata(&ps));
+        if mesh_lean {
+            assert!(!mesh.has_promotions() && !mesh.indexed_srvs());
+        }
+        if pixel_lean {
+            assert!(!compact.has_promotions() && !compact.indexed_srvs());
+        }
+        for shader in [&ms, &ps, &mesh, &compact] {
+            verify(check, shader);
+        }
+    }
 }
 
 #[test]
@@ -130,7 +231,14 @@ fn profiled_graphics_pairs() {
     for (first, pixel) in pairs {
         for masked in [false, true] {
             eprintln!("pair={first}+{pixel} masked={masked}");
+            if std::env::var_os("LARP_TEST_REQUIRE_LINK").is_some() {
+                mixed_links(&data[first], &data[pixel], masked, &mut check);
+                continue;
+            }
             let base = lower_pair(&data[first], &data[pixel], masked, false, &mut check);
+            if !masked && std::env::var_os("LARP_TEST_MESH_PASSES").is_some() {
+                mesh_variants(&data[first], &base.0, &mut check);
+            }
             let candidate = lower_pair(&data[first], &data[pixel], masked, true, &mut check);
             assert_eq!((base.2, base.3), (candidate.2, candidate.3));
             for (a, b) in [(&base.0, &candidate.0), (&base.1, &candidate.1)] {
