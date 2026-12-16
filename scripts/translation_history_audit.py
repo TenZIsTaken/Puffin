@@ -37,19 +37,33 @@ HEX = "[a-f0-9]{32}"
 CAPS = (128, 512, 16, 16)
 SWITCHES = v.SWITCHES
 RECORDS = "LARP_DRAW_RECORDS"
+BATCH = "LARP_MESH_BATCH"
 # Chosen render04 experiment only. SHA-256 of the sorted MS allowlist
 # and of the frozen mapping from all twelve matching nonquad PSO keys
 # to [mesh, pixel]. Five distinct pairs share those three mesh hashes.
 PILOT_MESHES = "412cca5ea001e0337072f8f05982e9fd03abae5be72703fb76008a0f7d5a9f69"
 PILOT_PAIRS = "324753a1ba0e1b7b6acff303c673cd123b5affa70481888165829477eac2cd3b"
 PILOT_STATES = "0d7be1f3cd4eda40025bf3691d2e5cfa69ce7f58c1e754788b317f5c140305ee"
+# Independent mesh-batch-driver-03 receipt. Three exact pairs, eight
+# ordinary PSOs. Pin selection and the full key-to-pair map even for smoke.
+BATCH_PAIRS = "e41ae6b19456a6d16521f94defcb451ed7f63a2410b6bc03991f54d2591c2123"
+BATCH_STATES = "8ccdf79dcc2e87a335de25cff1d79ffc3dfc51a218f093ce2460299675aa7f32"
+
+
+def batch_pairs(value):
+    """Only explicit, canonical, nonempty MS+PS allowlists."""
+    require(isinstance(value, str) and value, "missing batch pairs")
+    pairs = value.split(",")
+    require(all(re.fullmatch(r"[a-f0-9]{16}\+[a-f0-9]{16}", pair) for pair in pairs)
+            and pairs == sorted(set(pairs)), "invalid or noncanonical mesh batch pairs")
+    return frozenset(pairs)
 
 
 def supported_switch(key, value):
     """Offline preparation only. Host siblings change blob_env, not the shader key."""
-    if key == RECORDS:
+    if key in (RECORDS, BATCH):
         try:
-            v.draw_records(value)
+            (batch_pairs if key == BATCH else v.draw_records)(value)
         except ValueError:
             return False
         return True
@@ -305,6 +319,7 @@ def options(argv, env):
             expected[key] = actual[key]
     treatment = {k: val for k, val in actual.items() if supported_switch(k, val)}
     require(actual == {**expected, **treatment} and
+            not (BATCH in treatment and RECORDS in treatment) and
             ("LARP_INDEXED_SRVS" not in treatment or "LARP_DENSE_USER_DATA" in treatment) and
             ("LARP_HOT_TABLES" not in treatment or treatment.get("LARP_INDEXED_SRVS") == "adaptive"),
             "unexpected profile or experiment")
@@ -339,9 +354,11 @@ def source_settings(stage, env):
         h.update(part(name.encode()))
         h.update(b"\1" + part(env[name].encode()) if name in env else b"\0")
     pairs = sorted((k, value) for k, value in env.items() if k not in ignored and not k.startswith(prefixes))
-    if RECORDS in env:
-        require(supported_switch(RECORDS, env[RECORDS]) and RECORDS not in switches
-                and RECORDS in dict(pairs), "draw records must be a manifest-specific host setting")
+    extras = env.keys() & {RECORDS, BATCH}
+    require(len(extras) <= 1, "conflicting supplemental PSO settings")
+    for key in extras:
+        require(supported_switch(key, env[key]) and key not in switches and key not in SWITCHES
+                and key in dict(pairs), f"{key} must be a manifest-specific host setting")
     return dict(translation=h.hexdigest(), source=[v.digest(gpu), v.digest(shader)], blob_env=dict(pairs))
 
 
@@ -403,12 +420,16 @@ def check(seed, catalog, env, argv, post):
     counts, work, mesh_pairs = census(seed, catalog, original)
     selected = select(work, limit)
     eligible = {}
-    if RECORDS in active:
-        _, targets = v.draw_records(active[RECORDS])
-        paired = "+" in active[RECORDS]
+    if RECORDS in active or BATCH in active:
+        batch = BATCH in active
+        targets = batch_pairs(active[BATCH]) if batch else v.draw_records(active[RECORDS])[1]
+        paired = batch or "+" in active[RECORDS]
         labels = {k: "+".join(pair) if paired else pair[0] for k, pair in mesh_pairs.items()}
         require(targets <= set(labels.values()), "requested mesh or pair absent from MS+PS history")
-        if v.fingerprint(sorted(targets)) in (PILOT_MESHES, PILOT_PAIRS):
+        if batch and v.fingerprint(sorted(targets)) == BATCH_PAIRS:
+            matched = {k: pair for k, pair in mesh_pairs.items() if labels[k] in targets}
+            require(v.fingerprint(matched) == BATCH_STATES, "wrong mesh batch state cohort")
+        elif not batch and v.fingerprint(sorted(targets)) in (PILOT_MESHES, PILOT_PAIRS):
             matched = {k: pair for k, pair in mesh_pairs.items() if labels[k] in targets}
             require(v.fingerprint(matched) == PILOT_STATES, "wrong render04 mesh/pixel state cohort")
         # Start with the selected *jobs*. In particular, never authorize
@@ -423,6 +444,8 @@ def check(seed, catalog, env, argv, post):
                 launch_eligible=False)
     if RECORDS in active:
         base["record_states_sha256"] = v.fingerprint({k: mesh_pairs[k] for k in eligible})
+    if BATCH in active:
+        base["batch_states_sha256"] = v.fingerprint({k: mesh_pairs[k] for k in eligible})
     update = {}
     for driver in (True, False):
         kind = "blobs" if driver else "shaders"
@@ -457,16 +480,23 @@ def mapping(pairs):
     return b3("".join(f"{k}\t{n}\n" for k, n in sorted(pairs.items())).encode()).hexdigest()
 
 
-def supplementals(read, spec, eligible, graphics, ordinary, count, smoke):
+def supplementals(read, spec, eligible, graphics, ordinary, count, smoke, *, batch=False):
     """Verify per-creation coverage separately from deduplicated files."""
-    mode, targets = v.draw_records(spec)
+    mode, targets = ("batch", batch_pairs(spec)) if batch else v.draw_records(spec)
     raw = mode in v.RAW_RECORD_MODES
     require(0 <= count <= len(eligible) * (2 if raw else 1), "impossible supplemental creation count")
+    if batch:
+        # Even smoke must cover every selected nonquad job. An empty
+        # intersection is possible only for a bounded smoke selection.
+        covered = set(eligible.values())
+        require(count == len(eligible) and covered <= targets and (smoke or targets == covered),
+                "incomplete mesh batch coverage")
     previous = None
     digest = b3()
-    rows = {"record": {}, "raw": {}}
+    rows = {"batch": {}} if batch else {"record": {}, "raw": {}}
+    roles = "|".join(rows)
     for _ in range(count):
-        key, role, name = read(fr"supplemental_mapping=({HEX})\t(record|raw)\t({HEX})")
+        key, role, name = read(fr"supplemental_mapping=({HEX})\t({roles})\t({HEX})")
         require(previous is None or previous < (key, role), "duplicate or unsorted host PSO mapping")
         require(key in eligible and key in graphics and name not in ordinary,
                 "unselected or aliased host PSO")
@@ -475,6 +505,13 @@ def supplementals(read, spec, eligible, graphics, ordinary, count, smoke):
         digest.update(f"{key}\t{role}\t{name}\n".encode("ascii"))
     value = digest.hexdigest()
     read(fr"supplemental_count={count} supplemental_blake3={value}")
+    if batch:
+        require(rows["batch"].keys() == eligible.keys(), "wrong mesh batch states")
+        names = set(rows["batch"].values())
+        hits = Counter(eligible.values())
+        return names, dict(count=count, blake3=value, mode=mode, candidates=len(eligible),
+                           batch=len(rows["batch"]), record=0, raw=0, distinct_driver_names=len(names),
+                           by_mesh={h: {"batch": hits[h]} for h in sorted(targets)})
     records, projected = rows["record"], rows["raw"]
     require((raw or not projected) and projected.keys() <= records.keys(),
             "projected PSO without shared record or matching mode")
@@ -554,7 +591,7 @@ def reports(lines, argv, env, baseline, selected, published, graphics, all_names
     extra = writer["loaded_with_blob"] + writer["made_without"] - n
     require(not any(writer[k] for k in WRITER if k not in (
         "shader_hits", "shader_misses", "loaded_with_blob", "made_without", "no_entry", "written"))
-        and (extra == 0 or (RECORDS in active and extra > 0))
+        and (extra == 0 or ((RECORDS in active or BATCH in active) and extra > 0))
         and writer["made_without"] == writer["no_entry"] and writer["no_entry"] >= writer["written"] == len(added),
         "incomplete writer receipts")
     replaced, = read(r"replacements replaced=(\d+) refused=0 untranslated=0")
@@ -580,10 +617,17 @@ def reports(lines, argv, env, baseline, selected, published, graphics, all_names
     exact(f"mapping_blake3={pairs} compute_blake3={compute_keys}")
     names = set(graphics.values()) | set(binds.values())
     optional = {}
-    if RECORDS in active:
+    if RECORDS in active or BATCH in active:
+        batch = BATCH in active
         more, optional["supplemental"] = supplementals(
-            read, active[RECORDS], eligible, graphics, names, extra, limit is not None)
-        optional["supplemental"]["states_sha256"] = baseline["record_states_sha256"]
+            read, active[BATCH if batch else RECORDS], eligible, graphics, names, extra,
+            limit is not None, batch=batch)
+        # This trusted seed predates the batch sibling. A pre-existing file
+        # cannot attest its publication, even if absent from the new manifest.
+        if batch:
+            require(more <= added, "inherited or missing mesh batch blob")
+        state_key = "batch_states_sha256" if batch else "record_states_sha256"
+        optional["supplemental"]["states_sha256"] = baseline[state_key]
         optional["supplemental"]["switches_sha256"] = v.fingerprint(
             {k: value for k, value in active.items() if supported_switch(k, value)})
         names.update(more)

@@ -223,7 +223,7 @@ fn compile(job: &Job) -> Result<Outcome> {
             return;
         };
         let raw = pso.record.as_ref().is_some_and(|pair| pair.raw.is_some());
-        if !valid_supplemental(&supplemental, job.class(), pso.record.is_some(), raw) {
+        if !valid_supplemental(&supplemental, job.class(), pso.record.is_some(), raw, pso.batch.is_some()) {
             return;
         }
         let extra_pixel = job.mask && !base.shaders.iter().any(|s| s.stage == "pixel");
@@ -264,11 +264,18 @@ fn compile(job: &Job) -> Result<Outcome> {
     Ok(result)
 }
 
-fn valid_supplemental(receipts: &[(&str, String)], class: usize, record: bool, raw: bool) -> bool {
-    let roles: &[&str] = match (class, record, raw) {
-        (_, false, false) => &[],
-        (2, true, false) => &["record"],
-        (2, true, true) => &["record", "raw"],
+fn valid_supplemental(
+    receipts: &[(&str, String)],
+    class: usize,
+    record: bool,
+    raw: bool,
+    batch: bool,
+) -> bool {
+    let roles: &[&str] = match (class, record, raw, batch) {
+        (_, false, false, false) => &[],
+        (2, true, false, false) => &["record"],
+        (2, true, true, false) => &["record", "raw"],
+        (2, false, false, true) => &["batch"],
         _ => return false,
     };
     receipts.len() == roles.len()
@@ -368,7 +375,9 @@ impl Totals {
             graphics.finalize(),
             compute.finalize()
         );
-        if std::env::var_os("LARP_DRAW_RECORDS").is_some() {
+        if std::env::var_os("LARP_DRAW_RECORDS").is_some()
+            || std::env::var_os("LARP_MESH_BATCH").is_some()
+        {
             self.supplemental.sort_unstable();
             let mut digest = blake3::Hasher::new();
             for (key, role, name) in &self.supplemental {
@@ -597,17 +606,23 @@ mod tests {
     #[test]
     fn only_complete_mesh_history_can_publish_variant_names() {
         let entries = [("record", "a".repeat(32)), ("raw", "b".repeat(32))];
+        let grouped = [("batch", "c".repeat(32))];
         for class in 0..5 {
-            assert!(valid_supplemental(&[], class, false, false));
-            assert_eq!(valid_supplemental(&entries, class, true, true), class == 2);
+            assert!(valid_supplemental(&[], class, false, false, false));
+            assert_eq!(valid_supplemental(&entries, class, true, true, false), class == 2);
+            assert_eq!(valid_supplemental(&grouped, class, false, false, true), class == 2);
+            assert!(!valid_supplemental(&grouped, class, true, false, true));
+            assert!(!valid_supplemental(&grouped, class, true, false, false));
+            assert!(!valid_supplemental(&entries[..1], class, false, false, true));
+            assert!(!valid_supplemental(&[], class, false, false, true));
             assert_eq!(
-                valid_supplemental(&entries[..1], class, true, false),
+                valid_supplemental(&entries[..1], class, true, false, false),
                 class == 2
             );
         }
-        assert!(!valid_supplemental(&entries[..1], 2, true, true));
-        assert!(!valid_supplemental(&entries[1..], 2, false, true));
-        assert!(!valid_supplemental(&entries[1..], 2, true, false));
+        assert!(!valid_supplemental(&entries[..1], 2, true, true, false));
+        assert!(!valid_supplemental(&entries[1..], 2, false, true, false));
+        assert!(!valid_supplemental(&entries[1..], 2, true, false, false));
         for bad in [
             String::new(),
             "a".repeat(32),
@@ -618,7 +633,8 @@ mod tests {
                 &[entries[0].clone(), ("raw", bad)],
                 2,
                 true,
-                true
+                true,
+                false
             ));
         }
     }

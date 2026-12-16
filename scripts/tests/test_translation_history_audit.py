@@ -68,6 +68,7 @@ class History(unittest.TestCase):
         # a mask. A third state with another target must remain unmasked.
         vs, ms, cs, ms2, ps = [b"DXBC" + bytes([i]) for i in range(5)]
         self.targets = [a.b3(body).hexdigest()[:16] for body in (ms, ms2)]
+        self.batch = [m + "+" + a.b3(ps).hexdigest()[:16] for m in self.targets]
         stages = [(0, vs, 28), (5, cs, None), (7, ms, 28), (7, ms2, 10)]
         shaders = b"VICPSHD1" + b"".join(record(data) for _, data, _ in stages) + record(ps)
         pipelines = b"VICPSOS1"
@@ -175,8 +176,8 @@ class History(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.post()
 
-    def host_fixture(self, spec, smoke=False, files=("d", "e")):
-        self.env[a.RECORDS] = spec
+    def host_fixture(self, spec, smoke=False, files=("d", "e"), switch=a.RECORDS):
+        self.env[switch] = spec
         self.run_fixture(smoke)
         self.raw, self.record = "d"*32, "e"*32
         self.host_log = self.log.read_text()
@@ -268,6 +269,144 @@ class History(unittest.TestCase):
             {self.ms: [self.targets[0], ps], self.ms2: [self.targets[1], ps]}))
         self.assertEqual(info["switches_sha256"], v.fingerprint(
             {"LARP_DENSE_USER_DATA": "1", a.RECORDS: spec}))
+
+    def test_batch_exact_host_only_plan_and_full_receipt(self):
+        ordinary = a.before(*self.args)["config"]
+        spec = ",".join(sorted(self.batch))
+        self.assertEqual(a.batch_pairs(spec), frozenset(self.batch))
+        self.assertTrue(a.supported_switch(a.BATCH, spec))
+        self.assertNotIn(a.BATCH, v.SWITCHES)
+        self.assertRaises(ValueError, v.validate_plan, {"A": {}, "B": {a.BATCH: spec}})
+        self.host_fixture(spec, switch=a.BATCH)
+        cfg = self.pre["config"]
+        self.assertEqual(cfg["translation"], ordinary["translation"])
+        self.assertEqual(cfg["blob_env"], {**ordinary["blob_env"], a.BATCH: spec})
+        self.assertNotIn("record_states_sha256", self.pre)
+        rows = [(self.ms, "batch", self.raw), (self.ms2, "batch", self.record)]
+        self.receipts(rows)
+        result = self.post()
+        self.assertTrue(result["launch_eligible"])
+        self.assertFalse(result["score"])
+        self.assertEqual(result["manifest"]["entries"], 5)
+        self.assertEqual(result["distinct_driver_names"], 5)
+        expected = "".join("\t".join(r) + "\n" for r in rows)
+        self.assertEqual(result["supplemental"], dict(
+            mode="batch", batch=2, count=2, record=0, raw=0, candidates=2, distinct_driver_names=2,
+            by_mesh={pair: {"batch": 1} for pair in self.batch}, blake3=a.b3(expected.encode()).hexdigest(),
+            states_sha256=v.fingerprint({self.ms: self.batch[0].split("+"), self.ms2: self.batch[1].split("+")}),
+            switches_sha256=v.fingerprint({"LARP_DENSE_USER_DATA": "1", a.BATCH: spec})))
+        self.env[a.BATCH] = self.batch[0]
+        self.reject()
+
+    def test_batch_bad_pairs_conflict_and_stale_pilot(self):
+        pair, other = sorted(self.batch)
+        for bad in ("", "1", self.targets[0], pair.upper(), "batch:" + pair, pair + "+", pair + ",",
+                    " " + pair, other + "," + pair, pair + "," + pair, pair + "," + self.targets[1],
+                    pair[:-1], pair + "\n", pair.replace("+", ":")):
+            with self.subTest(value=bad), patch.dict(self.env, {a.BATCH: bad}):
+                self.assertFalse(a.supported_switch(a.BATCH, bad))
+                self.assertRaises(ValueError, a.before, *self.args)
+        with patch.dict(self.env, {a.BATCH: self.targets[0] + "+" + self.targets[1]}):
+            self.assertRaisesRegex(ValueError, "absent from MS", a.before, *self.args)
+        with patch.dict(self.env, {a.BATCH: pair, a.RECORDS: "1"}):
+            self.assertRaises(ValueError, a.before, *self.args)
+        with patch.dict(self.env, {a.BATCH: pair}), patch.object(a, "BATCH_PAIRS", v.fingerprint([pair])):
+            self.assertRaisesRegex(ValueError, "wrong mesh batch", a.before, *self.args)
+            self.assertRaisesRegex(ValueError, "wrong mesh batch", a.before, *self.args[:-1],
+                                   self.argv + ["--limit", "1"])
+
+    def test_batch_switch_must_be_manifest_specific(self):
+        # Staged source declarations, regardless of the caller's defaults.
+        source = self.stage.parent / "src/crates"
+        gpu = source / "larp-gpu/src/pipeline/manifest.rs"
+        shader_source = source / "larp-shader/src/lib.rs"
+        for ignored, prefix, switch in ((a.BATCH, "OTHER", "NONE"), ("NONE", "LARP_MESH_", "NONE"),
+                                        ("NONE", "OTHER", a.BATCH)):
+            write(gpu, (f'const RUNTIME_ONLY: &[&str] = &["{ignored}"];\n'
+                        f'const RUNTIME_ONLY_PREFIXES: &[&str] = &["{prefix}"];\n').encode("ascii"))
+            write(shader_source, f'const SWITCHES: &[&str] = &["{switch}"];\n'.encode("ascii"))
+            self.assertRaisesRegex(ValueError, "manifest-specific", a.source_settings,
+                                   self.stage, {a.BATCH: self.batch[0]})
+
+    def test_batch_strict_mapping_backing_and_digest(self):
+        self.host_fixture(",".join(sorted(self.batch)), switch=a.BATCH)
+        first, second = (self.ms, "batch", self.raw), (self.ms2, "batch", self.record)
+        for job in (self.vs, self.cs, self.vq, self.mq):
+            self.receipts(sorted([first, (job, "batch", self.record)]))
+            self.reject()
+        for role in ("record", "raw", "other"):
+            self.receipts([first, (self.ms2, role, self.record)])
+            self.reject()
+        for name in (self.old, self.new, self.cname, "f"*32):
+            self.receipts([first, (self.ms2, "batch", name)])
+            self.reject()
+        for rows in ([], [first], [second, first], [first, first], [first, second, second]):
+            self.receipts(rows)
+            self.reject()
+        self.receipts([first, second])
+        good = self.log.read_text()
+        for old, new in (("supplemental_count=2", "supplemental_count=1"),
+                         ("supplemental_blake3=", "supplemental_blake3=0"),
+                         ("loaded_with_blob: 4", "loaded_with_blob: 3"),
+                         ("supplemental_mapping=", "ignored_mapping=")):
+            self.log.write_text(good.replace(old, new))
+            self.reject()
+        self.log.write_text(good)
+        path = shard(self.cache, self.record)
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.reject()
+        path.unlink()
+        self.reject()
+
+    def test_batch_must_cover_each_state_even_when_one_pair_has_many(self):
+        pair = self.batch[0]
+        jobs = {self.ms: pair, self.ms2: pair}
+        # Missing a state of an already covered pair must fail before
+        # accepting any row, in both the full and selected smoke cases.
+        for smoke in (True, False):
+            self.assertRaisesRegex(ValueError, "incomplete mesh batch", a.supplementals,
+                                   self.fail, pair, jobs, jobs, set(), 1, smoke, batch=True)
+        self.assertRaisesRegex(ValueError, "incomplete mesh batch", a.supplementals,
+                               self.fail, pair, {}, {}, set(), 0, False, batch=True)
+
+    def test_batch_rejects_inherited_preexperiment_blob(self):
+        for cache in (self.seed, self.cache):
+            write(shard(cache, "d"*32), blob(b"unreferenced"))
+        self.host_fixture(self.batch[0], files=(), switch=a.BATCH)
+        self.receipts([(self.ms, "batch", self.raw)])
+        self.assertRaisesRegex(ValueError, "inherited", self.post)
+
+    def test_batch_smoke_empty_intersection_has_a_receipt(self):
+        self.host_fixture(self.batch[1], smoke=True, files=(), switch=a.BATCH)
+        self.receipts([])
+        result = self.post()
+        self.assertFalse(result["launch_eligible"])
+        extra = result["supplemental"]
+        self.assertEqual(extra["count"], 0)
+        self.assertEqual(extra["by_mesh"], {self.batch[1]: {"batch": 0}})
+        self.assertEqual(extra["states_sha256"], v.fingerprint({}))
+        self.log.write_text(self.host_log)
+        self.reject()
+        self.receipts([(self.ms, "batch", self.raw)])
+        self.reject()
+
+    def test_batch_smoke_requires_all_selected_and_no_other_jobs(self):
+        self.host_fixture(",".join(sorted(self.batch)), smoke=True, files=("d",), switch=a.BATCH)
+        self.receipts([(self.ms, "batch", self.raw)])
+        result = self.post()
+        self.assertFalse(result["launch_eligible"])
+        self.assertEqual(result["supplemental"]["by_mesh"],
+                         {self.batch[0]: {"batch": 1}, self.batch[1]: {"batch": 0}})
+        self.receipts([])
+        self.reject()
+        self.receipts([(self.ms2, "batch", self.raw)])
+        self.reject()
+
+    def test_draw_records_cannot_accept_a_batch_row(self):
+        self.host_fixture("fixed:" + self.targets[0], files=("d",))
+        self.receipts([(self.ms, "batch", self.raw)])
+        self.reject()
 
     def test_smoke_skips_unselected_draw_record_work(self):
         self.host_fixture("fed:" + self.targets[1], smoke=True, files=())
