@@ -85,3 +85,16 @@ Each sample identifies its profile, pass, position, arm and epoch. Match input d
 * `copy_ticks` spans the first through last transfer on the copy queue, including any split submission gap. Divide by the logged `timestamp_hz` for seconds. Fewer than 32 ticks flags a coarse sample. Zero or reversed intervals fail. Retain coarse rows and treat fine differences there as unresolved. Never add overlapping CPU and GPU intervals together.
 
 The executable shares fixture allocations across arms for consistency. The real public buffers use 16,973,824 bytes of logical allocation width in total. The device arena, upload and readback each reserve another 16,973,824 bytes, plus allocation granularity and test infrastructure. Direct requires no private replica in its algorithm. Device and CPU comparison storage are preallocated, with fixed identities and no eviction pressure. These are fixture sizes, not residency measurements. This experiment excludes guest execution, live alias discovery, async overlap, game rendering, shared staging contention, original capture costs and frame pacing. It cannot establish native game parity.
+
+## Check the source heaps separately
+
+[placement.cpp](placement.cpp) audits one offscreen copy queue on the selected hardware. Build in a fresh private working directory from an x64 Visual Studio developer shell with a recent Windows SDK. Copy just this source file into it.
+
+```powershell
+cl /std:c++20 /EHsc /W4 /WX /O2 placement.cpp /link d3d12.lib dxgi.lib bcrypt.lib
+if ($LASTEXITCODE) { throw 'Placement build failed' }
+.\placement.exe --audit
+if ($LASTEXITCODE) { throw 'Placement audit failed' }
+```
+
+Check the adapter, heap descriptions, per-segment usage, clock calibrations, mapped fill times, timestamps, completion intervals and final pass receipt. On supported hardware there are four source types, each with one warmup and three measured receipts. Each receipt covers eight disjoint 16 MiB chunks of fresh data. Include poison, full readback and guards. Keep source allocation and mapped stores separate from the transfer interval. No inference about physical residency follows from a DXGI segment charge alone. Compare clocks within one adapter and process. This diagnostic does not measure PCIe traffic or provide a stable ranking of heap types.
