@@ -64,6 +64,9 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) mod history;
+
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 

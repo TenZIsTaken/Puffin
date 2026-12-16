@@ -932,6 +932,8 @@ fn worker_threads(
 mod discovery;
 mod prepare;
 pub use prepare::{PrepareMode, prepare_pipelines, prepare_shaders};
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub use prepare::prepare_history;
 
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
     paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {

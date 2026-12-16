@@ -494,6 +494,20 @@ thread_local! {
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    // Only the one-shot offline preparation workers request compute names.
+    // They are excluded from LAST_NAME and from every warm manifest.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    static COMPUTE_RECEIPT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn request_compute_receipt() {
+    COMPUTE_RECEIPT.with(|cell| *cell.borrow_mut() = Some(String::new()));
+}
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn take_compute_receipt() -> Option<String> {
+    COMPUTE_RECEIPT.with(|cell| cell.borrow_mut().take()).filter(|name| parse_hex::<16>(name).is_some())
 }
 
 /// Takes the graphics or mesh pipeline name recorded for the warm manifest
@@ -531,6 +545,12 @@ pub(crate) fn passed_over() -> bool {
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        COMPUTE_RECEIPT.with(|cell| {
+            if let Some(out) = cell.borrow_mut().as_mut() {
+                out.push_str(name);
+            }
+        });
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
@@ -1070,6 +1090,8 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     });
     drop(queued);
     if !sent {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        HISTORY_SEND_FAILURES.fetch_add(1, Relaxed);
         forget(name, &blob);
     }
 }
@@ -1312,6 +1334,35 @@ pub(crate) fn end() {
     say("the end");
 }
 
+// The offline command must distinguish failure to start a writer from
+// successful completion. Do not change the ordinary shutdown deadline.
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+static HISTORY_SEND_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn drain_history(expected: usize) -> anyhow::Result<()> {
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drop(done.wait_timeout_while(held, Duration::from_secs(120), |_| {
+        COUNTS.queue.load(Acquire) > 0
+    }).unwrap_or_else(|e| e.into_inner()));
+    let (hits, misses) = crate::shader_cache::counts();
+    let s = COUNTS.cache_summary(
+        (hits, misses, crate::shader_cache::store_failures()),
+        LOADED.load(Relaxed), MADE.load(Relaxed), &REFUSED,
+    );
+    let unsent = HISTORY_SEND_FAILURES.load(Relaxed);
+    println!("history writer unsent={unsent} {s:?}");
+    anyhow::ensure!(
+        s.pending_writes == 0 && s.write_failed == 0 && unsent == 0 && s.no_blob_from_host == 0
+            && s.not_kept_no_room == 0 && s.shader_store_failures == 0
+            && s.damaged == 0 && s.refused == 0
+            && s.loaded_with_blob + s.made_without == expected as u64,
+        "incomplete history cache, rejected payload or unexpected number of host PSOs"
+    );
+    Ok(())
+}
+
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {
@@ -1430,6 +1481,25 @@ mod tests {
         drop(held);
         let note = stall_snapshot(&calls);
         assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn history_compute_receipt_is_single_use_and_never_a_manifest_name() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let _ = take_last_name();
+        request_compute_receipt();
+        assert!(!pass_over_if_on_disk("compute", key));
+        assert_eq!(take_compute_receipt().as_deref(), Some(key));
+        assert!(take_last_name().is_none());
+        assert!(!pass_over_if_on_disk("compute", key));
+        assert!(take_compute_receipt().is_none());
+        request_compute_receipt();
+        assert!(take_compute_receipt().is_none());
+        request_compute_receipt();
+        assert!(!pass_over_if_on_disk("compute", key));
+        assert!(!pass_over_if_on_disk("compute", key));
+        assert!(take_compute_receipt().is_none());
     }
 
     #[test]

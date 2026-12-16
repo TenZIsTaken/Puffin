@@ -14,6 +14,11 @@ use larp_shader::emit::{self, host};
 
 use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod history;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub use history::prepare_history;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrepareMode {
     /// Translate shaders without the additional D3D12 pipeline checks.

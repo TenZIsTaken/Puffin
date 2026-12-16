@@ -1564,6 +1564,8 @@ pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
 pub use make::{prepare_ranked, with_render_phase_preloads};
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub use make::history::prepare_history;
 
 #[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {

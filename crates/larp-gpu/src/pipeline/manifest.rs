@@ -94,6 +94,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_TRACE_MS",
     "LARP_THIN_GAPS",
+    "LARP_PREFIX_TIMES",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
@@ -499,6 +500,38 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     flush_loaded(MANIFEST.get()?)
 }
 
+/// Dedicated offline process only. Require a fresh manifest, a stable
+/// identity and every exact key-to-blob mapping on disk after publication.
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn publish_history(names: HashMap<String, String>) -> anyhow::Result<usize> {
+    use anyhow::{Context, ensure};
+    let loaded = MANIFEST.get().context("missing history manifest")?;
+    let dir = super::blobs::entries_dir().context("missing driver blob directory")?;
+    let parts = identity_parts(dir).context("missing history manifest identity")?;
+    ensure!(parts.identity() == loaded.identity, "history manifest identity changed");
+    ensure!(!loaded.path.try_exists()? && state(loaded).entries.is_empty(), "expected a fresh manifest");
+    let expected = names.len();
+    ensure!(expected > 0, "no reusable graphics keys");
+    for (key, name) in names {
+        note(&key, Some(name), false);
+    }
+    ensure!(state(loaded).entries.len() == expected, "invalid history mappings");
+    let count = flush().context("no manifest to publish")??;
+    let bytes = std::fs::read(&loaded.path)?;
+    let disk = decode(&bytes, &loaded.identity).context("invalid history manifest readback")?;
+    ensure!(count == expected && disk == state(loaded).entries, "history manifest readback differs");
+    // Give the offline reader the raw inputs to the identity hash, including
+    // the paths and digests of the actual loaded runtime modules.
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let p = parts.postfx;
+    println!("history manifest_parts translation={} postfx={} replacements={} samplers={} d3d12={} core={}",
+        hex(&parts.translation), hex(&[p.vignette, p.gradient, p.dof, p.heat_haze].map(u8::from)),
+        hex(&parts.replacements), hex(parts.samplers), hex(&parts.modules[0]), hex(&parts.modules[1]));
+    println!("history manifest identity={} blake3={}",
+        blake3::Hash::from_bytes(loaded.identity), blake3::hash(&bytes));
+    Ok(count)
+}
+
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<([u8; 16], [u8; 16])> = {
@@ -711,6 +744,10 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    Some(identity_parts(dir)?.identity())
+}
+
+fn identity_parts(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -735,7 +772,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    Some(parts)
 }
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
@@ -959,6 +996,7 @@ mod tests {
             "LARP_ALIAS_AUDIT",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_THIN_GAPS",
+            "LARP_PREFIX_TIMES",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
             "LARP_CAPTURE_FRAMES",

@@ -198,6 +198,25 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Audit trusted Windows history. Only --warm writes to the private cache.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    PrepareHistory {
+        /// Absolute path to a fresh copy of the cache, also set as LARP_CACHE_DIR.
+        #[arg(long)]
+        private_cache: PathBuf,
+        /// A private copy of settings.ini from the same profile.
+        #[arg(long)]
+        settings: PathBuf,
+        /// Build actual hardware PSOs for the captured pipeline states.
+        #[arg(long)]
+        warm: bool,
+        /// Maximum hardware compilation concurrency, from 1 to 16.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+        /// Smoke subset of up to N PSOs including quad variants. Never save a manifest.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Warm exact graphics states from local creation history without running the title.
     PreparePipelines {
         /// Directory used to read the title's screen-effect settings.
@@ -341,6 +360,10 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        Command::PrepareHistory { private_cache, settings, warm, jobs, limit } => {
+            translate::prepare_history(private_cache, settings, warm, jobs, limit)
+        }
         Command::PreparePipelines { game, limit, jobs, dual_source } => {
             larp_loader::report_unhandled_crashes();
             translate::prepare_pipelines(game, limit, jobs, dual_source)
@@ -411,6 +434,19 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn prepare_history_requires_explicit_cache_settings_and_opt_in() {
+        let args = ["puffin", "prepare-history", "--private-cache", "copy", "--settings", "profile"];
+        assert!(Cli::try_parse_from(&args[..4]).is_err());
+        let Command::PrepareHistory { warm, limit, .. } = Cli::try_parse_from(args).unwrap().command else {
+            panic!("expected history audit");
+        };
+        assert!(!warm && limit.is_none());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--warm", "--jobs", "2", "--limit", "5"])).unwrap();
+        assert!(matches!(cli.command, Command::PrepareHistory { warm: true, jobs: 2, limit: Some(5), .. }));
+    }
 
     #[test]
     fn prepare_pipelines_accepts_the_mac_runner_arguments() {

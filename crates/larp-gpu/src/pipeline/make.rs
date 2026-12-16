@@ -45,6 +45,9 @@ mod metal_prepare;
 mod metal_preload;
 mod prebind;
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) mod history;
+
 pub use metal_prepare::prepare_ranked;
 
 pub(super) fn trace_hints() -> bool {
