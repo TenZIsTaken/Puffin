@@ -59,6 +59,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+mod geometry_ownership;
 mod upload_reserve;
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
@@ -396,14 +397,22 @@ fn space<T>(heaps: &[Option<Heap<T>>]) -> CardSpace {
     s
 }
 
-/// For periodic budget summaries only. Never wait on an allocator or
-/// walk its free ranges. Excludes driver releases pending on the reaper.
+/// For periodic budget summaries only. Never wait on an allocator. The
+/// ordinary path doesn't walk free ranges. Excludes driver releases pending
+/// on the reaper.
 pub(crate) fn card_space() -> Option<[CardSpace; CARD_KINDS.len()]> {
+    if let Some(report) = geometry_ownership::sample() {
+        return Some(report);
+    }
     let pools = POOLS.try_lock().ok()?;
-    Some(CARD_KINDS.map(|kind| {
+    Some(card_space_locked(&pools))
+}
+
+fn card_space_locked(pools: &[Pool; KINDS]) -> [CardSpace; CARD_KINDS.len()] {
+    CARD_KINDS.map(|kind| {
         let pool = &pools[kind as usize];
         CardSpace { grows: pool.grows, ..space(&pool.heaps) }
-    }))
+    })
 }
 
 /// Same nonblocking snapshot for the CPU-visible pools. A partial free

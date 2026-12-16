@@ -178,6 +178,55 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Borrow the existing registry for the optional card-space census. A chunk
+/// removed by send() may still have a physical allocation awaiting retirement.
+/// It is deliberately absent here and counts as unproven space in that heap.
+pub(crate) struct GeometryRoster<'a>(&'a Registry);
+
+pub(crate) struct GeometryTile<'a> {
+    pub tiles: &'a crate::heaps::Tiles,
+    pub width: u64,
+    pub chunk: u64,
+    pub index: u32,
+    pub users: u32,
+    pub mapped: bool,
+    pub pending: bool,
+    pub idle: bool,
+    pub dead: bool,
+}
+
+impl GeometryRoster<'_> {
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = GeometryTile<'_>> + '_ {
+        let r = self.0;
+        r.buffers.iter().filter(|(_, e)| e.class == Class::Geometry).flat_map(move |(&id, e)| {
+            e.chunks.iter().map(move |(&index, k)| GeometryTile {
+                tiles: &k.tiles,
+                width: e.width,
+                chunk: e.chunk,
+                index,
+                users: k.users,
+                mapped: k.mapped,
+                pending: r.to_map.contains(&(id, index)),
+                idle: k.idle_at.is_some(),
+                dead: e.dead,
+            })
+        })
+    }
+}
+
+/// The callback may only try POOLS, in the same order as Sparse::span.
+/// No registration, pointer cache or additional ownership on the hot path.
+pub(crate) fn inspect_geometry<R>(
+    limit: usize,
+    inspect: impl FnOnce(GeometryRoster<'_>) -> Result<R, &'static str>,
+) -> Result<R, &'static str> {
+    let r = SPARSE.try_lock().map_err(|_| "registry_unavailable")?;
+    if r.buffers.len() > limit || r.to_map.len() > limit {
+        return Err("registry_limit");
+    }
+    inspect(GeometryRoster(&r))
+}
+
 /// Whether [`send`] has immediate work (`to_map` or `dead` non-empty):
 /// set under [`SPARSE`]'s lock, read without it.
 static URGENT: AtomicBool = AtomicBool::new(false);
