@@ -348,6 +348,8 @@ pub(crate) struct Module {
     pixel_stage: bool,
     /// Enable induction proofs for raw buffer widening in mesh shaders.
     pub(super) bounded_stride_loads: bool,
+    /// Specialize packed indices derived from guarded induction variables.
+    pub(super) packed_records: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,

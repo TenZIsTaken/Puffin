@@ -67,6 +67,7 @@ mod guarded;
 pub(in crate::emit) mod mesh_early_counts;
 pub(in crate::emit) mod mesh_schedule;
 mod metal_interpolation;
+mod packed;
 mod predicate;
 mod stride;
 use amd_branches::AmdBranches;
@@ -2269,11 +2270,20 @@ impl Module {
             self.merge_linear_blocks();
         }
         if passes & WIDE != 0 {
+            let packed = self.packed_records && passes & (FOLD | DEAD) == (FOLD | DEAD)
+                && self.simplify_packed_indices();
+            if packed {
+                self.drop_dead();
+            }
             if Self::bindless_wide() && self.abi_wide() && passes & DEAD != 0 {
                 self.local_heap_values();
             }
             self.reassociate_aligned_add_or();
-            self.coalesce_raw_loads(cfg.wide_shifted_loads);
+            if packed {
+                self.widen_regions_with(cfg.wide_shifted_loads, self.abi_wide() && Self::bindless_wide(), true);
+            } else {
+                self.coalesce_raw_loads(cfg.wide_shifted_loads);
+            }
         }
         if passes & LOADS != 0 {
             self.coalesce_raw_reads();
@@ -9296,8 +9306,12 @@ impl Module {
     }
 
     fn widen_regions(&mut self, aggressive_wide: bool, bindless: bool) -> bool {
+        self.widen_regions_with(aggressive_wide, bindless, false)
+    }
+
+    fn widen_regions_with(&mut self, aggressive_wide: bool, bindless: bool, contiguous: bool) -> bool {
         let wide = self.abi_wide();
-        let base_hole = if wide { 8 } else { 4 };
+        let base_hole = if contiguous { 0 } else if wide { 8 } else { 4 };
         let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
         let mut only_extract_uses = vec![true; self.insts.len()];
         for blk in &self.blocks {
@@ -9368,8 +9382,12 @@ impl Module {
             > = BTreeMap::new();
             for pos in 0..body_len {
                 let id = self.blocks[b].body[pos];
+                if contiguous && self.packed_fence(id) {
+                    region_id += 1;
+                    continue;
+                }
                 if self.class(&effects, id) == Effect::Writes {
-                    if !wide || self.may_change_buffers(id) {
+                    if contiguous || !wide || self.may_change_buffers(id) {
                         region_id += 1;
                     }
                     continue;

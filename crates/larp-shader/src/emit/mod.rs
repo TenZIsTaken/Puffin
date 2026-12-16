@@ -215,6 +215,21 @@ pub fn bounded_stride_loads() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_BOUNDED_STRIDE_LOADS").is_ok_and(|v| v.trim() == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PACKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Prove small mesh loop indices before lowering packed record reads.
+pub fn packed_records() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_PACKED.get() {
+        return enabled;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACKED_RECORDS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 

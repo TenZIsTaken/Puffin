@@ -193,26 +193,7 @@ fn profiled_graphics_pairs() {
     crate::with_translation_setting(&EARLY_DISABLED, true, check_graphics_pairs);
 }
 
-fn check_graphics_pairs() {
-    let combined = std::env::var_os("LARP_TEST_GRAPHICS_STACK").is_some();
-    if combined {
-        for key in [
-            "LARP_MESH_SCHEDULE",
-            "LARP_MESH_EARLY_COUNTS",
-            "LARP_MESH_FINAL_INDICES",
-            "LARP_DENSE_USER_DATA",
-        ] {
-            assert_eq!(std::env::var(key).as_deref(), Ok("1"), "{key}");
-        }
-        for key in ["LARP_INDEXED_SRVS", "LARP_TEST_GRAPHICS_MODE"] {
-            assert_eq!(std::env::var(key).as_deref(), Ok("adaptive"), "{key}");
-        }
-    }
-    let sdk = Validator::default_path().unwrap();
-    let mut check = Validator::load(Some(&sdk)).unwrap();
-    emit::set_host_nvidia(true);
-    emit::set_host_max_wave(32);
-    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+fn recordings(keys: &str) -> (Vec<(&str, &str)>, HashMap<String, Vec<u8>>) {
     let pairs: Vec<_> = keys
         .split(',')
         .map(|s| s.split_once('+').unwrap())
@@ -247,6 +228,65 @@ fn check_graphics_pairs() {
         }
     }
     assert_eq!(data.len(), wanted.len());
+    (pairs, data)
+}
+
+#[test]
+#[ignore = "selected trusted stage records and fresh private directory for SDK inspection"]
+fn archived_packed_records() {
+    let sdk = Validator::default_path().unwrap();
+    let mut check = Validator::load(Some(&sdk)).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (pairs, data) = recordings(&keys);
+    let output = std::env::var_os("LARP_TEST_PACKED_DIR").unwrap();
+    let dir = std::path::PathBuf::from(output);
+    assert!(dir.is_absolute());
+    std::fs::create_dir(&dir).unwrap();
+    let mut seen = HashSet::new();
+    for (first, _) in pairs {
+        if !seen.insert(first) {
+            continue;
+        }
+        let mut compiled = [false, true].map(|enabled| {
+            crate::with_translation_setting(&emit::TEST_PACKED, Some(enabled), || {
+                emit::translate(&data[first]).unwrap()
+            })
+        });
+        let [base, packed] = &mut compiled;
+        assert_eq!(metadata(base), metadata(packed));
+        if base.stage != HwStage::Ms {
+            assert!(base.dxil == packed.dxil);
+        }
+        for (tag, shader) in [("base", base), ("packed", packed)] {
+            verify(&mut check, shader);
+            std::fs::write(dir.join(format!("{first}.{tag}.dxil")), &shader.dxil).unwrap();
+        }
+    }
+}
+
+fn check_graphics_pairs() {
+    let combined = std::env::var_os("LARP_TEST_GRAPHICS_STACK").is_some();
+    if combined {
+        for key in [
+            "LARP_MESH_SCHEDULE",
+            "LARP_MESH_EARLY_COUNTS",
+            "LARP_MESH_FINAL_INDICES",
+            "LARP_DENSE_USER_DATA",
+        ] {
+            assert_eq!(std::env::var(key).as_deref(), Ok("1"), "{key}");
+        }
+        for key in ["LARP_INDEXED_SRVS", "LARP_TEST_GRAPHICS_MODE"] {
+            assert_eq!(std::env::var(key).as_deref(), Ok("adaptive"), "{key}");
+        }
+    }
+    let sdk = Validator::default_path().unwrap();
+    let mut check = Validator::load(Some(&sdk)).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (pairs, data) = recordings(&keys);
     for (first, pixel) in pairs {
         for masked in [false, true] {
             eprintln!("pair={first}+{pixel} masked={masked}");
