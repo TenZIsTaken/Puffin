@@ -220,6 +220,161 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Serialize actual D3D12 1.1 roots, including a table pointer and an
+    /// ALL-visible system SRV. This is a CPU serialization check only.
+    #[test]
+    fn actual_serializations_coalesce_only_exact_register_sets() {
+        use super::super::*;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 99,
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let make = |slots: [u8; 3], change: bool, reorder: bool| {
+            let mut params = vec![D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 8,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+            }];
+            let mut shared = vec![];
+            let mut views = vec![];
+            for &slot in &slots {
+                let at = params.len() as u32;
+                views.push((slot, at));
+                if slot == 252 {
+                    shared.push((slot, at));
+                }
+                params.push(if slot == 99 {
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: &range,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+                    }
+                } else {
+                    D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(slot),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: if slot == 252 || change {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                                } else {
+                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                                },
+                            },
+                        },
+                        ShaderVisibility: if slot == 252 {
+                            D3D12_SHADER_VISIBILITY_ALL
+                        } else {
+                            D3D12_SHADER_VISIBILITY_MESH
+                        },
+                    }
+                });
+            }
+            let mut builder = Builder::new();
+            if reorder {
+                builder.canonicalize(
+                    &mut params,
+                    1,
+                    &slots,
+                    true,
+                    &mut views,
+                    &mut [],
+                    &mut [],
+                    &mut shared,
+                );
+            }
+            let history = builder.finish(&params);
+            assert_eq!(root_param_dwords(&params), 13);
+            for (&slot, &(reg, at)) in slots.iter().zip(&views) {
+                assert_eq!(slot, reg);
+                let param = params[at as usize];
+                if slot == 99 {
+                    assert_eq!(
+                        param.ParameterType,
+                        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+                    );
+                    // SAFETY: matching table arm, range remains live.
+                    assert_eq!(
+                        unsafe { param.Anonymous.DescriptorTable.pDescriptorRanges },
+                        &range as *const _
+                    );
+                } else {
+                    assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_SRV);
+                    // SAFETY: matching descriptor arm.
+                    assert_eq!(
+                        unsafe { param.Anonymous.Descriptor.ShaderRegister },
+                        u32::from(slot)
+                    );
+                }
+                assert_eq!(
+                    history.volatile & (1 << at) != 0,
+                    slot == 252 || (slot != 99 && change)
+                );
+            }
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: root_flags(false, true, true, false, true),
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: all pointed-to storage remains alive until serialization returns.
+            unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }.unwrap();
+            let blob = blob.unwrap();
+            // SAFETY: the blob owns these readable bytes until after the copy.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+            }
+            .to_vec();
+            (bytes, history.class)
+        };
+        let original = make([3, 99, 252], false, false);
+        let mut identities = std::collections::HashSet::new();
+        for slots in [
+            [3, 99, 252],
+            [3, 252, 99],
+            [99, 3, 252],
+            [99, 252, 3],
+            [252, 3, 99],
+            [252, 99, 3],
+        ] {
+            let (bytes, class) = make(slots, false, true);
+            assert_eq!(bytes, original.0);
+            assert!(identities.insert(class));
+            assert_ne!(make(slots, true, true).0, original.0);
+            assert_ne!(
+                make(slots.map(|s| if s == 3 { 4 } else { s }), false, true).0,
+                original.0
+            );
+            assert_eq!(make(slots, false, false).0 == original.0, slots.is_sorted());
+        }
+    }
     #[test]
     fn equivalent_orders_share_ids_and_only_explicitly_volatile_views_can_persist() {
         use super::super::*;
