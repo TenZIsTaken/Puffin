@@ -1,0 +1,52 @@
+name: Windows dual build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/native-efficiency]
+    paths:
+      - '.github/workflows/windows-dual.yml'
+      - 'scripts/build-dual.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  dual:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Build the launcher and both Windows cores
+        run: .\scripts\build-dual.ps1
+      - name: Verify the portable download
+        run: |
+          $zip = 'dist\dual\puffin-win64-dual.zip'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+          if ((Get-Content dist\dual\SHA256SUMS.txt -Raw).Trim() -ne "$hash  puffin-win64-dual.zip") {
+            throw 'Dual package checksum mismatch.'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\dual"
+          foreach ($name in 'puffin.exe', 'puffin-optimized.exe') {
+            & "$env:RUNNER_TEMP\dual\$name" config
+            if ($LASTEXITCODE -ne 0) { throw "$name config failed." }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puffin-windows-dual
+          path: |
+            dist/dual/puffin-win64-dual.zip
+            dist/dual/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
