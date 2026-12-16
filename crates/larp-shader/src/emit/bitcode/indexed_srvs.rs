@@ -3,6 +3,8 @@
 //! Single tables move as a group. The original promotion records let
 //! the host resolve even sparse bundles without reconstructing registers.
 
+mod mesh_bind;
+
 use super::{Attr, Bin, Op, V};
 use crate::RootType;
 use crate::emit::{

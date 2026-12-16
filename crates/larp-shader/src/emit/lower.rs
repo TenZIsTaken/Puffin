@@ -454,7 +454,7 @@ fn root_overshoot(stage: HwStage, l: &Lowered) -> Option<u32> {
         &l.root_uavs,
         super::promoted_tables_of(
             l.promoted_table_srvs.len(),
-            l.promoted_bundle,
+            l.budget_bundle,
             l.promoted_samplers.len(),
             l.promoted_table_uavs.len(),
         ),
@@ -521,6 +521,8 @@ fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8
 pub(crate) struct Lowered {
     /// Pre-packing space used to choose resource promotions.
     promotion_user_dwords: u32,
+    // Retain the planned promotion budget across physical regrouping.
+    budget_bundle: u8,
     /// A split console wave synchronizes its two halves in a loop with per-lane exits.
     /// This belongs to this attempt only. A later form can eliminate the loop.
     pub loop_barriers: bool,
@@ -5062,18 +5064,26 @@ impl<'a> Lower<'a> {
             .map(|(&(slot, entry), &(t_reg, encoded_shape, _))| (t_reg, slot, entry, encoded_shape))
             .collect();
         promoted_table_srvs.sort_unstable_by_key(|&(t_reg, _, _, _)| t_reg);
-        let promoted_bundle = self.bundle_first.map_or(0, |first| {
+        let budget_bundle = self.bundle_first.map_or(0, |first| {
             promoted_table_srvs.iter().filter(|e| e.0 >= first).count().min(255) as u8
         });
+        let mut promoted_bundle = budget_bundle;
         if !promoted_table_srvs.is_empty() && dense_user_data() && indexed_srvs() != IndexMode::Off {
-            self.s.index_table_srvs(
-                &mut user_data,
-                &promoted_table_srvs,
-                promoted_bundle,
-                promotion_user_dwords,
-                user_zero_wanted(self.x.native.stage),
-                indexed_srvs() == IndexMode::Adaptive,
-            );
+            let adaptive = indexed_srvs() == IndexMode::Adaptive;
+            let dynamic = user_zero_wanted(self.x.native.stage);
+            if adaptive && self.x.native.stage == HwStage::Ms
+                && let Some(count) = self.s.loop_raw_tables(
+                    &user_data, &promoted_table_srvs, budget_bundle, promotion_user_dwords, dynamic,
+                )
+            {
+                promoted_bundle = count;
+                self.s.m.loop_raw_count = promoted_table_srvs.len() as u8;
+            } else {
+                self.s.index_table_srvs(
+                    &mut user_data, &promoted_table_srvs, promoted_bundle,
+                    promotion_user_dwords, dynamic, adaptive,
+                );
+            }
         }
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
@@ -5200,6 +5210,7 @@ impl<'a> Lower<'a> {
         };
         Ok(Lowered {
             promotion_user_dwords,
+            budget_bundle,
             loop_barriers,
             split_lds_atomics,
             wave_size,

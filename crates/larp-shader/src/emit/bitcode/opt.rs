@@ -9252,6 +9252,16 @@ impl Module {
         check(a, b) || check(b, a)
     }
 
+    /// Only a fixed SRV selected instead of a full adaptive projection
+    /// uses the same byte address model as its heap-indexed counterpart.
+    /// Check the surviving handle after SSA rewrites, never an old ID.
+    fn projected_raw_binding(&self, handle: V) -> bool {
+        self.loop_raw_count != 0
+            && matches!(self.singleton_binding(handle),
+                Some((reg, space, 0)) if reg < u64::from(self.loop_raw_count)
+                    && space == u64::from(crate::emit::PROMOTED_TABLE_SRV_SPACE))
+    }
+
     fn heap_address(&self, at: V) -> (Vec<V>, u32, bool, Option<V>, Option<u32>) {
         let clamp = self
             .op_of(at)
@@ -9431,7 +9441,8 @@ impl Module {
                     7 => 3,
                     _ => continue,
                 };
-                let heap = self.call_args(source, "dx.op.createHandleFromHeap").is_some();
+                let heap = self.call_args(source, "dx.op.createHandleFromHeap").is_some()
+                    || self.projected_raw_binding(*handle);
                 let address = if heap && bindless {
                     Some(self.heap_address(*index))
                 } else {
@@ -16667,6 +16678,23 @@ mod pr3145_tests {
                 [vec![first, if expected_pure { first } else { second }]]
             );
         }
+    }
+
+    #[test]
+    fn loop_raw_address_model_stays_with_the_original_uniform_range() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let a = s.table_srv_handle(0, (11, 0));
+        let b = s.table_srv_handle(2, (11, 0));
+        let c = s.table_srv_handle(3, (11, 0));
+        let other_space = s.user_data_handle();
+        let other_class = s.root_uav_handle(1);
+        assert!(!s.m.projected_raw_binding(a));
+        s.m.loop_raw_count = 3;
+        assert!(s.m.projected_raw_binding(a));
+        assert!(s.m.projected_raw_binding(b));
+        assert!(!s.m.projected_raw_binding(c));
+        assert!(!s.m.projected_raw_binding(other_space));
+        assert!(!s.m.projected_raw_binding(other_class));
     }
 
     #[test]

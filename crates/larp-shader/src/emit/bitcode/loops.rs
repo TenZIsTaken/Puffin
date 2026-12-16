@@ -185,6 +185,20 @@ struct Loop {
 
 /// Every loop of the graph (one per header, its back edges together),
 /// innermost first.
+/// Union of reachable natural loop bodies. A load in several enclosing
+/// loops counts as a single static site, never as a measured frequency.
+pub(super) fn cyclic_blocks(m: &Module) -> Vec<bool> {
+    let mut mask = vec![false; m.blocks.len()];
+    if !mask.is_empty() {
+        for l in loops(&Graph::of(m)) {
+            for (dest, inside) in mask.iter_mut().zip(l.body) {
+                *dest |= inside;
+            }
+        }
+    }
+    mask
+}
+
 fn loops(g: &Graph) -> Vec<Loop> {
     let n = g.succ.len();
     let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
