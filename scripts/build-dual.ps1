@@ -66,6 +66,12 @@ $package = @{
         'puffin_frame_warp', 'frame_warp_reach', 'rain_fix', 'perf_alerts',
         'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white'
     )
+    # The launcher sets these for Optimized Play and shader preparation.
+    # Require the same switch names in the engine that consumes them.
+    OptimizedProfile = @(
+        'LARP_PSO_LOOKAHEAD', 'LARP_PSO_BACKGROUND', 'LARP_PSO_RESIDENCY',
+        'LARP_LAZY_DRAWN_REPLAY', 'LARP_THIN_PACKED'
+    )
 }
 if (Test-Path -LiteralPath $package.OutputDir) { throw "Choose a new -OutputDir. '$OutputDir' already exists." }
 $packager = Join-Path $PSScriptRoot 'build-release.ps1'

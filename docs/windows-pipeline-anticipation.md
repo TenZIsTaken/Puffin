@@ -167,6 +167,17 @@ sizes or guarantees. The budgets include all proposed objects, even
 those absent from the stall log. Absence can mean a short first use or
 no use at all.
 
+## Windows Optimized pipeline preparation
+
+The dual launcher opts the Optimized Windows replay engine into this experiment. The original engine and cache stay separate. Keep the same cache root when changing packages. A new executable, driver or shader set may still need fresh driver work. Leave the existing lazy compilation choice unchanged when comparing builds.
+
+* A graphics pipeline created by the title during play and a draw being recorded before execution can both provide an exact state early. Only the title, a recorded command or an existing pipeline object can supply the work. A shader match alone cannot supply blend, depth, format or mask state.
+* A worker checks memory headroom outside the recording path. Admitted jobs run behind required work and ahead of ordinary preloads. The scheduler reserves worker capacity for demand and can decline predictions under pressure. A draw can take over queued work or wait for compilation already in progress. The launcher keeps the strict wait policy.
+* Cache saves record up to 4,096 ranked graphics states in `puffin-residency-v1.bin` beside the Optimized pipeline cache. On the next launch, only entries in real draw history qualify. At most 256 expensive or repeatedly used states get earlier placement in the drawn queue. A previously observed first use can also suggest up to two upcoming live states. The profile neither creates new shader combinations nor pins resources against memory limits. Missing or malformed profiles start with no learned priorities.
+* With lazy compilation enabled, selective replay includes drawn base states and recorded mask variants. Full startup preparation remains available. The launcher supplies `LARP_PSO_LOOKAHEAD`, `LARP_PSO_BACKGROUND`, `LARP_PSO_RESIDENCY`, `LARP_LAZY_DRAWN_REPLAY` and `LARP_THIN_PACKED` to Optimized. For isolated ablations, run the same core directly with the same environment, changing only the intended flag. Live prediction requires both lookahead and background scheduling.
+
+Read the **last** log entry containing `pipeline residency: cumulative first graphics uses` per process. Entries are cumulative. `observed` counts sampled successful first graphics demands, capped at 16,384. `omitted` reports missed samples due to contention or the cap. `ready` means already published on entry. `priority` and `priority_ready` describe the learned subset. `record`, `stream` and `history` identify accepted hints associated with first uses. `hinted_ready` counts first uses with a hint and a published state. The log cannot establish which of those would have been ready anyway. `waited_50ms` counts sampled first demands taking at least 50 ms. Multiple waits can overlap within one frame. Use frame logs for freeze duration and frequency. Enable `LARP_PSO_HINT_TRACE=1` only for a separate diagnostic capture.
+
 ## Next experiment
 
 First verify exact draw-history replay under strict waits on a matched

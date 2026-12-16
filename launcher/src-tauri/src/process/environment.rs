@@ -138,6 +138,18 @@ pub(super) const OPTIMIZED_ENV: &[(&str, &str)] = &[
     ("LARP_THIN_DIRECT", "1"),
 ];
 
+// Original inherits any user-supplied values for these names, including
+// early replay on an existing low-memory profile. Do not add them to the
+// common removal list. Play still reads Lazy Pipeline Compilation below.
+#[cfg(windows)]
+const OPTIMIZED_ONLY_ENV: &[&str] = &[
+    "LARP_PSO_LOOKAHEAD",
+    "LARP_PSO_BACKGROUND",
+    "LARP_PSO_RESIDENCY",
+    "LARP_LAZY_DRAWN_REPLAY",
+    "LARP_THIN_PACKED",
+];
+
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
 /// so a value from an earlier run or the launcher's own environment cannot leak into this one.
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
@@ -209,6 +221,16 @@ pub(super) fn build(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    #[cfg(windows)]
+    if config.launch.engine_build == config::EngineBuild::Optimized {
+        for &key in OPTIMIZED_ONLY_ENV {
+            if kind == Kind::Profile {
+                child.env_remove(key);
+            } else {
+                child.env(key, "1");
+            }
+        }
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }

@@ -92,7 +92,9 @@ try {
     $sharedMarkers = @(
         'puffin_frame_warp', 'frame_warp_reach', 'rain_fix', 'perf_alerts',
         'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
-        'dlss-latewarp', 'LARP_RAIN_FIX'
+        'dlss-latewarp', 'LARP_RAIN_FIX',
+        'LARP_PSO_LOOKAHEAD', 'LARP_PSO_BACKGROUND', 'LARP_PSO_RESIDENCY',
+        'LARP_LAZY_DRAWN_REPLAY', 'LARP_THIN_PACKED'
     )
     $optimized = $id.Replace('aaaaaaaaaaaa','bbbbbbbbbbbb') + 'PUFFIN-CPU:x86-64-v3;replay-tables LARP_FRAME_PROGRAM LARP_HEAP_SCATTER LARP_PRESENT_SOURCES LARP_THIN_WORK LARP_THIN_DIRECT' +
         ' LARP_FRAME_WARP_FG_FIELD ' + ($sharedMarkers -join ' ')

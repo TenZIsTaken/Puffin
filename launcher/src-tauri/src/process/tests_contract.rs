@@ -548,6 +548,67 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
 }
 
 #[test]
+fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
+    use config::EngineBuild::{Optimized, Original};
+
+    const FLAGS: [&str; 5] = [
+        "LARP_PSO_LOOKAHEAD",
+        "LARP_PSO_BACKGROUND",
+        "LARP_PSO_RESIDENCY",
+        "LARP_LAZY_DRAWN_REPLAY",
+        "LARP_THIN_PACKED",
+    ];
+    isolated(
+        |child, _| {
+            for key in FLAGS {
+                child.env(key.to_ascii_lowercase(), "0");
+            }
+            child.env("LARP_LAZY_PIPELINES", "stale");
+        },
+        |root| {
+            let config = fixture(root);
+            fs::write(root.join("puffin-optimized.exe"), b"optimized").unwrap();
+            for choice in [Original, Optimized, Original] {
+                for (kind, mode, translate, lazy) in [
+                    (Kind::Play, "full", false, false),
+                    (Kind::Play, "balanced", false, true),
+                    (Kind::Shaders, "full", false, false),
+                    (Kind::Shaders, "balanced", false, true),
+                    (Kind::Shaders, "fast", false, true),
+                    (Kind::Shaders, "full", true, false),
+                    (Kind::Shaders, "fast", true, true),
+                    (Kind::Profile, "full", false, false),
+                ] {
+                    let mut run = config.clone();
+                    run.launch.engine_build = choice;
+                    run.launch.prepare_mode = mode.into();
+                    run.launch.lazy_pipelines = lazy;
+                    let ctx = LaunchContext::new(&mut run, kind).unwrap();
+                    let cmd = planned(&ctx, &run, root, kind, translate).unwrap();
+                    // Distinguish inheritance from an explicit env_remove.
+                    let change = |key: &str| {
+                        cmd.get_envs()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                            .map(|(_, v)| v.map(|value| value.to_str().unwrap()))
+                    };
+                    let expected = match (choice, kind) {
+                        (Original, _) => None,
+                        (Optimized, Kind::Profile) => Some(None),
+                        (Optimized, _) => Some(Some("1")),
+                    };
+                    for key in FLAGS {
+                        assert_eq!(std::env::var(key).unwrap(), "0");
+                        assert_eq!(change(key), expected, "{choice:?} {kind:?} {mode} {key}");
+                    }
+                    let lazy_value = (kind == Kind::Play).then_some(if lazy { "1" } else { "0" });
+                    assert_eq!(change("LARP_LAZY_PIPELINES"), Some(lazy_value));
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn both_engines_inherit_user_reach_and_hud_brightness_overrides() {
     use config::EngineBuild::{Optimized, Original};
 

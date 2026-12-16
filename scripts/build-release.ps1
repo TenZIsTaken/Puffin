@@ -53,7 +53,7 @@ if ($Help) {
     return
 }
 if ($DualPackage -and ($AllowDirty -or $WithLinux -or -not $SkipInstaller -or -not $DualPackage.OutputDir -or
-    -not $DualPackage.OptimizedSettings)) {
+    -not $DualPackage.OptimizedSettings -or -not $DualPackage.OptimizedProfile)) {
     throw 'Use build-dual.ps1 for a clean, portable Windows dual package.'
 }
 
@@ -325,7 +325,7 @@ $programs = [ordered]@{
 if ($DualPackage) {
     $programs['puffin.exe'] = @{ File = $DualPackage.OriginalExe; Id = $DualPackage.OriginalId }
     # Check both sides of the isolated Latewarp directory and Rain Fix launch option.
-    $shared = $DualPackage.OptimizedSettings + @('dlss-latewarp', 'LARP_RAIN_FIX')
+    $shared = $DualPackage.OptimizedSettings + $DualPackage.OptimizedProfile + @('dlss-latewarp', 'LARP_RAIN_FIX')
     $programs['puffin-launcher.exe'].Markers = $shared + @('nvngx_latewarp.dll')
     $programs['puffin-optimized.exe'] = @{
         File = $exe
