@@ -69,6 +69,7 @@ pub(in crate::emit) mod twin_filter;
 pub(in crate::emit) mod mesh_early_counts;
 pub(in crate::emit) mod mesh_schedule;
 pub(in crate::emit) mod mesh_shared_prefix;
+pub(in crate::emit) mod record_address;
 pub(in crate::emit) mod repeat_fuse;
 pub(in crate::emit) mod select_raw;
 pub(in crate::emit) mod selector;
@@ -2354,6 +2355,7 @@ impl Module {
                 guarded_stride::run(self);
                 twin_filter::run(self);
                 record_reuse::run(self);
+                record_address::run(self);
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
