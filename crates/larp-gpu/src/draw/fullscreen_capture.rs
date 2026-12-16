@@ -2,6 +2,7 @@
 //! same-list image comparison. No standalone replay format accepts this.
 
 mod call;
+mod compact;
 mod twin;
 pub(crate) mod vertex;
 
@@ -162,12 +163,18 @@ fn table_indices(ud: &[u32; 12], capacity: u64) -> Option<[u32; ENTRIES.len()]> 
     Some(indices)
 }
 
+struct Lookup {
+    buffer: ID3D12Resource,
+    staged: Option<[u32; 3]>,
+    compact: Option<compact::Proof>,
+}
+
 fn lookup_words(
     state: &State,
     p: &HostPipeline,
     list: &HostList,
     out: &mut String,
-) -> Option<(ID3D12Resource, Option<[u32; 3]>)> {
+) -> Option<Lookup> {
     let stage = &p.stages[1];
     let args = &state.sent.args[0];
     writeln!(
@@ -198,6 +205,10 @@ fn lookup_words(
     if heap.samplers() || host.shifts_gpu()? != shifts {
         return None;
     }
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    if state.record_view_heap != host.heap.as_raw() as usize {
+        return None;
+    }
     let heap_key = std::ptr::from_ref(heap) as usize;
     let mut chunks = state
         .list_views
@@ -212,7 +223,8 @@ fn lookup_words(
     }
     // SAFETY: the list owns this upload chunk. State::place made the
     // corresponding raw SRV at byte zero across its entire width.
-    let indices = table_indices(ud, unsafe { chunk.GetDesc() }.Width)?;
+    let capacity = unsafe { chunk.GetDesc() }.Width;
+    let indices = table_indices(ud, capacity)?;
     let staged = twin::staged_words(state, list.id(), heap_key, chunk_key, ud[9]);
     writeln!(out, "table_indices={indices:?}\nshift_buffer_bound=true").ok()?;
     // Validate each guest handle against the currently bound heap. A
@@ -233,19 +245,37 @@ fn lookup_words(
         })();
         writeln!(out, "recording_view[{i}]={observed:?}").ok()?;
     }
+    let buffer = readback(TABLE_BYTES as u64)?;
+    list.keep(&buffer);
+    list.keep(&chunk);
+    // SAFETY: COPY_DEST is the readback heap's only state. These list
+    // words are read from the same upload or GPU upload chunk as the
+    // pixel shader, after the submission's fills. All regions fit.
+    unsafe {
+        for (i, index) in indices.into_iter().enumerate() {
+            list.list
+                .CopyBufferRegion(&buffer, i as u64 * 4, &chunk, u64::from(index) * 4, 4);
+        }
+    }
+    let compact = p.grade.as_ref()
+        .filter(|t| t.variant == crate::pipeline::host::grade::Variant::Compact && staged.is_some())
+        .and_then(|_| compact::observe(state, list.id(), heap_key, chunk_key, [ud[8], ud[9]], capacity))
+        .and_then(|packet| packet.stage(list, host.shifts_buffer()?));
+    Some(Lookup { buffer, staged, compact })
+}
+
+fn readback(bytes: u64) -> Option<ID3D12Resource> {
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
     };
     let desc = D3D12_RESOURCE_DESC {
         Flags: D3D12_RESOURCE_FLAG_NONE,
-        ..crate::poolheap::buffer_desc(TABLE_BYTES as u64)
+        ..crate::poolheap::buffer_desc(bytes)
     };
     let mut buffer: Option<ID3D12Resource> = None;
     let device = &crate::host::host()?.device;
-    // SAFETY: COPY_DEST is the readback heap's only state. These list
-    // words are read from the same upload or GPU upload chunk as the
-    // pixel shader, after the submission's fills. All regions fit.
+    // SAFETY: a private buffer with the sole state valid for readback.
     unsafe {
         device
             .CreateCommittedResource(
@@ -259,13 +289,7 @@ fn lookup_words(
             .ok()?;
         let buffer = buffer?;
         crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &properties, &buffer);
-        list.keep(&buffer);
-        list.keep(&chunk);
-        for (i, index) in indices.into_iter().enumerate() {
-            list.list
-                .CopyBufferRegion(&buffer, i as u64 * 4, &chunk, u64::from(index) * 4, 4);
-        }
-        Some((buffer, staged))
+        Some(buffer)
     }
 }
 
@@ -541,12 +565,14 @@ fn record(
     // last_use is the logical state. Native barriers queued by the title
     // must execute before our copies, even if the twin later declines.
     list.note_gpu_work();
-    let words = lookup_words(state, p, list, &mut report);
+    let mut words = lookup_words(state, p, list, &mut report);
     let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
     let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
-        let images = match &words {
-            Some((_, Some(staged))) => twin::record(state, p, list, &target.texture, shape, *staged, draw),
-            Some((_, None)) => Err("ambiguous staged constant placement"),
+        let images = match &mut words {
+            Some(Lookup { staged: Some(staged), compact, .. }) => {
+                twin::record(state, p, list, &target.texture, shape, *staged, compact.take(), draw)
+            }
+            Some(_) => Err("ambiguous staged constant placement"),
             None => Err("unresolved GPU table"),
         };
         match images {
@@ -569,7 +595,7 @@ fn record(
         texture: target.texture.clone(),
         shape,
         before,
-        words: words.map(|v| v.0),
+        words: words.map(|v| v.buffer),
         twin,
     })
 }

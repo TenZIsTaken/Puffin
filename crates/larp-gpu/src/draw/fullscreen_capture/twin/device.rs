@@ -18,6 +18,12 @@ fn bytecode(data: &[u8]) -> D3D12_SHADER_BYTECODE {
 #[ignore = "single offscreen device check, no timing"]
 fn hardware_grade_twin_restores_original() {
     let h = host::offline_host().expect("hardware device");
+    for variant in [grade::Variant::Constants, grade::Variant::Compact] {
+        exercise(h, variant);
+    }
+}
+
+fn exercise(h: &host::Host, variant: grade::Variant) {
     let d = &h.device;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let c = D3D12_ROOT_CONSTANTS {
@@ -47,9 +53,15 @@ fn hardware_grade_twin_restores_original() {
     )
     .unwrap();
     let alt = host::compile(
-        "cbuffer C:register(b0){uint4 v;} cbuffer R:register(b128,space1){uint red;}
+        if variant == grade::Variant::Compact {
+            "cbuffer D:register(b131,space1){uint4 indices[6];} cbuffer R:register(b128,space1){uint red;}
+            cbuffer G:register(b129,space1){uint green;} cbuffer B:register(b130,space1){uint blue;}
+            float4 main():SV_Target0 { return float4(red,green,blue,indices[5].z)/255; }"
+        } else {
+            "cbuffer C:register(b0){uint4 v;} cbuffer R:register(b128,space1){uint red;}
         cbuffer G:register(b129,space1){uint green;} cbuffer B:register(b130,space1){uint blue;}
-        float4 main():SV_Target0 { return float4(red,green,blue,v.w)/255; }",
+        float4 main():SV_Target0 { return float4(red,green,blue,v.w)/255; }"
+        },
         s!("main"),
         s!("ps_5_1"),
     )
@@ -87,6 +99,7 @@ fn hardware_grade_twin_restores_original() {
             Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: c },
         }],
         &alt,
+        variant,
     );
     let texture = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -116,6 +129,9 @@ fn hardware_grade_twin_restores_original() {
         map.write_bytes(0, 1024);
         for (i, value) in [31u32, 63, 95, 191].into_iter().enumerate() {
             map.add(i * 256).cast::<u32>().write(value);
+        }
+        for (i, shift) in [4u32, 8, 12].into_iter().enumerate() {
+            map.cast::<u32>().add(4 + i).write(shift);
         }
         d.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES {
@@ -157,13 +173,23 @@ fn hardware_grade_twin_restores_original() {
     let draw = Draw::Direct([3, 1, 0, 0]);
     targets.draw(&list, &real, draw);
     let mut results = vec![copy(&list, &targets.texture, shape).unwrap()];
-    for red in [base, base + 768] {
+    let mut checked = Vec::new();
+    let compact = variant == grade::Variant::Compact;
+    for (red, alpha) in [(base, 127), (base + 768, 127), (base, 79)]
+        .into_iter().take(if compact { 3 } else { 2 })
+    {
+        let mut extra = vec![red, base + 256, base + 512];
+        if compact {
+            let proof = compact::Packet::test_slots(alpha).stage(&list, &upload).unwrap();
+            extra.push(proof.gpu);
+            checked.push(proof);
+        }
         apply(
             l,
             &twin.root,
             &twin.pso,
             &stable,
-            &[red, base + 256, base + 512],
+            &extra,
         );
         targets.draw(&list, &real, draw);
         apply(l, &root, &pso, &stable, &[]);
@@ -176,18 +202,25 @@ fn hardware_grade_twin_restores_original() {
     list.close();
     h.execute(&[&list]);
     list.release();
-    // SAFETY: synchronous completion precedes reading all five images.
+    // SAFETY: synchronous completion precedes reading all images and CBVs.
     unsafe { d.GetDeviceRemovedReason().unwrap() };
+    for proof in checked {
+        let mut data = String::new();
+        proof.save(&mut data).unwrap();
+        assert!(data.contains("raw_shift_slots=[4, 5, 6]"));
+        assert!(data.contains("raw_shift_bytes=[4, 8, 12]"));
+    }
+    let clear = results.len() - 2;
     for (i, image) in results.into_iter().enumerate() {
         let mut data = Vec::new();
         image.write(&mut data).unwrap();
         assert_eq!(data.len(), 19 * 13 * 4);
         for (n, pixel) in data.chunks_exact(4).enumerate() {
             let inside = (2..17).contains(&(n % 19)) && (1..12).contains(&(n / 19));
-            let color = if !inside || i == 3 {
+            let color = if !inside || i == clear {
                 [255; 4]
             } else {
-                [if i == 2 { 191 } else { 31 }, 63, 95, 127]
+                [if i == 2 { 191 } else { 31 }, 63, 95, if i == 3 { 79 } else { 127 }]
             };
             assert_eq!(pixel, color, "image={i} pixel={n}");
         }

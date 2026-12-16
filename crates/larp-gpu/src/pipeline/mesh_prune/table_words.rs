@@ -52,13 +52,33 @@ pub(crate) fn publish<'a>(
     {
         return false;
     }
+    gather::<MAX_WORDS>(entries, made, target, mirrors, &mut values[first..first + entries.len()])
+}
+
+/// Gather complete words after the lists converge. Each caller supplies
+/// its own previously validated output layout. The root limit above must
+/// not constrain a separate, privately allocated CBV.
+pub(crate) fn gather<'a, const LIMIT: usize>(
+    entries: &[(u8, u32)],
+    made: &[(u8, u32)],
+    target: usize,
+    mirrors: impl IntoIterator<Item = Mirror<'a>>,
+    values: &mut [u32],
+) -> bool {
+    if target == 0
+        || !(1..=LIMIT).contains(&entries.len())
+        || values.len() != entries.len()
+        || !(1..=MAX_TABLES).contains(&made.len())
+    {
+        return false;
+    }
     for (i, &key) in entries.iter().enumerate() {
         if key.1 >= LIST_MOST as u32 || entries[..i].contains(&key) {
             return false;
         }
     }
 
-    let mut pending = [0u32; MAX_WORDS];
+    let mut pending = [0u32; LIMIT];
     let mut resolved = 0;
     let mut mirrors = mirrors.into_iter();
     for (i, &(slot, encoded)) in made.iter().enumerate() {
@@ -107,7 +127,7 @@ pub(crate) fn publish<'a>(
     if mirrors.next().is_some() || resolved != entries.len() {
         return false;
     }
-    values[first..first + resolved].copy_from_slice(&pending[..resolved]);
+    values.copy_from_slice(&pending[..resolved]);
     true
 }
 

@@ -13,6 +13,8 @@ import fullscreen_reference as ref
 
 ORIGINAL = "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e"
 TRIAL = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54"
+COMPACT = "47335340d789ac73c661cb9f74d795c3ef240898e17ae43d08ab65ce803fd2b1"
+PACKED_FIELDS = {"twin_indices", "twin_gpu_indices", "raw_shift_slots", "raw_shift_bytes"}
 
 
 def dwords(value, count):
@@ -152,7 +154,7 @@ def tables(fields):
 
 def twin(fields, hashes, verified):
     """Only classify a trial with an exact same-list control and proven CBV offsets."""
-    if not verified or fields["pixel_blake3"] != ORIGINAL or fields["twin_blake3"] != TRIAL:
+    if not verified or fields["pixel_blake3"] != ORIGINAL or fields["twin_blake3"] not in (TRIAL, COMPACT):
         raise ValueError("unverified twin or program identity")
     if "twin_unavailable" in fields or fields["shift_buffer_bound"] != "true":
         raise ValueError("incomplete comparison")
@@ -165,6 +167,19 @@ def twin(fields, hashes, verified):
     observed = dwords(fields["table_words"], 26)
     if expected != observed[:3]:
         raise ValueError("GPU used different CBV locations")
+    packed = fields["twin_blake3"] == COMPACT
+    if packed:
+        if fields.get("submission_receipt") != "launcher" or not PACKED_FIELDS.issubset(fields):
+            raise ValueError("incomplete fourth CBV evidence")
+        indices = observed[3:] + [0]
+        if any(dwords(fields[k], 24) != indices for k in ("twin_indices", "twin_gpu_indices")):
+            raise ValueError("packed indices differ from original GPU table")
+        slots = [min(word, 2_097_151) for word in indices[:3]]
+        shifts = dwords(fields["raw_shift_bytes"], 3)
+        if dwords(fields["raw_shift_slots"], 3) != slots or any(n not in (0, 4, 8, 12) for n in shifts):
+            raise ValueError("unexpected raw shift coverage")
+    elif PACKED_FIELDS.intersection(fields):
+        raise ValueError("unexpected fourth CBV evidence")
     for i, needed in enumerate((1360, 80, 64)):
         view = re.fullmatch(r"Some\(\(\d+, \d+, \d+, Constant\((\d+), (\d+)\)\)\)",
                             fields[f"recording_view[{i}]"])
@@ -178,8 +193,11 @@ def twin(fields, hashes, verified):
         raise ValueError("original draw did not change target")
     if hashes["repeat"] != hashes["after"]:
         raise ValueError("original repeat diverged from title draw")
-    return dict(exact=hashes["trial"] == hashes["after"], direct_cbvs=direct,
-                scope="one draw on one command list")
+    result = dict(exact=hashes["trial"] == hashes["after"], direct_cbvs=direct,
+                  scope="one draw on one command list")
+    if packed:
+        result.update(packed_indices=23, raw_shift_bytes=shifts, shader_blake3=COMPACT)
+    return result
 
 
 def recording(directory, fields, digest):
@@ -219,7 +237,7 @@ def inspect(directory):
         receipt = recording(directory, fields, blake3.blake3(data).hexdigest())
     hashes = {}
     names = ["before", "after"]
-    paired = any(k in fields for k in ("twin_blake3", "twin_expected", "trial_blake3", "repeat_blake3"))
+    paired = any(k in fields for k in ("twin_blake3", "twin_expected", "trial_blake3", "repeat_blake3", *PACKED_FIELDS))
     if paired:
         names += ["repeat", "trial"]
     for name in names:

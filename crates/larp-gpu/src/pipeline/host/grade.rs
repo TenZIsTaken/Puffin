@@ -7,8 +7,40 @@ use crate::draw::fullscreen_capture::vertex;
 pub(crate) const ORIGINAL: &str =
     "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e";
 pub(crate) const TRIAL: &str = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54";
+pub(crate) const COMPACT: &str = "47335340d789ac73c661cb9f74d795c3ef240898e17ae43d08ab65ce803fd2b1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Variant {
+    Constants,
+    Compact,
+}
+
+impl Variant {
+    pub(crate) fn digest(self) -> &'static str {
+        match self {
+            Self::Constants => TRIAL,
+            Self::Compact => COMPACT,
+        }
+    }
+
+    fn identify(len: usize, digest: &str) -> Option<Self> {
+        match (len, digest) {
+            (15928, TRIAL) => Some(Self::Constants),
+            (15116, COMPACT) if cfg!(all(windows, not(feature = "diagnostics"))) => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn count(self) -> u32 {
+        match self {
+            Self::Constants => 3,
+            Self::Compact => 4,
+        }
+    }
+}
 
 pub(crate) struct Twin {
+    pub(crate) variant: Variant,
     pub(crate) vertex: Option<vertex::Contract>,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
@@ -24,8 +56,8 @@ pub(crate) enum Parameter {
     Srv,
 }
 
-fn program() -> Option<&'static [u8]> {
-    static CODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+fn program() -> Option<(&'static [u8], Variant)> {
+    static CODE: OnceLock<Option<(Vec<u8>, Variant)>> = OnceLock::new();
     CODE.get_or_init(|| {
         if !crate::draw::fullscreen_capture::twin_requested() {
             return None;
@@ -42,7 +74,8 @@ fn program() -> Option<&'static [u8]> {
                 .take(15929)
                 .read_to_end(&mut data)
                 .ok()?;
-            (data.len() == 15928 && blake3::hash(&data).to_hex().as_str() == TRIAL).then_some(data)
+            let variant = Variant::identify(data.len(), blake3::hash(&data).to_hex().as_str())?;
+            Some((data, variant))
         };
         let data = read();
         if data.is_none() {
@@ -50,7 +83,8 @@ fn program() -> Option<&'static [u8]> {
         }
         data
     })
-    .as_deref()
+    .as_ref()
+    .map(|(code, variant)| (code.as_slice(), *variant))
 }
 
 fn eligible(desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> bool {
@@ -73,8 +107,8 @@ fn eligible(desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> bool {
         && desc.StreamOutput.NumStrides == 0
 }
 
-fn layout(params: &[D3D12_ROOT_PARAMETER1]) -> Option<Vec<Parameter>> {
-    if root_param_dwords(params).checked_add(6)? > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+fn layout(params: &[D3D12_ROOT_PARAMETER1], variant: Variant) -> Option<Vec<Parameter>> {
+    if root_param_dwords(params).checked_add(2 * variant.count())? > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
         return None;
     }
     params
@@ -117,7 +151,7 @@ pub(super) fn build(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> Option<Box<Twin>> {
-    let code = program()?;
+    let (code, variant) = program()?;
     let [vs, ps] = stages else { return None };
     if vs.shader.hash != "7affbd5bbaa830f3"
         || ps.shader.hash != "7c649c422f6208e4"
@@ -153,7 +187,7 @@ pub(super) fn build(
     {
         return None;
     }
-    let mut twin = make(device, desc, params, samplers, flags, code)?;
+    let mut twin = make(device, desc, params, samplers, flags, code, variant)?;
     // SAFETY: same live shader and input layout passed synchronously to
     // CreateGraphicsPipelineState above. No pointer escapes the contract.
     twin.vertex = unsafe { vertex::Contract::from_pso(desc) };
@@ -167,10 +201,11 @@ fn make(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
     code: &[u8],
+    variant: Variant,
 ) -> Option<Box<Twin>> {
-    let parameters = layout(params)?;
+    let parameters = layout(params, variant)?;
     let mut extended = params.to_vec();
-    for reg in 128..131 {
+    for reg in 128..128 + variant.count() {
         extended.push(D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -207,6 +242,7 @@ fn make(
     .map_err(|e| tracing::warn!(%e, "fullscreen twin PSO refused"))
     .ok()?;
     Some(Box::new(Twin {
+        variant,
         vertex: None,
         root,
         pso,
@@ -221,6 +257,7 @@ pub(crate) fn test_variant(
     desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     params: &[D3D12_ROOT_PARAMETER1],
     code: &[u8],
+    variant: Variant,
 ) -> Box<Twin> {
     assert!(eligible(desc));
     make(
@@ -230,6 +267,7 @@ pub(crate) fn test_variant(
         &[],
         D3D12_ROOT_SIGNATURE_FLAG_NONE,
         code,
+        variant,
     )
     .unwrap()
 }
@@ -280,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn twin_reserves_six_dwords_and_rejects_unordered_access() {
+    fn twin_reserves_all_cbvs_and_rejects_unordered_access() {
         let param = |words| D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -291,13 +329,21 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(layout(&[param(58)]).is_some());
-        assert!(layout(&[param(59)]).is_none());
+        assert!(layout(&[param(58)], Variant::Constants).is_some());
+        assert!(layout(&[param(59)], Variant::Constants).is_none());
+        assert!(layout(&[param(56)], Variant::Compact).is_some());
+        assert!(layout(&[param(57)], Variant::Compact).is_none());
+        assert_eq!(Variant::identify(15928, TRIAL), Some(Variant::Constants));
+        assert_eq!(Variant::identify(15928, COMPACT), None);
+        assert_eq!(Variant::identify(15116, TRIAL), None);
+        assert_eq!(Variant::identify(15116, &COMPACT[..60]), None);
+        #[cfg(all(windows, not(feature = "diagnostics")))]
+        assert_eq!(Variant::identify(15116, COMPACT), Some(Variant::Compact));
         assert!(
             layout(&[D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
                 ..Default::default()
-            }])
+            }], Variant::Constants)
             .is_none()
         );
     }

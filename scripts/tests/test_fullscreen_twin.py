@@ -49,6 +49,32 @@ class TwinChecks(unittest.TestCase):
         report = inventory.twin(self.fields, {**self.hashes, "trial": "2"}, True)
         self.assertFalse(report["exact"])
 
+    def test_compact_requires_all_gpu_words_and_precise_shift_indices(self):
+        words = self.words[:3] + [7, 1_000_011, 0xffffffff, *range(20)]
+        indices = words[3:] + [0]
+        compact = dict(self.fields, twin_blake3=inventory.COMPACT, submission_receipt="launcher",
+                       table_words=json.dumps(words), twin_indices=json.dumps(indices),
+                       twin_gpu_indices=json.dumps(indices), raw_shift_slots="[7,1000011,2097151]",
+                       raw_shift_bytes="[4,8,12]")
+        result = inventory.twin(compact, self.hashes, True)
+        self.assertEqual(result["packed_indices"], 23)
+        self.assertEqual(result["raw_shift_bytes"], [4, 8, 12])
+        for field in ("twin_indices", "twin_gpu_indices"):
+            for i in range(24):
+                changed = indices.copy()
+                changed[i] ^= 1
+                with self.subTest(field=field, lane=i), self.assertRaises(ValueError):
+                    inventory.twin({**compact, field: json.dumps(changed)}, self.hashes, True)
+        for key, bad in (
+            ("twin_blake3", inventory.TRIAL), ("raw_shift_slots", "[7,999999,999999]"),
+            ("submission_receipt", "none"), ("raw_shift_bytes", "[4,8,16]"), ("raw_shift_bytes", "[0,8]"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                inventory.twin({**compact, key: bad}, self.hashes, True)
+        for key in inventory.PACKED_FIELDS:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                inventory.twin({k: v for k, v in compact.items() if k != key}, self.hashes, True)
+
     def test_inventory_requires_final_recording_receipt_after_first_fence(self):
         try:
             from blake3 import blake3

@@ -19,14 +19,29 @@ pub(super) fn staged_words(
     chunk: usize,
     base: u32,
 ) -> Option<[u32; 3]> {
+    let (_, words) = placed(state, list, heap, chunk, 1, base, None)?;
+    Some([*words.get(42)?, words[41], words[40]])
+}
+
+/// Optional live stamp is mandatory for the packed descriptor indices.
+/// Preserve the older three-CBV trial's independent admission check.
+pub(super) fn placed(
+    state: &State,
+    list: u64,
+    heap: usize,
+    chunk: usize,
+    slot: u8,
+    base: u32,
+    live: Option<u64>,
+) -> Option<(u64, &[u32])> {
     use super::super::{At, PERSISTENT_FAST, Source};
     let scratch = state.scratch.tables.as_deref()?;
-    let mut found = scratch.starts.iter().filter(|p| p.slot == 1);
+    let mut found = scratch.starts.iter().filter(|p| p.slot == slot);
     let p = found.next()?;
     if found.next().is_some()
         || p.chunk != chunk
         || chunk == 0
-        || p.len < 43
+        || p.len == 0
         || p.offset.checked_mul(8)? != u64::from(base)
     {
         return None;
@@ -42,6 +57,7 @@ pub(super) fn staged_words(
                 At::Persistent(i) => state.persistent.get(&i)?.as_ref(),
             };
             if !built.made
+                || live.is_some_and(|serial| (built.part, built.live) != (state.part, serial))
                 || built.list != list
                 || built.heap != heap
                 || built.chunk != chunk
@@ -53,10 +69,12 @@ pub(super) fn staged_words(
             &built.words[..]
         }
     };
-    Some([words[42], words[41], words[40]])
+    Some((p.offset, words))
 }
 
 pub(super) struct Images {
+    variant: grade::Variant,
+    packed: Option<compact::Proof>,
     heap_start: u64,
     expected: [u32; 3],
     aligned: [bool; 3],
@@ -306,6 +324,7 @@ pub(super) fn record(
     real: &ID3D12Resource,
     shape: Shape,
     staged: [u32; 3],
+    packet: Option<compact::Proof>,
     draw: Draw,
 ) -> Result<Images, &'static str> {
     let twin = p.grade.as_deref().ok_or("pipeline")?;
@@ -320,7 +339,15 @@ pub(super) fn record(
         return Err("changed constant records");
     }
     let targets = Pair::allocate(real, state.target_views[0].desc(), twin).ok_or("target copy")?;
-    let mut extra = [0; 3];
+    let mut extra = [0; 4];
+    let packed = match twin.variant {
+        grade::Variant::Constants => None,
+        grade::Variant::Compact => {
+            let packet = packet.ok_or("missing authoritative slot lists")?;
+            extra[3] = packet.gpu;
+            Some(packet)
+        }
+    };
     let mut aligned = [false; 3];
     for (i, c) in cbvs.iter().enumerate() {
         // Aligned CBVs are direct references into the single retained fed
@@ -346,11 +373,13 @@ pub(super) fn record(
     // control first so a failed control copy cannot leave the twin bound.
     targets.draw(list, real, draw);
     let repeat = copy(list, &targets.texture, shape).ok_or("repeat readback")?;
-    apply(&list.list, &twin.root, &twin.pso, &stable, &extra);
+    apply(&list.list, &twin.root, &twin.pso, &stable, &extra[..twin.variant.count() as usize]);
     targets.draw(list, real, draw);
     apply(&list.list, &p.root, &p.pso, &stable, &[]);
     let trial = copy(list, &targets.texture, shape).ok_or("trial readback")?;
     Ok(Images {
+        variant: twin.variant,
+        packed,
         heap_start: cbvs[0].shadow.span().0,
         expected: cbvs.map(|c| c.word),
         aligned,
@@ -367,9 +396,12 @@ impl Images {
             self.heap_start,
             self.expected,
             self.aligned,
-            grade::TRIAL
+            self.variant.digest()
         )
         .map_err(io::Error::other)?;
+        if let Some(packet) = self.packed {
+            packet.save(report)?;
+        }
         for (name, image) in [("repeat", self.repeat), ("trial", self.trial)] {
             let file = std::fs::File::create_new(dir.join(format!("{name}.bin")))?;
             let digest = image.write(file)?;
