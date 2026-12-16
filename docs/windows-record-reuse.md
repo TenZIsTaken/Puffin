@@ -38,7 +38,7 @@ The [cooperative mask traversal](../scripts/native/mask_walk/README.md) measures
 
 ## Device check, 16 December
 
-The [synthetic control and reduction](../crates/larp-shader/src/emit/bitcode/opt/record_reuse_gpu.rs) passed the SDK validator. Both used 32-thread groups, 136-byte and 512-byte records, remap inputs and two consumers of an ordered matrix product. The independent CPU calculation uses exactly representable inputs and covers all 16 pairs of address biases, zero or short views, bypasses, mixed branch choices and an isolated final lane. An explicit test invocation selects the reduction directly. Use separate processes for the two tests.
+The [synthetic control and reduction](../crates/larp-shader/src/emit/bitcode/opt/record_reuse_gpu_tests.rs) passed the SDK validator. Both used 32-thread groups, 136-byte and 512-byte records, remap inputs and two consumers of an ordered matrix product. The independent CPU calculation uses exactly representable inputs and covers all 16 pairs of address biases, zero or short views, bypasses, mixed branch choices and an isolated final lane. An explicit test invocation selects the reduction directly. Use separate processes for the two tests.
 
 ~~~powershell
 $env:LARP_SHADER_OPT = '512'

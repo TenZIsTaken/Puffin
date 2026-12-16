@@ -7,7 +7,7 @@ use super::{Bin, Effect, FxHashMap, Key, Module, Op, Tree, V};
 use std::sync::OnceLock;
 
 #[cfg(all(test, windows, feature = "host"))]
-#[path = "record_reuse_gpu.rs"]
+#[path = "record_reuse_gpu_tests.rs"]
 mod gpu;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

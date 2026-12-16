@@ -1,4 +1,4 @@
-//! Synthetic, post-optimization loop with two sibling matrix consumers.
+//! Synthetic post-optimization loop with two sibling matrix consumers.
 //! Run either ignored test in a fresh process with LARP_SHADER_OPT=512
 //! (fast FP, no subsequent generic optimizer). Only readback uses D3D12.
 //! The wave gets a synthetic mask word, not a texture or title data.
