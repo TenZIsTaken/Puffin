@@ -889,19 +889,17 @@ fn try_trim_owner<T, B>(owner: &Mutex<T>, take: impl FnOnce(&mut T) -> Vec<B>) -
 
 /// Releases idle upload arenas of the feed, its shards and the coalescer.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    // Every shard has its own 16 MiB arenas. On Apple silicon these
-    // compete with render targets for RAM. Keep one warm spare per owner.
+    // Ordinary shards keep their own 16 MiB arenas. On Apple silicon
+    // these compete with render targets for RAM. Keep one warm spare per owner.
     let macos = larp_core::host::on_macos();
     let trim = |staging: &mut Staging| {
         if macos { staging.trim_with_limit(finished, now, 1) } else { staging.trim(finished, now) }
     };
     let mut released = try_trim_owner(&FEED, |f| trim(&mut f.staging));
     for shard in shards() {
-        released += try_trim_owner(shard, |s| {
-            s.staging.expire_shard_current(finished, now);
-            trim(&mut s.staging)
-        });
+        released += try_trim_owner(shard, |s| trim(s.staging.expire(finished, now)));
     }
+    released += crate::staging::shard::trim(finished, now);
     released += try_trim_owner(&SUBMIT_COALESCE, |sc| trim(&mut sc.staging));
     if released != 0 {
         tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
@@ -1333,7 +1331,7 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 const SHARDS_MADE: usize = 8;
 
 struct Shard {
-    staging: Staging,
+    staging: crate::staging::shard::ShardStaging,
     queued: Vec<Queued>,
     /// Small announcements (`<= SMALL_MAX`) snapshotted into cached RAM under
     /// this shard's uncontended lock, then coalesced across all shards at
@@ -1804,7 +1802,9 @@ fn shards() -> &'static [Mutex<Shard>] {
         (0..n)
             .map(|_| {
                 Mutex::new(Shard {
-                    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+                    staging: crate::staging::shard::ShardStaging::new(
+                        "upload memory of the fed graphics heap", uploads_made,
+                    ),
                     queued: Vec::new(),
                     pending_small: Vec::new(),
                     scratch: Vec::new(),
@@ -1901,7 +1901,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let coalesce = coalesce_on();
-    let mut made: Option<Made> = None;
+    let mut made = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
     while i < pieces.len() {
@@ -3578,8 +3578,10 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn line(frames: f64) {
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let (mut large, mut spill) = (0u64, 0u64);
+    let mut regions = crate::staging::shard::Totals::default();
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+        regions.collect(&mut s.staging);
         if let Some([a, b]) = &mut s.bypass {
             large += std::mem::take(a);
             spill += std::mem::take(b);
@@ -3591,6 +3593,7 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    regions.report(frames);
     // These are announcement totals, before coalescing and last-writer
     // resolution. The copy queue has a separate actual-transfer report.
     #[cfg(feature = "replay")]

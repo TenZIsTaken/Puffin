@@ -23,10 +23,17 @@
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
+//!
+//! With LARP_STAGING_REGIONS=1, the eight heap producers can also lease
+//! disjoint regions of a shared upload buffer. The ordinary Staging below
+//! remains their fallback and the only path for the other owners.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
+
+mod regions;
+pub(crate) mod shard;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
