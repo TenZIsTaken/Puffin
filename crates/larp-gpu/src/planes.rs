@@ -27,6 +27,11 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod retained;
+
+type Binding = (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE);
+
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
@@ -68,8 +73,8 @@ float4 texel(Corner c) : SV_Target {
 }
 "#;
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
+/// The ordinary heap wraps after this many plane writes. The optional
+/// guarded present uses a different heap for its recording-held views.
 const VIEWS: u32 = 64;
 
 const DESPECKLE: &str = include_str!("planes/despeckle.hlsl");
@@ -322,6 +327,40 @@ pub(crate) fn record(
     true
 }
 
+/// The host presenter's HUD path. A queued plain recording carrying
+/// source owners can use only its own leases. All other recordings keep
+/// the ordinary pass and the other presenters continue to use `record`.
+pub(crate) fn record_present(
+    host: &crate::host::Host,
+    copy: &crate::host::HostList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if let Some(result) = copy.with_present_views(plane, |views| views.reserve(&host.device)) {
+        let bound = result.and_then(|binding| {
+            let pass = pass(&host.device).ok_or("plane pass")?;
+            let pipeline = pass.pipeline(&host.device, format, Mode::Blend).ok_or("plane pipeline")?;
+            Ok((pass, pipeline, binding))
+        });
+        let (pass, pipeline, binding) = match bound {
+            Ok(ready) => ready,
+            Err(reason) => {
+                tracing::warn!(reason, "present lease refused");
+                return false;
+            }
+        };
+        draw_bound(pass, &pipeline, host, &copy.list, back, size, plane, viewed, true, binding);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("present lease held through recording retirement"));
+        return true;
+    }
+    record(host, &copy.list, back, size, format, plane, viewed, true)
+}
+
 fn draw(
     pass: &Pass,
     pipeline: &ID3D12PipelineState,
@@ -334,6 +373,23 @@ fn draw(
     blend: bool,
 ) {
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    draw_bound(pass, pipeline, host, list, back, size, plane, viewed, blend, (pass.views.clone(), cpu, gpu));
+}
+
+fn draw_bound(
+    pass: &Pass,
+    pipeline: &ID3D12PipelineState,
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    (heap, cpu, gpu): Binding,
+) {
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -342,15 +398,13 @@ fn draw(
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    // SAFETY: an open list, a matched pair of handles in the supplied
+    // heap, live resources, and process- or recording-owned descriptors.
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(&[Some(heap)]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);

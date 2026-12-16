@@ -23,12 +23,13 @@ struct Plane<T> {
 pub(super) struct Planes<T> {
     dest: usize,
     planes: Vec<Plane<T>>,
+    views: crate::planes::retained::Views,
     refused: bool,
 }
 
 impl<T> Planes<T> {
     fn new(dest: usize) -> Self {
-        Self { dest, planes: Vec::new(), refused: false }
+        Self { dest, planes: Vec::new(), views: Default::default(), refused: false }
     }
 
     // Physical identities are compared only, never used to recover an
@@ -112,6 +113,30 @@ pub(super) fn declare(runs: &[&HostList], touch: &mut Touch) {
                 REFUSED.call_once(|| tracing::warn!("present source owner proof refused"));
             }
         }
+    }
+}
+
+impl HostList {
+    // Only the exact queued recording carrying the plane owners can lease
+    // descriptors. A failed proof cannot fall through to the shared ring.
+    pub(crate) fn with_present_views<T>(
+        &self,
+        plane: &ID3D12Resource,
+        reserve: impl FnOnce(&mut crate::planes::retained::Views) -> Result<T, &'static str>,
+    ) -> Option<Result<T, &'static str>> {
+        if !enabled() {
+            return None;
+        }
+        let mut deferred = self.deferred();
+        let record = deferred.held.iter_mut()
+            .find_map(|item| item.downcast_mut::<Planes<HostTexture>>())?;
+        let bound = plane.as_raw() as usize;
+        if record.refused || !record.planes.iter()
+            .any(|p| p.physical == bound && physical(&p.owner) == bound)
+        {
+            return Some(Err("unproven presentation plane"));
+        }
+        Some(reserve(&mut record.views))
     }
 }
 
