@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 
 mod filter;
+pub(in crate::mips) mod cold_page;
 pub(super) use filter::changed;
 
 const INTERVAL: u64 = 60;

@@ -188,10 +188,38 @@ constexpr bool sparse_checks() {
 }
 static_assert(sparse_checks());
 
+// A watch starts at an exact cold-only census. A new placement ends
+// attribution immediately, even if that placement subsequently fails.
+// Emptying onto the spare list is distinct from disowning an entire page.
+struct Watches {
+    enum Event { Begin, Reused, Spared, Disposed };
+    UINT64 totals[8] = {};
+
+    constexpr bool record(bool& pending, Event event, UINT64 bytes) noexcept {
+        if (pending == (event == Begin)) return false;
+        pending = event == Begin;
+        ++totals[2 * event];
+        totals[2 * event + 1] += bytes;
+        return true;
+    }
+};
+static_assert([] {
+    Watches w{};
+    bool a = false, b = false, c = false;
+    return !w.record(a, Watches::Disposed, 1) &&
+           w.record(a, Watches::Begin, 8) && !w.record(a, Watches::Begin, 8) &&
+           w.record(b, Watches::Begin, 16) && w.record(c, Watches::Begin, 32) &&
+           w.record(b, Watches::Reused, 16) && !w.record(b, Watches::Disposed, 16) &&
+           w.record(a, Watches::Spared, 8) && w.record(c, Watches::Disposed, 32) &&
+           !a && !b && !c && w.totals[0] == 3 && w.totals[1] == 56 &&
+           w.totals[3] == 16 && w.totals[5] == 8 && w.totals[7] == 32;
+}());
+
 struct Page {
     Slots slots;
     ID3D12Heap* heap = nullptr;
     UINT32 serial = 0;
+    bool watched = false;
     Page() = default;
     Page(const Page&) = delete;
     Page& operator=(const Page&) = delete;
@@ -231,6 +259,7 @@ struct Page {
 // acquired with Heaps::lock held.
 struct Arena {
     bool active = false;
+    Watches watches;
     std::mutex growth_lock;
     Page* pages[max_pages] = {};
     Page* spare = nullptr;
@@ -252,6 +281,7 @@ struct Arena {
                 continue;
             at = p->slots.reserve(static_cast<UINT>(size / unit));
             if (at == absent) continue;
+            if (p->watched) watches.record(p->watched, Watches::Reused, p->bytes());
             if (spare == p) spare = nullptr;
             live += size;
             return p;
@@ -277,6 +307,7 @@ struct Arena {
         live -= size;
         if (p->slots.used) return nullptr;
         if (!spare) {
+            if (p->watched) watches.record(p->watched, Watches::Spared, p->bytes());
             spare = p;
             return nullptr;
         }
@@ -285,6 +316,7 @@ struct Arena {
             while (++i < count) pages[i - 1] = pages[i];
             pages[--count] = nullptr;
             capacity -= p->bytes();
+            if (p->watched) watches.record(p->watched, Watches::Disposed, p->bytes());
             return p;
         }
         return nullptr;

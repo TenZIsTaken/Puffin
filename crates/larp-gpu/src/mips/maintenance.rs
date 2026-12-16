@@ -6,6 +6,8 @@
 use super::*;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod eligibility;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) use eligibility::cold_page;
 mod index;
 pub(super) use index::Sources;
 
@@ -121,7 +123,10 @@ pub(super) fn submit(frame: u64) {
                 prepare(Caller::Worker);
                 // Survey after the normal worker pass, never on submission.
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                eligibility::observe(frame);
+                {
+                    eligibility::observe(frame);
+                    cold_page::maintain(frame);
+                }
             })
         });
         if let Some(worker) = worker {

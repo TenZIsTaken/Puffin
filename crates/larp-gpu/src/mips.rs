@@ -887,6 +887,10 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if let (Some(history), Some(name), Some(_)) = (&mut store.cold_pages, name, &shape) {
+                history.request(name, &r.key, new.0 < new.1);
+            }
             let h = shape.as_deref().and_then(Hosted::for_handle);
             // Pre-create the D3D12 host texture on `larp-mips-textures` immediately
             // while dstorage reads + detiles (5-20 ms head start) so Host::mips_send
@@ -2463,12 +2467,30 @@ fn complete(
     } else {
         None
     };
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let rebuildable = if whole && maintenance::cold_page::enabled() {
+        c.name.map(|name| {
+            name.first == c.first
+                && maintenance::cold_page::proven(store, r, name, c.new, &shape, &hosted, &ops)
+        })
+    } else {
+        None
+    };
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
         _ => None,
     };
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if let (Some(name), Some(proven)) = (indexed, rebuildable) {
+        if let Some(entry) = store.by_name.get_mut(&name) {
+            entry.rebuildable = proven;
+        }
+        if let Some(history) = &mut store.cold_pages {
+            history.indexed(name, &r.key);
+        }
+    }
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
         if indexed.is_some() && let Some(proof) = suffix {
@@ -2540,6 +2562,9 @@ struct Stored {
     /// The handles that show it and the open changes that took it; none:
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
+    /// Complete ordinary suffix with a proven source for each level.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    rebuildable: bool,
     since: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
@@ -2553,6 +2578,9 @@ struct Store {
     sources: maintenance::Sources,
     /// Optional weak references to redundant copies, never store users.
     suffixes: Option<Box<weak_suffix::Tracker>>,
+    /// Exact names only, without resource references. Worker-initialized.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    cold_pages: Option<Box<maintenance::cold_page::History>>,
     by_name: HashMap<Name, Stored>,
     insertions: u64,
     /// The kept side, least recently kept first: by when, the name.
@@ -2618,7 +2646,11 @@ impl Store {
         if let Some(suffixes) = &mut self.suffixes {
             suffixes.superseded(name);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored {
+            hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            rebuildable: false,
+        });
         self.insertions = self.insertions.wrapping_add(1);
         true
     }

@@ -80,7 +80,7 @@ fn ordered_tail(r: &Record, mut name: Name, id: u64) -> bool {
 
 // Restrict the proof to one non-MSAA color plane, a single slice and
 // unambiguous mip numbering. No leading padding levels on either texture.
-fn image(shape: &Shape, d: &D3D12_RESOURCE_DESC, first: u32) -> bool {
+pub(super) fn image(shape: &Shape, d: &D3D12_RESOURCE_DESC, first: u32) -> bool {
     let layout = shape.layout();
     let desc = &layout.desc;
     desc.dimension == larp_formats::texture::Dimension::Tex2d
@@ -399,6 +399,8 @@ pub(super) fn restore(store: &mut Store, name: Name, key: &[u32; 14], drop_only:
             users: 1,
             since: 0,
             bytes: 0,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            rebuildable: false,
             hashes: None,
         },
     );

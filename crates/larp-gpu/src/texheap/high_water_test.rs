@@ -200,6 +200,51 @@ impl Fixture {
     }
 }
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+#[test]
+#[ignore = "isolated WARP, two private 64 MiB heaps, no command queue"]
+fn cold_page_watch_requires_final_release_without_an_intervening_claim() {
+    assert!(std::env::args_os().any(|a| a == "--exact"));
+    assert!(std::env::var_os("LARP_TEST_WATER_ADAPTER").is_none());
+    let f = Fixture::new();
+    // SAFETY: one isolated allocator remains live throughout the test.
+    let snapshot = || unsafe { survey::snapshot_raw(f.heaps).unwrap() };
+    let counts = || unsafe { survey::outcomes_raw(f.heaps).unwrap() };
+    let watch = |state: &survey::Census| {
+        let p = state.pages.iter().find(|p| p.used > 0).unwrap();
+        // SAFETY: state belongs to f and only metadata is compared.
+        unsafe { survey::watch_raw(f.heaps, state, p) }
+    };
+    let full: Vec<_> = (0..4).map(|_| f.place(16, true, false)).collect();
+    let last = f.place(16, true, false);
+    f.census(2, 128, 80);
+    assert!(!watch(&snapshot()), "no spare");
+    drop(full);
+    assert!(watch(&snapshot()));
+    let live = f.place(16, true, false);
+    assert_ne!(f.location(&live).0, f.location(&last).0);
+    drop(last); // The old spare was consumed. This page must stay.
+    const PAGE: u64 = 64 * MIB;
+    assert_eq!(counts(), [1, PAGE, 0, 0, 1, PAGE, 0, 0]);
+    let old = snapshot();
+    drop(f.place(16, true, false));
+    assert!(!watch(&old), "same sizes but a changed revision");
+    assert!(watch(&snapshot()));
+    let next = f.place(16, true, false);
+    assert_eq!(f.location(&live).0, f.location(&next).0);
+    drop(next);
+    assert_eq!(counts(), [2, 2 * PAGE, 1, PAGE, 1, PAGE, 0, 0]);
+    assert!(watch(&snapshot()));
+    assert!(!watch(&snapshot()), "already pending");
+    let lease = live.clone();
+    drop(live);
+    f.census(2, 128, 16);
+    assert_eq!(counts(), [3, 3 * PAGE, 1, PAGE, 1, PAGE, 0, 0]);
+    drop(lease);
+    f.census(1, 64, 0);
+    assert_eq!(counts(), [3, 3 * PAGE, 1, PAGE, 1, PAGE, 1, PAGE]);
+}
+
 #[test]
 #[ignore = "isolated D3D12, real 1 GiB high-water crossing and private trace"]
 fn high_water_tracks_reservations_until_the_last_com_reference() {

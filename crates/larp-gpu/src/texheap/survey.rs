@@ -27,6 +27,15 @@ unsafe extern "C" {
         revision: *mut u64,
         count: *mut u32,
     ) -> u32;
+    fn larp_d3d12ma_water_watch(
+        heaps: *mut c_void,
+        revision: u64,
+        serial: u32,
+        identity: u64,
+        units: u32,
+        used: u32,
+        totals: *mut u64,
+    ) -> u32;
 }
 
 pub(crate) struct Page {
@@ -198,6 +207,53 @@ pub(crate) fn unchanged(snapshot: &Census) -> bool {
         larp_d3d12ma_water_survey(raw, std::ptr::null_mut(), 0, &mut revision, &mut count)
     };
     ok == 1 && revision == snapshot.revision && count as usize == snapshot.pages.len()
+}
+
+/// Linearize a verified, cold-only removal. Caller still holds the
+/// exclusive store lock and all original owners. A claim after this
+/// point cancels attribution, without changing placement policy.
+pub(crate) fn watch(snapshot: &Census, page: &Page) -> bool {
+    let Some(raw) = active() else { return false };
+    // SAFETY: active is process-lifetime.
+    unsafe { watch_raw(raw, snapshot, page) }
+}
+
+/// # Safety
+/// The allocator responsible for this census must remain live.
+pub(super) unsafe fn watch_raw(raw: *mut c_void, snapshot: &Census, page: &Page) -> bool {
+    if !snapshot.spare || page.used == 0 || !snapshot.pages.iter().any(|p| std::ptr::eq(p, page)) {
+        return false;
+    }
+    // SAFETY: caller owns the allocator. The allocator only compares
+    // identity as a number, and a nonzero serial takes no output buffer.
+    unsafe {
+        larp_d3d12ma_water_watch(
+            raw,
+            snapshot.revision,
+            page.serial,
+            page.identity,
+            u32::from(page.units),
+            u32::from(page.used),
+            std::ptr::null_mut(),
+        ) == 1
+    }
+}
+
+/// Pairs of cumulative (pages, capacity) for accepted, claimed again,
+/// retained empty and disposed. Pending COM retirement is the residual.
+pub(crate) fn outcomes() -> Option<[u64; 8]> {
+    let raw = active()?;
+    // SAFETY: active is process-lifetime.
+    unsafe { outcomes_raw(raw) }
+}
+
+/// # Safety
+/// The allocator must remain live until the read completes.
+pub(super) unsafe fn outcomes_raw(raw: *mut c_void) -> Option<[u64; 8]> {
+    let mut totals = [0u64; 8];
+    // SAFETY: serial zero requests eight UINT64s from a live allocator.
+    let ok = unsafe { larp_d3d12ma_water_watch(raw, 0, 0, 0, 0, 0, totals.as_mut_ptr()) };
+    (ok == 1).then_some(totals)
 }
 
 #[cfg(test)]

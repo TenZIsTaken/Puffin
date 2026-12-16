@@ -262,7 +262,7 @@ struct Piece final : IUnknown {
         heap = p->heap;
         first = static_cast<UINT16>(at);
         size = bytes;
-        ++heaps->revision[water::pool];
+        if (heaps->revision[water::pool] != UINT64_MAX) ++heaps->revision[water::pool];
         trace_id = attempt.id;
         attempt.claimed(water::tag | p->serial, first * water::unit);
     }
@@ -309,7 +309,7 @@ struct Piece final : IUnknown {
                     std::lock_guard<std::mutex> g(heaps->lock);
                     if (trace_id) heaps->trace(5, trace_id, 0, 0);
                     gone = heaps->water_pages.release(page, first, size);
-                    ++heaps->revision[water::pool];
+                    if (heaps->revision[water::pool] != UINT64_MAX) ++heaps->revision[water::pool];
                     if (trace_id && gone) heaps->trace(11, gone->serial, gone->bytes(), water::unit);
                 }
                 delete gone;
@@ -717,6 +717,37 @@ extern "C" UINT32 larp_d3d12ma_water_survey(
         *revision = heaps->revision[water::pool];
         *count = arena.count;
         return S_OK;
+    });
+    return result == S_OK ? 1u : 0u;
+}
+
+// Cold-only retirement. Rust owns MIPS exclusively at admission. This
+// single try_lock is the final closure check, never a wait for a producer.
+// No callbacks, allocation, device calls or releases under this lock.
+// Serial 0 reads counters only, outside MIPS. Never reserve or move a slot.
+extern "C" UINT32 larp_d3d12ma_water_watch(
+    Heaps* heaps, UINT64 revision, UINT32 serial, UINT64 identity,
+    UINT32 units, UINT32 used, UINT64* totals) noexcept {
+    const HRESULT result = guarded([&]() -> HRESULT {
+        if (!heaps || !heaps->water_pages.active) return E_FAIL;
+        std::unique_lock<std::mutex> lock(heaps->lock, std::try_to_lock);
+        if (!lock.owns_lock()) return S_FALSE;
+        auto& arena = heaps->water_pages;
+        if (!serial && totals) {
+            std::memcpy(totals, arena.watches.totals, sizeof(arena.watches.totals));
+            return S_OK;
+        }
+        if (!serial || totals || !used || !units || used > units || !identity ||
+            !arena.spare || arena.spare->slots.used || revision == UINT64_MAX ||
+            revision != heaps->revision[water::pool]) return S_FALSE;
+        for (UINT i = 0; i < arena.count; ++i) {
+            auto* p = arena.pages[i];
+            if (p->serial == serial && reinterpret_cast<UINT64>(p->heap) == identity &&
+                p->slots.units == units && p->slots.used == used &&
+                arena.watches.record(p->watched, water::Watches::Begin, p->bytes()))
+                return S_OK;
+        }
+        return S_FALSE;
     });
     return result == S_OK ? 1u : 0u;
 }
