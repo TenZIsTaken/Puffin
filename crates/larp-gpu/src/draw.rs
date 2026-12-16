@@ -7324,6 +7324,8 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            #[cfg(feature = "replay")]
+            fullscreen_capture::mesh(self);
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
@@ -10280,7 +10282,9 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             #[cfg(feature = "replay")]
-            let probe = fullscreen_capture::begin(self, list, [count, instances, from, first_instance]);
+            let probe = fullscreen_capture::begin(
+                self, list, fullscreen_capture::Draw::Direct([count, instances, from, first_instance]),
+            );
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -10475,6 +10479,12 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            #[cfg(feature = "replay")]
+            let probe = fullscreen_capture::begin(
+                self, list, fullscreen_capture::Draw::Indexed {
+                    count: indices, instances, first, base, first_instance,
+                },
+            );
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -10493,6 +10503,10 @@ impl State {
             #[cfg(feature = "replay")]
             if !expand_rects {
                 packets::drawn(self, list, &[indices, instances, first, base as u32, first_instance]);
+            }
+            #[cfg(feature = "replay")]
+            if let Some(probe) = probe {
+                probe.finish(list);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -10768,6 +10782,10 @@ impl State {
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
+        }
+        #[cfg(feature = "replay")]
+        if exec_kind != DISPATCH {
+            fullscreen_capture::indirect(self, kind);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {

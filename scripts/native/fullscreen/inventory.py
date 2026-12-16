@@ -1,4 +1,4 @@
-"""Inspect one private FS_PROBE_1 capture. Never emits shader inputs or a replay pack."""
+"""Inspect a private grading inventory. Never emit shader inputs or a replay pack."""
 
 import argparse
 from collections import Counter
@@ -22,9 +22,42 @@ def dwords(value, count):
     return [ref.u32(v) for v in words]
 
 
+def invocation(fields):
+    """Recheck the IA range evidence. This cannot establish actual index values."""
+    def number(name):
+        value = fields.get(name, "")
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})", value):
+            raise ValueError("invalid " + name)
+        return ref.u32(int(value))
+
+    capacity = number("vertex_capacity")
+    kind = fields.get("draw_kind")
+    if fields.get("topology") != "Some(4)" or capacity < 3:
+        raise ValueError("expected triangle list and sufficient vertices")
+    if kind not in ("direct", "indexed"):
+        raise ValueError("unsupported draw class")
+    args = dwords(fields.get("draw", ""), 4 if kind == "direct" else 5)
+    if args[:2] != [3, 1] or json.dumps(args) != fields["draw"]:
+        raise ValueError("expected exactly one triangle")
+    end = args[2] + args[0]
+    if kind == "direct":
+        if "index_format" in fields or "index_bytes" in fields or end > capacity:
+            raise ValueError("inconsistent direct vertex range")
+    else:
+        width = {57: 2, 42: 4}.get(number("index_format"))
+        length = number("index_bytes")
+        if not width or length % width or end * width > length:
+            raise ValueError("invalid index range")
+        # No readback of the current indices. The entire unsigned domain
+        # must fit after the nonnegative signed vertex offset.
+        if args[3] >= 2**31 or args[3] + 2**(width * 8) > capacity:
+            raise ValueError("unproven indexed vertex range")
+    return dict(kind=kind, args=args, vertex_capacity=capacity)
+
+
 def parse(data):
     lines = data.splitlines()
-    if not lines or lines[0] != "FS_PROBE_1":
+    if not lines or lines[0] not in ("FS_PROBE_1", "FS_PROBE_2"):
         raise ValueError("unknown probe format")
     fields = {}
     for line in lines[1:]:
@@ -34,10 +67,18 @@ def parse(data):
         fields[name] = value
     for key, expected in (
         ("complete", "false"), ("replay_allowed", "false"), ("vertex", "7affbd5bbaa830f3"),
-        ("pixel", "7c649c422f6208e4"), ("draw", "[3, 1, 0, 0]"),
+        ("pixel", "7c649c422f6208e4"),
     ):
         if fields[key] != expected:
             raise ValueError("unexpected draw or unsupported eligibility claim")
+    if lines[0] == "FS_PROBE_1":
+        if (fields.get("draw") != "[3, 1, 0, 0]" or
+                {"draw_kind", "vertex_capacity", "index_format", "index_bytes"}.intersection(fields)):
+            raise ValueError("invalid legacy draw")
+    else:
+        invocation(fields)
+        if fields.get("pixel_blake3") != ORIGINAL:
+            raise ValueError("unexpected grading shader digest")
     if not re.fullmatch(r"104f3b4fe5710bbb[0-9a-f]{48}", fields["pixel_blake3"]):
         raise ValueError("unrecognized original replacement")
     return fields
@@ -162,6 +203,8 @@ def inspect(directory):
                 presents_at_record=int(fields["presents_at_record"]), size=[width, height], format=fmt,
                 image_sha256=hashes, capture_digests_verified=bool(blake3),
                 target_changed=hashes["before"] != hashes["after"], tables=tables(fields))
+    if "draw_kind" in fields:
+        result["draw"] = invocation(fields)
     if paired:
         result["twin"] = twin(fields, hashes, bool(blake3))
     elif "twin_unavailable" in fields:

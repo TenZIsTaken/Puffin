@@ -131,6 +131,11 @@ enum Value<'a> {
 }
 
 fn snapshot<'a>(params: &[Parameter], args: &'a RootArgs) -> Option<Vec<Value<'a>>> {
+    if args.generation == 0 || args.params.iter().skip(params.len())
+        .any(|had| had.kind != 0 && had.generation == args.generation)
+    {
+        return None;
+    }
     params
         .iter()
         .enumerate()
@@ -264,7 +269,7 @@ impl Pair {
         }
     }
 
-    fn draw(&self, list: &HostList, real: &ID3D12Resource) {
+    fn draw(&self, list: &HostList, real: &ID3D12Resource, draw: Draw) {
         let [src, src_back] = barriers::around(
             real,
             [0; 6],
@@ -281,12 +286,13 @@ impl Pair {
         // SAFETY: equal shape and format. Both resources live through retirement.
         unsafe { list.list.CopyResource(&self.texture, real) };
         barriers::record_textures(&list.list, &[src_back, dst_back]);
-        // SAFETY: same non-indexed draw and state as the original, with
-        // a private RTV. The title's real view is restored before any exit.
+        // SAFETY: the original physical IA views remain bound on this list.
+        // The exact arguments were checked against the retained views. Neither
+        // the private RTV nor the root/PSO switch changes vertex or index state.
         unsafe {
             list.list
                 .OMSetRenderTargets(1, Some(&self.private), false, None);
-            list.list.DrawInstanced(3, 1, 0, 0);
+            draw.issue(&list.list);
             list.list
                 .OMSetRenderTargets(1, Some(&self.original), false, None);
         }
@@ -300,6 +306,7 @@ pub(super) fn record(
     real: &ID3D12Resource,
     shape: Shape,
     staged: [u32; 3],
+    draw: Draw,
 ) -> Result<Images, &'static str> {
     let twin = p.grade.as_deref().ok_or("pipeline")?;
     if state.host_topology != Some(4) || list.compute {
@@ -335,10 +342,10 @@ pub(super) fn record(
     list.keep(real);
     // No fallible exit while the title's PSO or root differs. Record the
     // control first so a failed control copy cannot leave the twin bound.
-    targets.draw(list, real);
+    targets.draw(list, real, draw);
     let repeat = copy(list, &targets.texture, shape).ok_or("repeat readback")?;
     apply(&list.list, &twin.root, &twin.pso, &stable, &extra);
-    targets.draw(list, real);
+    targets.draw(list, real, draw);
     apply(&list.list, &p.root, &p.pso, &stable, &[]);
     let trial = copy(list, &targets.texture, shape).ok_or("trial readback")?;
     Ok(Images {
@@ -452,6 +459,7 @@ mod tests {
             ]
         ));
         assert!(snapshot(&[Parameter::Srv], &args).is_none());
+        assert!(snapshot(&expected[..3], &args).is_none());
         let mut wrong = expected;
         wrong[3] = Parameter::Constants(3);
         assert!(snapshot(&wrong, &args).is_none());

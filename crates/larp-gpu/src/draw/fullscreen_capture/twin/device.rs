@@ -154,7 +154,8 @@ fn hardware_grade_twin_restores_original() {
     }
     list.note_gpu_work();
     apply(l, &root, &pso, &stable, &[]);
-    targets.draw(&list, &real);
+    let draw = Draw::Direct([3, 1, 0, 0]);
+    targets.draw(&list, &real, draw);
     let mut results = vec![copy(&list, &targets.texture, shape).unwrap()];
     for red in [base, base + 768] {
         apply(
@@ -164,7 +165,7 @@ fn hardware_grade_twin_restores_original() {
             &stable,
             &[red, base + 256, base + 512],
         );
-        targets.draw(&list, &real);
+        targets.draw(&list, &real, draw);
         apply(l, &root, &pso, &stable, &[]);
         results.push(copy(&list, &targets.texture, shape).unwrap());
     }

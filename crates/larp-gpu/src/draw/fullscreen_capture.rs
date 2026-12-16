@@ -1,12 +1,15 @@
 //! Private inventory of the original fullscreen draw, with an optional
 //! same-list image comparison. No standalone replay format accepts this.
 
+mod call;
 mod twin;
+
+pub(super) use call::Draw;
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,14 +54,55 @@ struct Request {
     path: PathBuf,
     after: crate::frame::capture::Start,
     claimed: AtomicBool,
+    notices: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Site {
+    Draw(Draw),
+    Mesh,
+    Indirect(u32),
+}
+
+impl Site {
+    fn class(self) -> u32 {
+        match self {
+            Self::Draw(Draw::Direct(_)) => 0,
+            Self::Draw(Draw::Indexed { .. }) => 1,
+            Self::Mesh => 2,
+            Self::Indirect(0) => 3,
+            Self::Indirect(1) => 4,
+            Self::Indirect(10) => 5,
+            Self::Indirect(_) => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Active,
+    NoPipeline,
+    OtherVertex,
+    Waiting,
+    Unsupported,
+}
+
+impl Request {
+    // One sample per reason and physical command class, including racing
+    // recorders. Unrelated draws need no atomic read-modify-write after it.
+    fn first(&self, site: Site, notice: Notice) -> bool {
+        let bit = 1u64 << (8 * notice as u32 + site.class());
+        self.notices.load(Relaxed) & bit == 0 && self.notices.fetch_or(bit, Relaxed) & bit == 0
+    }
+}
+
+#[inline]
 fn request() -> Option<&'static Request> {
     static REQUEST: OnceLock<Option<Request>> = OnceLock::new();
     REQUEST
         .get_or_init(|| {
             let path = PathBuf::from(std::env::var_os("LARP_FULLSCREEN_CAPTURE")?);
-            if crate::host::on_wine() {
+            if !cfg!(windows) || crate::host::on_wine() {
                 tracing::warn!("fullscreen inventory requires the Windows D3D12 path");
                 return None;
             }
@@ -81,10 +125,16 @@ fn request() -> Option<&'static Request> {
                     }
                 },
             };
+            tracing::info!(
+                ?after,
+                twin = std::env::var_os("LARP_FULLSCREEN_TWIN").is_some(),
+                "fullscreen inventory armed"
+            );
             Some(Request {
                 path,
                 after,
                 claimed: AtomicBool::new(false),
+                notices: AtomicU64::new(0),
             })
         })
         .as_ref()
@@ -296,30 +346,88 @@ pub(super) struct Pending {
     twin: Option<twin::Images>,
 }
 
+// Leave only the cached option and claim check on the disabled replay path.
 #[inline]
-pub(super) fn begin(state: &State, list: &HostList, draw: [u32; 4]) -> Option<Box<Pending>> {
-    if draw != [3, 1, 0, 0] {
-        return None;
-    }
+fn candidate(state: &State, site: Site) -> Option<(&'static Request, &HostPipeline, u64)> {
     let request = request()?;
-    let presented = crate::queue::presented();
-    if request.claimed.load(Relaxed) || presented < request.after.first(0)? {
+    if request.claimed.load(Relaxed) {
         return None;
     }
-    let p = crate::pipeline::peek_host_pipeline(state.pipeline as This)?;
-    let [vs, ps] = p.stages.as_slice() else {
+    let (p, presented) = inspect(request, state, site)?;
+    Some((request, p, presented))
+}
+
+// Observe all physical graphics command classes. Never guess GPU indirect
+// arguments or translate a mesh dispatch into an ordinary triangle.
+fn inspect<'a>(request: &Request, state: &'a State, site: Site) -> Option<(&'a HostPipeline, u64)> {
+    let presented = crate::queue::presented();
+    let starts = request.after.first(0);
+    let active = starts.is_some_and(|start| presented >= start);
+    if active && request.first(site, Notice::Active) {
+        tracing::info!(presented, ?starts, class = site.class(), "fullscreen inventory scanning graphics class");
+    }
+    let Some(p) = crate::pipeline::peek_host_pipeline(state.pipeline as This) else {
+        if active && request.first(site, Notice::NoPipeline) {
+            tracing::warn!(presented, ?site, "fullscreen inventory skipped unavailable prepared pipeline");
+        }
         return None;
     };
-    if p.compute
-        || p.mesh
-        || vs.shader.hash != "7affbd5bbaa830f3"
-        || ps.shader.hash != "7c649c422f6208e4"
-        || request.claimed.swap(true, Relaxed)
-    {
+    if !p.stages.iter().any(|s| s.shader.hash == "7c649c422f6208e4") {
         return None;
     }
+    if !active {
+        if request.first(site, Notice::Waiting) {
+            tracing::info!(presented, ?starts, ?site, "fullscreen inventory saw grading pixel before capture window");
+        }
+        return None;
+    }
+    if p.compute || p.mesh || !matches!(p.stages.as_slice(), [vs, ps]
+        if vs.shader.stage == "vertex" && vs.shader.hash == "7affbd5bbaa830f3"
+        && ps.shader.stage == "pixel" && ps.shader.hash == "7c649c422f6208e4")
+    {
+        if request.first(site, Notice::OtherVertex) {
+            tracing::warn!(presented, ?site, mesh = p.mesh, stages = p.stages.len(),
+                "fullscreen inventory skipped grading pixel without the exact vertex pair");
+        }
+        return None;
+    }
+    let reason = match site {
+        Site::Mesh => Some("mesh dispatch"),
+        Site::Indirect(_) => Some("indirect arguments not proven"),
+        Site::Draw(draw) if !draw.triangle() => Some("expected one three-element instance"),
+        Site::Draw(_) if p.rects != crate::pipeline::host::RectMode::None
+            || state.topology != 4 || state.host_topology != Some(4) => Some("non-triangle-list or expansion"),
+        Site::Draw(_) => None,
+    };
+    if let Some(reason) = reason {
+        if request.first(site, Notice::Unsupported) {
+            tracing::warn!(presented, ?site, reason, topology = state.topology, host = ?state.host_topology,
+                "fullscreen inventory skipped unsupported grading command");
+        }
+        return None;
+    }
+    Some((p, presented))
+}
+
+#[inline]
+pub(super) fn mesh(state: &State) {
+    let _ = candidate(state, Site::Mesh);
+}
+
+#[inline]
+pub(super) fn indirect(state: &State, kind: u32) {
+    let _ = candidate(state, Site::Indirect(kind));
+}
+
+#[inline]
+pub(super) fn begin(state: &State, list: &HostList, draw: Draw) -> Option<Box<Pending>> {
+    let (request, p, presented) = candidate(state, Site::Draw(draw))?;
     // Consume even a rejected attempt. Never keep allocating on failure.
-    match record(state, list, p, request, presented) {
+    if request.claimed.swap(true, Relaxed) {
+        return None;
+    }
+    tracing::info!(presented, ?draw, list = list.id(), "fullscreen inventory claimed grading command");
+    match record(state, list, p, request, presented, draw) {
         Ok(pending) => Some(Box::new(pending)),
         Err(reason) => {
             tracing::warn!(reason, presented, "fullscreen inventory refused");
@@ -334,6 +442,7 @@ fn record(
     p: &HostPipeline,
     request: &'static Request,
     presented: u64,
+    draw: Draw,
 ) -> Result<Pending, &'static str> {
     let ps = &p.stages[1];
     if state.host_pipeline != p.pso.as_raw() as usize
@@ -345,15 +454,26 @@ fn record(
         || !ps.promoted_cbvs.is_empty()
         || !ps.promoted_table_srvs.is_empty()
         || list.queries().open()
+        || list.compute
+        || state.kept_list != list.id()
+        || !state.kept_ptrs.contains(&state.host_pipeline)
+        || !state.kept_ptrs.contains(&state.host_roots[0])
+        || !state.noted_pipelines.contains(&state.host_pipeline)
+        || p.pso_unk.is_none()
+        || p.root_unk.is_none()
+        || state.host_heaps != state.heaps
+        || state.pending_replay
+        || state.dirty_targets
     {
         return Err("unexpected pipeline variant, binding or open query");
     }
+    let evidence = call::inputs(state, list, p, draw)?;
     let code = ps
         .shader
         .dxil_bytes(false, false)
         .ok_or("missing pixel code")?;
     let digest = blake3::hash(&code);
-    if code.len() != 16960 || &digest.to_hex()[..16] != "104f3b4fe5710bbb" {
+    if code.len() != 16960 || digest.to_hex().as_str() != crate::pipeline::host::grade::ORIGINAL {
         return Err("pixel program differs from measured original");
     }
     let ([key], [view]) = (state.targets.as_slice(), state.target_views.as_slice()) else {
@@ -362,8 +482,11 @@ fn record(
     if *key == 0
         || view.resource as usize != *key
         || state.depth != 0
+        || state.depth_handle != 0
         || state.depth_view.is_some()
         || state.target_handles.len() != 1
+        || !state.targets_set
+        || state.targets_noted != Some((list.uses_key(), 0))
         || p.samples != 1
     {
         return Err("unexpected target, depth or sample count");
@@ -377,9 +500,9 @@ fn record(
     let shape = shape(desc).ok_or("unsupported target shape")?;
     let rtv = view.desc().map(|v| (v.Format.0, v.ViewDimension.0));
     let mut report = format!(
-        "FS_PROBE_1\nreplay_allowed=false\ncomplete=false\n\
+        "FS_PROBE_2\nreplay_allowed=false\ncomplete=false\n\
         missing=host_view_identity,raw_shifts,resource_payloads,vertex_and_pso_reconstruction,original_output_replay\n\
-        presents_at_record={presented}\nlist={}\ndraw=[3, 1, 0, 0]\nvertex={}\npixel={}\npixel_blake3={digest}\n\
+        presents_at_record={presented}\nlist={}\nvertex={}\npixel={}\npixel_blake3={digest}\n\
         state={:?}\nsample_mask={}\nvertex_slots={}\ninputs={}\ntopology={:?}\n\
         target={desc:?}\nrtv={rtv:?}\nwidth={}\nheight={}\nformat={}\nrow_bytes={}\n\
         viewports={:?}\nscissors={:?}\nblend={:?}\nstencil={:?}\n",
@@ -400,6 +523,7 @@ fn record(
         state.blend,
         state.stencil
     );
+    evidence.describe(&mut report).map_err(|_| "draw inventory")?;
     // last_use is the logical state. Native barriers queued by the title
     // must execute before our copies, even if the twin later declines.
     list.note_gpu_work();
@@ -407,7 +531,7 @@ fn record(
     let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
     let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
         let images = match &words {
-            Some((_, Some(staged))) => twin::record(state, p, list, &target.texture, shape, *staged),
+            Some((_, Some(staged))) => twin::record(state, p, list, &target.texture, shape, *staged, draw),
             Some((_, None)) => Err("ambiguous staged constant placement"),
             None => Err("unresolved GPU table"),
         };
@@ -448,11 +572,13 @@ impl Pending {
         };
         let id = list.id();
         let pair = Mutex::new(Some((self, after)));
+        tracing::info!(list = id, "fullscreen inventory awaiting submission");
         // A recording abandoned before submit drops its callback and
         // consumes the one-shot request without publishing anything.
         list.defer_host(move || {
             if let Some(pair) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = SUBMITTED.set((id, Mutex::new(Some(pair))));
+                tracing::info!(list = id, "fullscreen inventory awaiting retirement");
             } else {
                 REPEATED.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -562,6 +688,29 @@ pub(crate) fn land(list: &HostList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_notices_are_bounded_and_do_not_claim_the_capture() {
+        let request = Request {
+            path: PathBuf::new(),
+            after: crate::frame::capture::Start::AfterPan(1),
+            claimed: AtomicBool::new(false),
+            notices: AtomicU64::new(0),
+        };
+        for site in [
+            Site::Draw(Draw::Direct([3, 1, 0, 0])),
+            Site::Draw(Draw::Indexed { count: 3, instances: 1, first: 4, base: 7, first_instance: 8 }),
+            Site::Mesh, Site::Indirect(0), Site::Indirect(1), Site::Indirect(10), Site::Indirect(123),
+        ] {
+            for notice in [Notice::Active, Notice::NoPipeline, Notice::OtherVertex,
+                           Notice::Waiting, Notice::Unsupported] {
+                assert!(request.first(site, notice));
+                assert!(!request.first(site, notice));
+            }
+        }
+        assert!(!request.first(Site::Indirect(u32::MAX), Notice::Unsupported));
+        assert!(!request.claimed.load(Relaxed));
+    }
 
     #[test]
     fn table_words_are_buffer_offsets_in_dwords() {

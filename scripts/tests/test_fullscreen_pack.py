@@ -91,6 +91,26 @@ class PackChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inventory.parse(bad)
 
+    def test_probed_arguments_check_exact_draw_and_input_ranges(self):
+        header = ("FS_PROBE_2\ncomplete=false\nreplay_allowed=false\nvertex=7affbd5bbaa830f3\n"
+                  "pixel=7c649c422f6208e4\npixel_blake3=" + inventory.ORIGINAL + "\ntopology=Some(4)\n")
+        direct = header + "draw_kind=direct\ndraw=[3, 1, 7, 14]\nvertex_capacity=10"
+        indexed = (header + "draw_kind=indexed\ndraw=[3, 1, 5, 17, 22]\nvertex_capacity=65553\n"
+                   "index_format=57\nindex_bytes=16")
+        self.assertEqual(inventory.invocation(inventory.parse(direct))["args"], [3, 1, 7, 14])
+        self.assertEqual(inventory.invocation(inventory.parse(indexed))["args"], [3, 1, 5, 17, 22])
+        for bad in (direct.replace("PROBE_2", "PROBE_1"), direct.replace("7, 14", "8, 14"),
+                    direct.replace(inventory.ORIGINAL, inventory.ORIGINAL[:16] + "0" * 48),
+                    direct.replace("Some(4)", "Some(5)"), direct.replace("1, 7", "true, 7"),
+                    direct.replace("7, 14", "7, 4294967296"), direct + "\nindex_format=57",
+                    indexed.replace("65553", "65552"), indexed.replace("=57", "=42"),
+                    indexed.replace("=16", "=15"), indexed.replace("=16", "=14"),
+                    indexed.replace("5, 17", "5, -1"), indexed.replace("3, 1", "6, 1"),
+                    indexed.replace("indexed", "indirect"), indexed.replace("1, 5", "1, 4294967295"),
+                    indexed.replace("=57", "=42").replace("=16", "=32").replace("65553", "4294967295")):
+            with self.subTest(report=bad), self.assertRaises(ValueError):
+                inventory.parse(bad)
+
     def test_lookup_indices_derive_from_original_shader(self):
         layout = pack.ref.reference(pack.ref.SHADER.read_text(encoding="utf-8"))[1]
         indices = [v["offset"] // 32 + (1024 if v["table"] == "B" else 512) for v in layout]
