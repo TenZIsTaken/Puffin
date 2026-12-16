@@ -80,6 +80,9 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_SHARED_TEXTURES = 4;
+static const UINT32 LARP_D3D12MA_SHARED_LARGE = 8;
+static const UINT32 LARP_D3D12MA_SEPARATE_XL = 16;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -116,6 +119,7 @@ static const size_t INFO_KEPT = 16384;
 
 struct Heaps {
     bool cache = false;
+    UINT32 sharing = 0;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
     D3D12MA::Allocator* allocator;
@@ -180,13 +184,37 @@ static D3D12_HEAP_FLAGS holds(int target) {
 
 // The pool of a non-committed texture: targets apart, then by 4 KiB
 // alignment and size.
-static int pool_for(bool target, bool on_small, UINT64 size) {
+static constexpr int pool_for(bool target, bool on_small, UINT64 size) {
     if (target) return 1;
     if (on_small) return 2;
     if (size <= MEDIUM_MOST) return 0;
     if (size <= LARGE_MOST) return 3;
     return 4;
 }
+
+// A single physical D3D12MA pool for compatible 64 KiB placements. Always
+// use the selected pool for accounting, sparse scans and later relocations.
+// Never reinterpret a target heap, a dedicated allocation or a 4 KiB page.
+static constexpr int placement_pool(UINT64 block, UINT32 shared, bool target, bool on_small,
+                                    UINT32 samples, UINT64 size, UINT64 alignment) {
+    const UINT64 dedicated_above = target || block <= (32ULL << 20) ? block : XLARGE_MOST;
+    if (size > dedicated_above || samples > 1) return -1;
+    if (!target && !on_small && block >= (64ULL << 20) && alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+        if (shared == LARP_D3D12MA_SHARED_TEXTURES) return 0;
+        if (shared == LARP_D3D12MA_SHARED_LARGE && size > MEDIUM_MOST) return 3;
+    }
+    return pool_for(target, on_small, size);
+}
+
+static_assert(placement_pool(128ULL<<20, 4, false, false, 1, 16ULL<<20, 65536) == 0);
+static_assert(placement_pool(128ULL<<20, 8, false, false, 1, 16ULL<<20, 65536) == 3);
+static_assert(placement_pool(128ULL<<20, 8, false, false, 1, 1ULL<<20, 65536) == 0);
+static_assert(placement_pool(128ULL<<20, 4, false, false, 1, 17ULL<<20, 65536) == -1);
+static_assert(placement_pool(128ULL<<20, 4, false, false, 4, 8ULL<<20, 4194304) == -1);
+static_assert(placement_pool(128ULL<<20, 4, false, true, 1, 65536, 4096) == 2);
+static_assert(placement_pool(128ULL<<20, 4, true, false, 1, 8ULL<<20, 65536) == 1);
+static_assert(placement_pool(32ULL<<20, 4, false, false, 1, 20ULL<<20, 65536) == 4);
+static_assert(placement_pool(64ULL<<20, 0, false, false, 1, 2ULL<<20, 65536) == 3);
 
 // A pool's heap size for pools of `block` bytes.
 static UINT64 block_for_pool(UINT64 block, int pool) {
@@ -291,8 +319,13 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    made->sharing = flags & (LARP_D3D12MA_SHARED_TEXTURES | LARP_D3D12MA_SHARED_LARGE);
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
+    // Independent control for the role of growth granularity. Keep the
+    // original size segregation, spare policy and RT/depth block size.
+    if ((flags & LARP_D3D12MA_SEPARATE_XL) && block == (128ULL << 20))
+        made->sizes[4] = 64ULL << 20;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -412,10 +445,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
-    const UINT64 compact_block = 32ULL << 20;
-    const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
-    const int pool = info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1
-        ? -1 : pool_for(target, on_small, info->SizeInBytes);
+    const int pool = placement_pool(heaps->block, heaps->sharing, target, on_small,
+                                    desc->SampleDesc.Count, info->SizeInBytes, info->Alignment);
     StreamAttempt attempt(heaps->trace, pool, *info);
     if (pool < 0) {
         D3D12MA::ALLOCATION_DESC own = {};

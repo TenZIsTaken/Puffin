@@ -91,8 +91,10 @@ def mask(at, size):
 class Plan:
     """An independent byte occupancy map checks every simulated placement."""
 
-    def __init__(self, sizes, spare=1, merge=False):
+    def __init__(self, sizes, spare=1, merge=False, unified=False, large_only=False):
         self.sizes, self.spare, self.merge = sizes, spare, merge
+        self.unified = unified
+        self.large_only = large_only
         self.arenas = [Arena(block, spare) for block in sizes]
         self.active = {}
         self.occupied = {}
@@ -102,7 +104,11 @@ class Plan:
 
     def allocate(self, key, pool, size, align):
         self.live += size
-        index = 0 if self.merge and pool in (3, 4) else pool
+        compatible = self.sizes[1] >= 64*MIB and align == 65536 and size <= 16*MIB
+        merge = self.merge or (self.unified and compatible)
+        index = 0 if merge and pool in (3, 4) else pool
+        if self.large_only and compatible and pool == 4:
+            index = 3
         if index == 5 or size > self.sizes[index]:
             self.individual += size
             self.individual_creates += 1
@@ -147,13 +153,19 @@ class Piece:
 
 
 class Capture:
-    def __init__(self, block, unix_us, custom=None):
+    def __init__(self, block, unix_us, custom=None, separate_xl=False):
         require(8 * MIB <= block <= 256 * MIB and block % MIB == 0, "invalid top block")
         self.block = block
         self.unix_us = unix_us
-        self.sizes = blocks(block)
+        normal = blocks(block)
+        require(not separate_xl or block == 128*MIB, "invalid separate XL layout")
+        reduced = normal[:4] + (64*MIB,) if block == 128*MIB else normal
+        self.sizes = reduced if separate_xl else normal
         self.plans = {
-            "matching_classes": Plan(self.sizes),
+            "matching_classes": Plan(normal),
+            "shared_standard": Plan(normal, unified=True),
+            "shared_large": Plan(normal, large_only=True),
+            "separate64": Plan(reduced),
             "64MiB": Plan(blocks(64 * MIB)),
             "32MiB_no_spare": Plan(blocks(32 * MIB), spare=0),
             "64MiB_merged": Plan(tuple(n * MIB for n in (64, 64, 16, 64, 64)), merge=True),
@@ -199,8 +211,11 @@ class Capture:
             self.moves += bool(flags & 8)
             self.pending += 1
             self.pieces[key] = Piece(pool, a, b, us)
+            # A shared run reports the physical pool for checking placement.
+            # Restore nominal request classes only for policy comparisons.
+            nominal = request_pool(pool, a, b)
             for plan in self.plans.values():
-                plan.allocate(key, pool, a, b)
+                plan.allocate(key, nominal, a, b)
             return
         p = self.pieces.get(key)
         require(p is not None, "unknown or retired allocation")
@@ -262,13 +277,19 @@ class Capture:
                              self.ops.copy(), self.moves, len(self.pieces), ages, counts))
 
 
-def load(path, custom=None):
+def request_pool(physical, size, align):
+    if physical in (0, 3, 4) and align == 65536:
+        return 0 if size <= MIB else 3 if size <= 4*MIB else 4
+    return physical
+
+
+def load(path, custom=None, observe=None):
     with Path(path).open("rb") as f:
         header = f.read(HEADER.size)
         require(len(header) == HEADER.size, "short header")
         magic, block, unix_us = HEADER.unpack(header)
-        require(magic == b"PFSTRM01", "unknown stream trace")
-        c = Capture(block, unix_us, custom)
+        require(magic in (b"PFSTRM01", b"PFSTRM02"), "unknown stream trace")
+        c = Capture(block, unix_us, custom, separate_xl=magic == b"PFSTRM02")
         digest = hashlib.sha256(header)
         check = crc32(header)
         seq = 0
@@ -284,6 +305,8 @@ def load(path, custom=None):
             digest.update(payload)
             for row in RECORD.iter_unpack(payload):
                 c.consume(*row)
+                if observe is not None:
+                    observe(*row)
             seq += 1
         require(not c.pairs and len(c.samples) >= 2, "missing complete checkpoints")
         return c, digest.hexdigest()
@@ -315,6 +338,7 @@ def report(c, digest, start_us=None, end_us=None):
     models = {}
     for name, plan in c.plans.items():
         models[name] = dict(block_bytes=plan.sizes, spares=plan.spare, merge_034=plan.merge,
+                            shared_standard=plan.unified, shared_large=plan.large_only,
                             pooled_creations_to_end=last[5][name][1],
                             pooled_creations_in_window=last[5][name][1] - first[5][name][1],
                             dedicated_creations_in_window=last[5][name][2] - first[5][name][2],

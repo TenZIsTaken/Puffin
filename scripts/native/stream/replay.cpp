@@ -1,0 +1,176 @@
+// Private allocation-only replay. The Python reader validates the source
+// PFSTRM01 timeline first. Work is serialized in begin/final release order.
+// Include the production pool selector, configuration and statistics logic.
+#define NOMINMAX
+#include "../../../crates/larp-gpu/d3d12ma/shim.cpp"
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#include <map>
+#include <memory>
+#include <stdexcept>
+
+using Microsoft::WRL::ComPtr;
+using U = UINT64;
+constexpr U MiB = 1ULL << 20;
+constexpr U max_capacity = 4096 * MiB;
+struct Row { UINT op, id; U a, b; };
+static_assert(sizeof(Row) == 24);
+static void check(bool valid, const char* what) {
+    if (!valid) throw std::runtime_error(what);
+}
+static void ok(HRESULT result, const char* what) {
+    if (FAILED(result)) {
+        std::fprintf(stderr, "%s 0x%08lx\n", what, static_cast<unsigned long>(result));
+        throw std::runtime_error(what);
+    }
+}
+
+struct ReleaseHeaps {
+    void operator()(Heaps* h) const noexcept {
+        for (auto* p : h->pools) p->Release();
+        h->allocator->Release();
+        delete h;
+    }
+};
+
+struct Occupant {
+    ComPtr<D3D12MA::Allocation> piece;
+    U size = 0;
+    int pool = -1;
+};
+
+class Trial {
+    std::unique_ptr<Heaps, ReleaseHeaps> owner;
+    std::unordered_map<UINT, Occupant> live;
+    struct Ranges {
+        int pool;
+        std::map<U,U> occupied;
+    };
+    std::unordered_map<ID3D12Heap*, Ranges> pages;
+    U demand[6] = {};
+    UINT next = 1, marks = 0;
+    U dedicated = 0;
+    UINT shared;
+    U total() const {
+        U n = 0;
+        for (auto d : demand) n += d;
+        return n;
+    }
+    void allocate(const Row& r) {
+        const int source = int(r.op - 1);
+        check(r.id == next++ && live.size() < (1u<<17) && r.a && r.a <= max_capacity &&
+              r.a % 4096 == 0 && total() <= max_capacity - r.a, "request size or order");
+        check(r.b == 4096 || r.b == 65536 || r.b == 4*MiB, "unsupported alignment");
+        auto& slot = live[r.id];
+        slot.size = r.a;
+        // Dedicated heaps never interact with a placement. The trace omits
+        // their resource type. Account their exact charge without guessing.
+        if (source == 5) {
+            ++dedicated;
+            demand[5] += slot.size;
+            return;
+        }
+        check(r.a % r.b == 0 && (source == 2 ? r.b == 4096 : r.b == 65536), "pool alignment");
+        const int pool = placement_pool(owner->block, owner->sharing, source == 1,
+                                        source == 2, 1, r.a, r.b);
+        const int expected = (shared == 1 || shared == 2) && owner->block >= 64*MiB && (source == 3 || source == 4)
+            ? (shared == 1 ? 0 : 3) : source;
+        check(pool == expected && r.a <= owner->sizes[pool], "unexpected production pool");
+        slot.pool = pool;
+        D3D12MA::ALLOCATION_DESC config = {};
+        config.CustomPool = owner->pools[pool];
+        config.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        D3D12_RESOURCE_ALLOCATION_INFO info = {r.a, r.b};
+        ok(owner->allocator->AllocateMemory(&config, &info, slot.piece.GetAddressOf()), "AllocateMemory");
+        auto* heap = slot.piece->GetHeap();
+        const U at = slot.piece->GetOffset();
+        check(heap && at % r.b == 0 && slot.piece->GetSize() == r.a &&
+              at <= owner->sizes[pool] - r.a, "D3D12MA placement bounds");
+        auto& page = pages.try_emplace(heap, Ranges{pool, {}}).first->second;
+        check(page.pool == pool, "incompatible pool alias");
+        auto after = page.occupied.lower_bound(at);
+        check(after == page.occupied.end() || after->first >= at + r.a, "next allocation overlaps");
+        check(after == page.occupied.begin() || std::prev(after)->second <= at, "previous allocation overlaps");
+        page.occupied.emplace_hint(after, at, at + r.a);
+        demand[pool] += r.a;
+    }
+    void retire(UINT key) {
+        auto found = live.find(key);
+        check(found != live.end(), "retirement of unknown allocation");
+        const auto& slot = found->second;
+        if (slot.pool >= 0) {
+            auto* heap = slot.piece->GetHeap();
+            auto& index = pages.at(heap).occupied;
+            check(index.erase(slot.piece->GetOffset()) == 1, "retirement mismatch");
+            if (index.empty()) pages.erase(heap);
+            demand[slot.pool] -= slot.size;
+        } else {
+            demand[5] -= slot.size;
+        }
+        live.erase(found);
+    }
+    void sample(const Row& row) {
+        U stats[12] = {};
+        ok(larp_d3d12ma_trace_stats(owner.get(), stats), "allocator statistics");
+        U capacity = demand[5], count = 0;
+        for (int i = 0; i < 5; ++i) {
+            const U block = owner->sizes[i];
+            check(stats[2*i+1] == demand[i] && stats[2*i] % block == 0 &&
+                  demand[i] <= stats[2*i], "per-pool accounting");
+            capacity += stats[2*i];
+            count += stats[2*i] / block;
+        }
+        check(row.id == ++marks && total() == row.b && capacity == stats[10]+demand[5] &&
+              total() == stats[11]+demand[5] && capacity <= max_capacity, "allocator census");
+        std::printf("%u %u %llu %llu %llu %llu %llu %zu\n", unsigned(shared), marks, row.a,
+                    row.b, capacity, count, dedicated, live.size());
+    }
+public:
+    Trial(ID3D12Device* device, IDXGIAdapter* adapter, U block, UINT enabled) : shared(enabled) {
+        Heaps* h = nullptr;
+        const UINT flags[] = {0, LARP_D3D12MA_SHARED_TEXTURES, LARP_D3D12MA_SHARED_LARGE, LARP_D3D12MA_SEPARATE_XL};
+        ok(larp_d3d12ma_create(device, adapter, block, flags[shared], &h), "allocator creation");
+        owner.reset(h);
+    }
+    void play(const std::vector<Row>& rows) {
+        for (const Row& row : rows) {
+            if (row.op >= 1 && row.op <= 6) allocate(row);
+            else if (row.op == 7 && row.a == 0 && row.b == 0) retire(row.id);
+            else if (row.op == 8) sample(row);
+            else throw std::runtime_error("bad operation");
+        }
+        check(marks >= 2 && rows.back().op == 8, "missing final checkpoint");
+        while (!live.empty()) retire(live.begin()->first);
+        U all = 0, used = 0;
+        larp_d3d12ma_bytes(owner.get(), &all, &used);
+        check(!used && !total() && pages.empty(), "leaked allocation");
+    }
+};
+
+int main() {
+    try {
+        check(_setmode(_fileno(stdin), _O_BINARY) != -1, "binary stdin");
+        Row header = {};
+        check(std::fread(&header, sizeof(Row), 1, stdin) == 1 && header.op == 0x31525453 &&
+              header.id > 1 && header.id <= (1u<<22) && header.a >= 8*MiB &&
+              header.a <= 256*MiB && header.a % MiB == 0 && !header.b, "bad header");
+        std::vector<Row> rows(header.id);
+        check(std::fread(rows.data(), sizeof(Row), rows.size(), stdin) == rows.size() &&
+              std::fgetc(stdin) == EOF && !std::ferror(stdin), "bad input length");
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<ID3D12Device> device;
+        ok(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI");
+        ok(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "WARP");
+        ok(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "device");
+        for (UINT shared = 0; shared < 4; ++shared)
+            Trial(device.Get(), adapter.Get(), header.a, shared).play(rows);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "stream replay failed: %s\n", e.what());
+        return 1;
+    }
+}

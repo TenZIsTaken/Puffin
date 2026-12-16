@@ -77,6 +77,9 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const SHARED_TEXTURES: u32 = 4;
+const SHARED_LARGE: u32 = 8;
+const SEPARATE_XL: u32 = 16;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -92,7 +95,19 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    let shared = if cfg!(all(windows, feature = "replay", not(feature = "diagnostics"))) && !crate::host::on_wine() {
+        match std::env::var("LARP_STREAM_UNIFIED").as_deref() {
+            Ok("1") => SHARED_TEXTURES,
+            Ok("large") => SHARED_LARGE,
+            Ok("separate64") => SEPARATE_XL,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | shared
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -130,6 +145,7 @@ pub(crate) fn block() -> u64 {
 struct Allocator {
     raw: *mut c_void,
     block: u64,
+    separate_xl: bool,
 }
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
@@ -156,15 +172,24 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
-                    Ok(Allocator { raw: allocator, block })
+                    let flags = allocator_flags();
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
+                    if flags & (SHARED_TEXTURES | SHARED_LARGE) != 0 {
+                        tracing::info!(active = block >= BLOCK, large_only = flags & SHARED_LARGE != 0, block,
+                            "streamed texture shared 64 KiB placement");
+                    }
+                    let separate_xl = flags & SEPARATE_XL != 0 && block == BLOCK_STREAMING;
+                    if flags & SEPARATE_XL != 0 {
+                        tracing::info!(active = separate_xl, block, "streamed textures separate 64 MiB XL blocks");
+                    }
+                    Ok(Allocator { raw: allocator, block, separate_xl })
                 })()
             };
             match made {
                 Ok(allocator) => {
                     trace::start(&allocator);
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
+                        "placed textures: host textures cut from D3D12 Memory Allocator's pools \
                          (top block {} MiB)",
                         block >> 20
                     );

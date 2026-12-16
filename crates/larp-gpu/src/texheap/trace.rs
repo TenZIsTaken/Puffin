@@ -130,8 +130,11 @@ struct Writer<W> {
 }
 
 impl<W: Write> Writer<W> {
-    fn new(mut out: W, block: u64, unix_us: u64) -> io::Result<Self> {
-        let header = [*b"PFSTRM01", block.to_le_bytes(), unix_us.to_le_bytes()].concat();
+    fn new(mut out: W, block: u64, unix_us: u64, separate_xl: bool) -> io::Result<Self> {
+        // Same record ABI. Version 2 uses 64 MiB for pool 4 on a 128 MiB
+        // top block. Old readers must refuse that different physical layout.
+        let magic = if separate_xl { *b"PFSTRM02" } else { *b"PFSTRM01" };
+        let header = [magic, block.to_le_bytes(), unix_us.to_le_bytes()].concat();
         out.write_all(&header)?;
         Ok(Self {
             out,
@@ -205,7 +208,7 @@ pub(super) fn start(allocator: &Allocator) {
             .unwrap_or_default()
             .as_micros() as u64;
         let state = Trace::new();
-        let writer = Writer::new(file, allocator.block, unix_us)?;
+        let writer = Writer::new(file, allocator.block, unix_us, allocator.separate_xl)?;
         if TRACE.set(Mutex::new(state)).is_err() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -244,7 +247,10 @@ mod tests {
         assert_eq!(t.events, 5);
         t.checkpoint(t.probe().unwrap(), [0; 12]);
         assert_eq!(t.events, 11);
-        let mut writer = Writer::new(Vec::new(), 128 << 20, 1000).unwrap();
+        let mut writer = Writer::new(Vec::new(), 128 << 20, 1000, false).unwrap();
+        let xl = Writer::new(Vec::new(), 128 << 20, 1000, true).unwrap();
+        assert_eq!(&xl.out[..8], b"PFSTRM02");
+        assert_ne!(writer.crc, xl.crc);
         writer.write(&t.data).unwrap();
         assert_eq!(writer.out.len(), 24 + 12 + 11 * RECORD);
         assert_eq!(&writer.out[..8], b"PFSTRM01");

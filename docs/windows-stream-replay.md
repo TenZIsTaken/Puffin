@@ -128,3 +128,47 @@ physical memory counters, repeated in-game tails and image checks are
 required before adoption. This replay evaluates a layout for the
 recorded demand. It cannot certify an independently optimized native renderer
 or a percentage of the full memory target.
+
+## Comparing physical layouts without a title process
+
+Use [the placement reader](../scripts/translation_stream_placement.py) and the [D3D12MA replay](../scripts/native/stream/replay.cpp). Build locally in an empty lab folder using a Visual Studio x64 developer shell. The helper uses WARP, creates genuine D3D12 heaps and suballocates memory. No draws, resource initialization or hardware queue measurements are involved.
+
+```powershell
+$root = (Get-Location).Path
+$cpp = Join-Path $root 'scripts\native\stream\replay.cpp'
+$ma = Join-Path $root 'crates\larp-gpu\d3d12ma'
+$lab = Join-Path $HOME 'PuffinLab'
+$bin = Join-Path $lab 'tests\placement-rebuild'
+New-Item -ItemType Directory -Path $bin -ErrorAction Stop
+Push-Location $bin
+try {
+    cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MD /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /I"$ma" /Fe"stream.exe" $cpp "$ma\D3D12MemAlloc.cpp" /link d3d12.lib dxgi.lib dxguid.lib
+    if ($LASTEXITCODE) { throw 'allocator build failed' }
+} finally { Pop-Location }
+$env:PUFFIN_STREAM_EXE = Join-Path $bin 'stream.exe'
+& "$lab\venv\Scripts\python.exe" -IB -m unittest discover -s scripts/tests -p 'test_translation_stream*.py'
+& "$lab\venv\Scripts\python.exe" -IB scripts/translation_stream_placement.py "$lab\runs\Discovery01\stream.bin" --helper $env:PUFFIN_STREAM_EXE
+```
+
+The Python reader verifies the entire trace and sends only requests, final releases and checkpoints through the final census. It rejects relocations and cancelled requests in that interval. The helper orders requests at begin and releases at final retirement. This serialization can differ from the actual interleaving. It checks every placement against the live intervals on its particular physical heap, validates pool and allocator charges at each checkpoint, accounts dedicated bytes separately and checks for leaks after teardown. Its results are compared with an independent best-fit and bit-occupancy model. Heap growth counts at checkpoints are lower bounds. A higher rate of heap creation can hurt frame tails.
+
+On native Windows replay builds without diagnostics, `LARP_STREAM_UNIFIED` selects the following experiments. The ordinary path leaves the variable unset. All three leave the request size, dedicated threshold, descriptors, 4 KiB pool, render targets, lifetime and mandatory uploads unchanged. The physical pool remains the authority for release and relocation. Smaller top blocks below 64 MiB keep the original policy.
+
+* `1` uses one physical pool for eligible 64 KiB-aligned non-target requests up to 16 MiB.
+* `large` shares the pool only above 1 MiB.
+* `separate64` retains the five classes. Only a 128 MiB top block changes the extra-large pool's block from 128 to 64 MiB. This layout writes `PFSTRM02`, which has identical record framing and the different pool 4 size. Existing captures use `PFSTRM01`. The reader checks the recorded physical pool and reconstructs nominal request classes for alternate layouts.
+
+### 16 December 2026 • decision
+
+The invalid Discovery01 run provides a **startup-only** fixture. Its 387 censuses covered 15,701 creations, 47 final releases and 15,654 held allocations. The control on WARP matched measured capacity at every census. All four D3D12MA runs agreed with the independent placement model at every census on this input. Each candidate used less capacity at 377 checkpoints, tied at ten, and ended with five blocks. Files are in `tests/placements-04` under the private lab. Input SHA-256 `874b26cebeb26d0b4b7af0604c9cfa6715d19d81efbef969b667a16a849fefd4`.
+
+| Layout | Startup peak MiB | 1 MiB survivors, final MiB | 2 MiB survivors, final MiB | Nine 13 MiB requests, final MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 320 | 192 | 192 | 128 |
+| All eligible | 256 | 384 | 384 | 192 |
+| Above 1 MiB | 256 | 128 | 384 | 192 |
+| Separate 64 MiB XL | 256 | 128 | 128 | 192 |
+
+The last three columns use [constructed adversarial schedules](../scripts/tests/test_translation_stream_placement.py). In each survivor case, six 64 MiB batches each have one persistent texture after all transient requests retire. A single survivor can strand a whole block. The final case leaves 12 MiB after every four 13 MiB requests in a 64 MiB block. Larger blocks fit all nine at once.
+
+Leave all three policies off for the next lifetime capture. Compare them on real matched gameplay with representative allocation churn, pressure, resolution, full mip selection, and release patterns. Require a separate held-out workload, device memory counters and CPU and frame tails before adoption. None of these layout comparisons estimates the difference from a native game.
