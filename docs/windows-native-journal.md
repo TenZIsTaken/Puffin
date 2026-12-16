@@ -285,6 +285,12 @@ Prepare an isolated release in `$HOME\PuffinLab\variants\render02` via the priva
 
 Require a verified stage and private inputs, 4K primary, fixed resolution and features, no competing build or profiler, real foreground and input guards. Stop after one diagnostic. Reject compromised runs and investigate any refusal, missing reports or discrepancy offline before considering another live session. No immediate repeat. The next engineering action after capture is the independent stream ownership and copy placement replay, followed by classification of binding and queue misses. The native references and full acceptance tests remain outstanding.
 
+### 00:59 UTC • render02 launch record
+
+Clean source `76a5e20c61e2aec725b44eb70d249bd0ada5f45e` built in 5m28s. Under `$HOME\PuffinLab`, `build_variant02.ps1` preserves the seven-switch score plan. The render02 executable has SHA-256 `A2EC3BB1438EA1C55B9D7A7E0EB41B9FEECFE17915E3E1C1D3FD8A0BC13F6C67`. All dependency digests match render01. A dedicated copy of the seed excludes warm manifests. `run_discovery02.py` passed five synthetic checks and `variants/render02/preflight-01.log` confirms the isolated stage, settings, save and history, 3840×2160 primary, memory and no conflicts.
+
+Schedule exactly one unscored `--launch Discovery01` around 01:00 UTC with the documented runtime diagnostic and `LARP_IDLE_READ_TRIM=1`. The private output is `runs/Discovery01`. On interruption inspect its launcher, exit, guard and telemetry inventory before taking any action. Do not relaunch it. Use `review_discovery02.py Discovery01` after closure. It checks immutable evidence and separately verifies grade, canonical copy digest, and the stream trace under `variants/render02/Discovery01-analysis`. Preserve all failed gates. A private run with `INVALID.txt` cannot count for speed or fidelity.
+
 ## Priorities and next measurements
 
 1. Attack work inside expensive mesh and pixel stages, preserving the [physical shader interface](windows-dense-user-data.md). Check real relinking, unpromoted fallback, replacement selection and the mixed binding path before a new game trial.
