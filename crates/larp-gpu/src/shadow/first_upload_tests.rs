@@ -1,5 +1,8 @@
 //! Refuse staging allocations without exhausting the driver (#1441).
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod mirror;
+
 use std::cell::Cell;
 
 use crate::staging::{Made, Want};

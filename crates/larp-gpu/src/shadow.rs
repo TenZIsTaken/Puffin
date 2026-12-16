@@ -58,6 +58,8 @@ mod objdirect;
 mod owned_audit;
 #[cfg(feature = "replay")]
 mod owned_versions;
+#[cfg(feature = "replay")]
+pub(crate) use owned_versions::transfer as object_mirror;
 
 /// Direct writes and replay staging totals with the frame line, when enabled.
 pub(crate) fn object_direct_line(frames: f64) {
@@ -66,6 +68,8 @@ pub(crate) fn object_direct_line(frames: f64) {
     owned_audit::line(frames);
     #[cfg(feature = "replay")]
     owned_versions::line(frames);
+    #[cfg(feature = "replay")]
+    object_mirror::line();
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -4591,6 +4595,8 @@ fn upload_len(len: u64, recycled_tail: bool, why: Upload) -> u64 {
 /// from `offset` in `upload` to the start of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
+    #[cfg(feature = "replay")]
+    deferred: Option<Box<object_mirror::Deferred>>,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
@@ -4789,6 +4795,8 @@ fn owned_upload_held(
     // Never read beyond title memory. Clear only the stale suffix of this
     // upload slice, in the same ordered transfer as the initial payload.
     padding.fill(0);
+    #[cfg(feature = "replay")]
+    let mut deferred = None;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4802,6 +4810,10 @@ fn owned_upload_held(
             if owned_versions::enabled() {
                 sends.versions.get_or_insert_with(Default::default)
                     .capture(shadow, object, why, into, len);
+            } else if object_mirror::enabled() {
+                // SAFETY: this send owns the entire still-mapped piece
+                // until drain and the submission holds it through execute.
+                deferred = unsafe { object_mirror::capture(shadow, object, why, into, len) };
             } else {
                 write_object(object, why, into);
             }
@@ -4839,7 +4851,11 @@ fn owned_upload_held(
         };
         class.record(why, shadow.len, len, arena.is_none(), ns);
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend {
+        #[cfg(feature = "replay")]
+        deferred,
+        copy: shadow.clone(), upload, offset, len, arena,
+    });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -4857,7 +4873,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// finished.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    take_owned_batch(number).sends
+    detach_owned_batch(number, false).sends
 }
 
 pub(crate) struct OwnedBatch {
@@ -4869,8 +4885,18 @@ pub(crate) struct OwnedBatch {
 /// Detach the optional transcript at exactly the same cut as the sends.
 /// New producer events belong to the next drain, even in this submission.
 pub(crate) fn take_owned_batch(number: u64) -> OwnedBatch {
+    detach_owned_batch(number, true)
+}
+
+fn detach_owned_batch(number: u64, _defer: bool) -> OwnedBatch {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
+    // A standalone test drain can have no in-flight submission. Finish its
+    // WC writes before permitting arena reuse or a concurrent producer.
+    #[cfg(feature = "replay")]
+    if !_defer || (object_mirror::enabled() && number <= crate::host::finished()) {
+        object_mirror::materialize(&mut s.sends);
+    }
     let sends = std::mem::take(&mut s.sends);
     #[cfg(feature = "replay")]
     let versions = s.versions.take();

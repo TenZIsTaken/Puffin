@@ -255,6 +255,8 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    #[cfg(feature = "replay")]
+    pub(crate) object_mirror: OnceLock<Option<crate::shadow::object_mirror::Arena>>,
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -421,6 +423,11 @@ pub(crate) enum CopyClass {
 
 /// How many [`CopyClass`]es there are.
 const COPY_CLASSES: usize = 4;
+
+#[cfg(all(test, windows, feature = "replay"))]
+pub(crate) fn test_object_bytes() -> u64 {
+    COPY_COUNTS[2 * CopyClass::Object as usize + 1].load(Ordering::Relaxed)
+}
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -2462,6 +2469,8 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            #[cfg(feature = "replay")]
+            object_mirror: OnceLock::new(),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8580,22 +8589,31 @@ impl Host {
             return false;
         }
         let mut drained = false;
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        #[cfg_attr(not(feature = "replay"), allow(unused_mut))]
+        let (owned, mut up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
         // so it never writes into unmapped or still-in-flight aliased tiles.
         crate::poolheap::send(self);
         if !up.is_empty() {
+            #[cfg(feature = "replay")]
+            let mirror = crate::shadow::object_mirror::prepare(self, number, &mut up);
             let copies: Vec<_> = up
                 .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
+                .enumerate()
+                .map(|(_i, send)| {
+                    let (from, offset) = (&send.upload, send.offset);
+                    #[cfg(feature = "replay")]
+                    let (from, offset) = mirror.as_ref().and_then(|plan| plan.source(_i)).unwrap_or((from, offset));
+                    CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from,
+                        offset,
+                        at: 0,
+                        len: send.len,
+                    }
                 })
                 .collect();
             self.copies_behind_tiles();
@@ -8639,6 +8657,10 @@ impl Host {
             // A queued drain can yield no copies, e.g. staging unavailable.
             if !sent {
                 self.copy_send(number, &copies);
+            }
+            #[cfg(feature = "replay")]
+            if let Some(plan) = mirror {
+                plan.publish();
             }
             // A replay-only observation of the actual batch, after the
             // unmodified queue send, before dropping its destination holds.

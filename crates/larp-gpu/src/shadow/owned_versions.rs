@@ -1,8 +1,12 @@
-//! Replay-only Object upload study. The ordinary WC stores, commands, queue
-//! ordering and retirements are unconditional. Exact CPU equality describes
+//! Replay-only Object upload experiments. Exact CPU equality describes
 //! snapshot contents only. It does not certify absence of GPU writers.
+//! The observational mode always issues ordinary uploads. The separate
+//! mirror mode keeps the same writes to all public destinations.
 
+mod mirror;
 mod plan;
+mod recycle;
+pub(crate) mod transfer;
 
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
