@@ -29,6 +29,18 @@ TRIM = "mip read pool idle trimming"
 CACHE = "shader and mip caches"
 PRESENT = "present interval sequence"
 PROJECTION = "promoted SRV projection per frame"
+RECORDS = "draw records candidates, PSOs, reservations, fallbacks, publications (LARP_DRAW_RECORDS)"
+RAW = ("raw draw records PSOs, ready, fallback, projected views, omitted changes, PSO changes, "
+       "resume savings, resume costs")
+PAGES = "draw record page totals including tentative reservations (LARP_DRAW_RECORDS)"
+FENCE = "copy-only staging arena reuse (LARP_STAGING_COPY_FENCE)"
+RECORD_FIELDS = {
+    RECORDS: "candidates psos reservations fallbacks publications",
+    RAW: "raw_psos ready raw_fallback projected_views omitted_changes pso_changes resume_savings resume_costs",
+}
+PAGE_FIELDS = ("charged peak making retiring created reused freed at_limit under_pressure make_failed list_full "
+               "storage_failed").split()
+PILOT_COMPILER = "581bf7cbe198bef308aa074feba4fb1448b39a87a08f6e1c1fd13d6b121d2460"
 BACKING = 16 << 20
 GAUGES = ("live_bytes", "peak_bytes", "compiled_total", "backings", "busy_bytes")
 FIELDS = {
@@ -66,7 +78,72 @@ def pan_windows(lines, env):
     return grade, copy, stamp(anchors[1][0].split()[0])
 
 
-def route(root):
+def record_profile(meta, report, expected, prepared, settings):
+    """A separate, unscored render04 gate. prepared is the already verified full after.json."""
+    import translation_history_audit as history
+    mode, targets = v.draw_records(expected.get(history.RECORDS))
+    cohort = v.fingerprint(sorted(targets))
+    sizes = [1, 1, 1, 3, 6] if cohort == history.PILOT_PAIRS else [1, 2, 9]
+    shader = {k: x for k, x in expected.items() if k != history.RECORDS}
+    require(mode != "inline" and cohort in (history.PILOT_MESHES, history.PILOT_PAIRS)
+            and v.fingerprint(shader) == PILOT_COMPILER, "wrong draw record pilot")
+    raw = mode in v.RAW_RECORD_MODES
+    prep = meta["prepared"]
+    manifest = prepared["manifest"]
+    extra = prepared["supplemental"]
+    require(prepared["score"] is False and prepared["launch_eligible"] is True
+            and manifest["entries"] == prep["entries"] == 87868
+            and prep["accepted"] == prepared["accepted"] == 90550
+            and v.HEX.fullmatch(prep["receipt"])
+            and all(manifest[k] == prep[k] and v.HEX.fullmatch(prep[k]) for k in ("identity", "sha256"))
+            and extra["mode"] == mode and extra["switches_sha256"] == v.fingerprint(expected)
+            and extra["states_sha256"] == history.PILOT_STATES and v.HEX.fullmatch(extra["blake3"])
+            and extra["candidates"] == extra["record"] == 12 and extra["raw"] == (12 if raw else 0)
+            and extra["count"] == extra["record"] + extra["raw"]
+            and extra["by_mesh"].keys() == targets
+            and sorted(row["record"] for row in extra["by_mesh"].values()) == sizes
+            and all(row["raw"] == (row["record"] if raw else 0) for row in extra["by_mesh"].values()),
+            "missing or mismatched verified history")
+    stage = v.windows(meta["command"][0]).parent
+    env = meta["env"]
+    local = v.windows(env["LARP_INPUT_SCRIPT"]).parent
+    flags = dict(settings, STAGING_COPY_FENCE="1", PROMOTED_PROGRAM="1", PREFIX_TIMES="1",
+                 FULLSCREEN_AFTER="pan+120", COPY_REPLAY_AFTER="pan+300",
+                 FULLSCREEN_TWIN=meta["grading"]["trial"], FULLSCREEN_CAPTURE=str(local / "grade.fsprobe"),
+                 COPY_REPLAY_CAPTURE=str(local / "copies.vku"), STREAM_TRACE=str(local / "stream.bin"),
+                 CACHE_DIR=str(stage.parent / "cache-B"))
+    paths = {"LARP_" + k for k in (*v.ASSETS, *v.LOCAL, "GAME_DIR")}
+    require(stage.name == "stage" and stage.parent.name == "render04"
+            and v.windows(prep["path"]) == stage.parent / "prepare-full-B"
+            and v.windows(flags["FULLSCREEN_TWIN"]).name == "7c649c422f6208e4.pixel.dxil"
+            and {k: value for k, value in env.items() if k not in paths}
+            == {**{"LARP_" + k: x for k, x in flags.items()}, **expected},
+            "unexpected render04 diagnostic configuration")
+    grade = report["grading"]
+    require(grade["draw"]["kind"] in ("direct", "indexed") and grade["draw"]["args"][:2] == [3, 1]
+            and grade["size"] == [2560, 1440] and grade["capture_digests_verified"] is True
+            and grade["target_changed"] is True, "missing v2 grading evidence")
+
+
+def check_warm(lines, first, report):
+    loaded = v.one(lines, "pipeline warm manifest:")
+    require('pipeline warm manifest: loaded,' in loaded and ' entries=87868 file="current" mode=On ' in loaded,
+            "wrong warm manifest")
+    prior = stamp(loaded.split()[0])
+    points = [line for line in lines if "cache reuse checkpoint=" in line]
+    require(len(points) == 2, "missing warm checkpoints")
+    for label, line in zip(("startup", "render phases"), points):
+        now = stamp(line.split()[0])
+        stats = v.complete_report(line, (*v.COLD, "shader_hits", "loaded_with_blob"))
+        require(prior < now < first and f'checkpoint="{label}"' in line and stats
+                and stats == report["cache"][label] and stats["shader_hits"] > 0 and stats["loaded_with_blob"] > 0
+                and all(stats[k] == 0 for k in v.COLD), "cold or mismatched cache checkpoint")
+        prior = now
+    require(not any("draw record PSO refused" in line or "disabling draw records" in line for line in lines),
+            "draw record PSO unavailable")
+
+
+def route(root, *, records=None):
     """Require the private runner's verdict as well as checking the route independently."""
     require(not (root / "INVALID.txt").exists(), "invalidated diagnostic (INVALID.txt)")
     ledger = v.load(root / "telemetry-sha256.json")
@@ -81,12 +158,19 @@ def route(root):
     v.runner_identity(root, meta)
     settings = dict(v.PROFILE, FRAME_PROGRAM="1", HEAP_PACKED="1", STAGING_REGIONS="1", STREAM_CLOSE="1",
                     OBJECT_DELTAS="1", CARD_TIMES="lists", SUBMIT_TIMINGS="1", MEM_LOG="1", IDLE_READ_TRIM="1")
-    require(all(meta["env"].get("LARP_" + key) == val for key, val in settings.items())
-            and v.SWITCHES.keys().isdisjoint(meta["env"]), "unexpected diagnostic configuration")
+    if records is None:
+        require(all(meta["env"].get("LARP_" + key) == val for key, val in settings.items())
+                and v.SWITCHES.keys().isdisjoint(meta["env"])
+                and "LARP_DRAW_RECORDS" not in meta["env"] and "LARP_STAGING_COPY_FENCE" not in meta["env"],
+                "unexpected diagnostic configuration")
+    else:
+        record_profile(meta, report, *records, settings)
     require(meta["script"] == ledger["files"]["input.txt"] == v.digest(Path(__file__).with_name("translation_waterfront.txt"))
             and meta["bindings"] == ledger["files"]["bindings.ini"], "unexpected route inputs")
     lines = (root / "launcher.log").read_text(encoding="utf-8-sig").splitlines()
     first, last = v.check_route(lines, (root / "input.txt").read_text(encoding="utf-8-sig"))
+    if records is not None:
+        check_warm(lines, first, report)
     if any(meta["env"].get(k, "").startswith("pan+") for k in ("LARP_FULLSCREEN_AFTER", "LARP_COPY_REPLAY_AFTER")):
         grade, copy, end = pan_windows(lines, meta["env"])
         recorded, saved, copied = [stamp(v.one(lines, tag).split()[0]) for tag in (
@@ -358,8 +442,118 @@ def summarize(lines, first, last, present_windows, detail=False):
     return result
 
 
-def analyze(root, detail=False):
-    lines, first, last, play, report, sha = route(root)
+def record_fields(label, tail):
+    if label in RECORD_FIELDS:
+        keys = RECORD_FIELDS[label].split()
+        pattern = r"counts=\[" + ", ".join([r"(\d+)"] * len(keys)) + r"\]"
+    elif label == FENCE:
+        keys = ["copied", "finished", "early_rewinds"]
+        pattern = r"copied=(\d+) finished=(\d+) early_rewinds=(\d+)"
+    elif label == PAGES:
+        top = "page_bytes limit_bytes idle_bytes held_bytes peak_charged_bytes".split()
+        keys = top + PAGE_FIELDS
+        pattern = (" ".join(k + r"=(\d+)" for k in top) + r" pages=Counts \{ "
+                   + ", ".join(k + r": (\d+)" for k in PAGE_FIELDS) + r" \}")
+    else:
+        raise ValueError("unknown record label")
+    match = re.fullmatch(pattern, tail.strip())
+    require(match, f"incomplete record telemetry: {label}")
+    row = dict(zip(keys, map(int, match.groups())))
+    require(max(row.values()) < 1 << 64, "counter overflow")
+    if label == PAGES:
+        page = 64 << 10
+        require(row["page_bytes"] == page and row["limit_bytes"] == 16 << 20
+                and row["idle_bytes"] <= 4 << 20 and row["idle_bytes"] % page == 0
+                and row["charged"] <= row["peak"] <= 256 and row["peak_charged_bytes"] == page * row["peak"]
+                and row["charged"] == row["created"] - row["freed"] + row["making"]
+                and row["held_bytes"] + row["idle_bytes"] ==
+                page * (row["charged"] - row["making"] - row["retiring"]), "inconsistent record pages")
+    return row
+
+
+def record_windows(lines, first, last, play, report, mode, detail):
+    """Join page/record samples to presents and copy-only reuse to staging.
+
+    Reports must cover every in-route transaction, including zero activity.
+    Snapshot counters are never added as though each row were a delta.
+    """
+    raw = mode in v.RAW_RECORD_MODES
+    labels = (PAGES, RAW, RECORDS)
+    groups = samples(lines, play.windows, first, last)
+    windows = iter(play.windows)
+    current, draws = None, []
+    bank = False
+    for line in lines:
+        if PRESENT in line:
+            require(current is None, "missing draw record transaction")
+            current = Sample(stamp(line.split()[0]), None, dict(frames=len(next(windows)[3])))
+        label = next((key for key in (PAGES, RAW, RECORDS, FENCE) if key in line), None)
+        if label:
+            at = stamp(line.split()[0])
+            row = record_fields(label, line.split(label, 1)[1])
+            if first <= at <= last:
+                groups[label].append((at, row))
+            if label == FENCE:
+                continue
+            require(current is not None and 0 <= (at-current.first).total_seconds() < .25
+                    and (current.last is None or at >= current.last), "orphaned record row")
+            if label == PAGES:
+                require(current.last is None, "duplicate or late page report")
+                bank = True
+            elif label == RAW:
+                require((current.last is not None) == bank and "ready" not in current.fields,
+                        "missing page or duplicate raw report")
+                require(raw or not any(row.values()), "unexpected raw projection")
+                current.fields.update(row)
+            else:
+                require("ready" in current.fields, "missing raw report")
+                current.fields.update(row)
+            current.last = at
+            if label == RECORDS:
+                draws.append(current)
+                current = None
+    require(current is None and next(windows, None) is None, "truncated draw record transaction")
+    for label in (*labels, FENCE):
+        require(len(groups[label]) == report["route_report_counts"][label] > 1, f"missing coverage: {label}")
+
+    def snapshots(label, cumulative):
+        rows = groups[label]
+        for key in cumulative:
+            values = [row[key] for _, row in rows]
+            require(values == sorted(values), f"decreasing {key} in {label}")
+        return dict(source=label, samples=[dict(utc=at.isoformat(), **r) for at, r in rows],
+                    delta={k: rows[-1][1][k] - rows[0][1][k] for k in cumulative})
+
+    pages = snapshots(PAGES, ("peak", *PAGE_FIELDS[4:]))
+    pages["notes"] = "Charged includes tentative reservations. These pages are already counted in Pool::Bind."
+    fence = snapshots(FENCE, ("copied", "finished"))
+    staging = [(t, row) for t, row in groups[REGIONS] if first <= t <= last]
+    rewinds = bundle({REGIONS: staging, FENCE: groups[FENCE]}, REGIONS, FENCE)
+    for row in rewinds:
+        require(row.fields["copied"] > 0, "inactive copy frontier")
+        row.fields = {key: row.fields[key] for key in ("frames", "early_rewinds")}
+    fence["reuse"] = summary(rewinds, first, last, detail)
+    fence["notes"] = "Early rewinds count arena reuse. Copied and finished are asynchronous frontier snapshots."
+
+    records = summary(draws, first, last, detail)
+    totals = records["totals"]
+    require(totals["publications"] > 0 and totals["reservations"] > 0, "no published shared records")
+    records.update(mode=mode, source=(PRESENT, RAW, RECORDS), reserved_bytes=totals["reservations"] * 256)
+    if raw:
+        ready, views = totals["ready"], totals["projected_views"]
+        require(ready > 0 and views > 0, "no projected draw support")
+        records["ready_fraction"] = ready / (ready + totals["raw_fallback"])
+        records["net_srv_setters"] = totals["omitted_changes"] + totals["resume_savings"] - totals["resume_costs"]
+        records["notes"] = [
+            "Net compares the same graphics root against publishing the resolved SRVs. Negative means extra calls.",
+            "PSO changes include ordinary transitions. Recorder counters can straddle an interval boundary.",
+            "Counts refer to recording activity. They do not establish GPU execution, fidelity or speed."
+        ]
+    return dict(draw_records=records, record_pages=pages, copy_fence=fence)
+
+
+def _analyze(root, detail, records=None):
+    lines, first, last, play, report, sha = route(root, records=records)
     data = summarize(lines, first, last, play.windows, detail)
     enabled = v.load(root / "run.json")["env"].get("LARP_PROMOTED_PROGRAM") == "1"
     require(("promoted_srvs" in data) == enabled, "promoted SRV setting and evidence disagree")
@@ -368,10 +562,24 @@ def analyze(root, detail=False):
                          mouse=report["mouse"], profile=report["profile"], launcher_sha256=sha)
     data["pressure"] = report["telemetry"]
     data["stream_worker_unavailable"] = any("LARP_STREAM_CLOSE worker unavailable" in line for line in lines)
+    if records is not None:
+        expected, prepared = records
+        extra = prepared["supplemental"]
+        data["profile"] = dict(switches=expected, manifest=prepared["manifest"]["identity"], supplemental=extra)
+        data.update(record_windows(lines, first, last, play, report, extra["mode"], detail))
     require(not (root / "INVALID.txt").exists(), "invalidated diagnostic")
     return dict(score=False, run=root.name,
                 scope="Instrumented discovery only. Complete UTC report windows per source, independent clocks. "
                       "Gauges use all in-route snapshots. Thread-local counters can straddle boundaries.", **data)
+
+
+def analyze(root, detail=False):
+    return _analyze(root, detail)
+
+
+def analyze_records(root, expected_switches, prepared, *, detail=False):
+    """Require the frozen render04 B plan and independently verified full after.json."""
+    return _analyze(root, detail, (expected_switches, prepared))
 
 
 def main():

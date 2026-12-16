@@ -6,9 +6,11 @@ from pathlib import Path, PureWindowsPath
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import translation_runtime_report as rr
+import translation_history_audit as history
 import translation_variants as v
 
 
@@ -250,6 +252,154 @@ class Discovery(unittest.TestCase):
         self.assertEqual(result["per_frame"], dict(packed_saved_cuts=5, cuts=.08))
         self.assertEqual(result["totals"], dict(cuts=12))
         self.assertIsNone(rr.ratio(0, 0))
+
+
+class Records(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        text = synthetic(root)
+        digest = "a"*64
+        pairs = [f"{m:016x}+{p:016x}" for m, p in [(1, 2), (3, 4), (3, 5), (6, 7), (6, 8)]]
+        pilot = patch.object(history, "PILOT_PAIRS", v.fingerprint(pairs))
+        pilot.start()
+        self.addCleanup(pilot.stop)
+        self.plan = {k: ("adaptive" if k == "LARP_INDEXED_SRVS" else "1") for k in v.SWITCHES}
+        self.plan["LARP_DRAW_RECORDS"] = "biased-common:" + ",".join(pairs)
+        extra = dict(mode="biased-common", switches_sha256=v.fingerprint(self.plan), states_sha256=history.PILOT_STATES,
+                     blake3=digest, candidates=12, record=12, raw=12, count=24,
+                     by_mesh={h: dict(record=n, raw=n) for h, n in zip(pairs, [1, 1, 1, 3, 6])})
+        manifest = dict(identity=digest, sha256=digest, entries=87868)
+        self.prepared = dict(score=False, launch_eligible=True, manifest=manifest, accepted=90550, supplemental=extra)
+        meta = v.load(root / "run.json")
+        base = PureWindowsPath("C:/lab/variants/render04")
+        stage, local = base / "stage", PureWindowsPath("C:/lab") / root.name
+        meta["command"][0] = str(stage / "puffin.exe")
+        meta["prepared"] = dict(**manifest, path=str(base / "prepare-full-B"), accepted=90550, receipt=digest)
+        meta["grading"] = dict(trial=r"C:\trial\7c649c422f6208e4.pixel.dxil")
+        meta["env"].update({"LARP_" + k: str(stage / path) for k, path in v.ASSETS.items()})
+        meta["env"].update(self.plan, LARP_STAGING_COPY_FENCE="1", LARP_PROMOTED_PROGRAM="1",
+                           LARP_PREFIX_TIMES="1", LARP_FULLSCREEN_AFTER="pan+120", LARP_COPY_REPLAY_AFTER="pan+300",
+                           LARP_FULLSCREEN_TWIN=meta["grading"]["trial"], LARP_CACHE_DIR=str(base / "cache-B"),
+                           LARP_FULLSCREEN_CAPTURE=str(local / "grade.fsprobe"), LARP_COPY_REPLAY_CAPTURE=str(local / "copies.vku"),
+                           LARP_STREAM_TRACE=str(local / "stream.bin"))
+        save(root / "run.json", meta)
+        report = v.load(root / "discovery.json")
+        report["grading"].update(draw=dict(kind="direct", args=[3, 1, 0, 0]), target_changed=True,
+                                 size=[2560, 1440], capture_digests_verified=True, presents_at_record=1120)
+        report["copy"] = dict(first_frame=1300, frames=64)
+        report["cache"] = {}
+        rows = [
+            f'{t(3)} pipeline warm manifest: loaded, synthetic entries=87868 file="current" mode=On ms=1',
+            f"{t(25.01)} capture window anchored to scripted pan metered=909 queue=1000",
+            f"{t(27)} fullscreen inventory recorded before original draw presented=1120 table=true",
+            f"{t(28)} fullscreen inventory saved, replay remains disabled",
+            f"{t(30)} copy replay inventory saved",
+        ]
+        for i, phase in enumerate(("startup", "render phases")):
+            row = f'{t(4+i)} cache reuse checkpoint="{phase}" shader_hits=30 loaded_with_blob=6 '
+            row += " ".join(f"{k}=0" for k in v.COLD)
+            report["cache"][phase] = v.complete_report(row, (*v.COLD, "shader_hits", "loaded_with_blob"))
+            rows.append(row)
+        for line in text.splitlines():
+            rows.append(line)
+            now = line.split()[0]
+            if rr.REGIONS in line:
+                rows.append(f"{now} {rr.FENCE} copied=100 finished=96 early_rewinds=2")
+            if rr.PRESENT in line:
+                if now != t(23):
+                    rows.append(f"{now} {rr.PAGES} page_bytes=65536 limit_bytes=16777216 idle_bytes=0 "
+                                "held_bytes=65536 peak_charged_bytes=131072 pages=Counts { charged: 2, peak: 2, "
+                                "making: 1, retiring: 0, created: 1, reused: 0, freed: 0, at_limit: 0, under_pressure: 0, "
+                                "make_failed: 0, list_full: 0, storage_failed: 0 }")
+                rows.append(f"{now} {rr.RAW} counts=[0, 10, 2, 20, 7, 3, 1, 2]")
+                rows.append(f"{now} {rr.RECORDS} counts=[0, 0, 12, 0, 12]")
+            if rr.STREAM in line:
+                rows.append(f"{now} {rr.PROJECTION} stages=14.00 fallback=6.00 failed=0.00 rows=100.00 fed=25.00 "
+                            "staged=10.00 bundles=10.00 reused=2.00 compiled_total=5 live_bytes=200 peak_bytes=400")
+        for label in (rr.RECORDS, rr.RAW, rr.FENCE, rr.PAGES):
+            report["route_report_counts"][label] = sum(
+                label in s and at(25) <= v.stamp(s.split()[0]) <= at(135) for s in rows)
+        save(root / "discovery.json", report)
+        self.text = "\n".join(sorted(rows, key=lambda s: v.stamp(s.split()[0])))
+        (root / "launcher.log").write_text(self.text)
+        seal(root)
+
+    def analyze(self):
+        return rr.analyze_records(self.root, self.plan, self.prepared, detail=True)
+
+    def test_complete_windows_and_signed_setter_change(self):
+        self.assertRaises(ValueError, rr.analyze, self.root)
+        result = self.analyze()
+        self.assertFalse(result["score"])
+        draw = result["draw_records"]
+        self.assertEqual(draw["frames"], 1050)
+        self.assertEqual(draw["net_srv_setters"], 21 * (7 + 1 - 2))
+        self.assertEqual(draw["ready_fraction"], 10/12)
+        self.assertEqual(result["record_pages"]["delta"]["created"], 0)
+        self.assertEqual(result["copy_fence"]["reuse"]["totals"]["early_rewinds"], 220)
+        self.assertEqual(result["copy_fence"]["delta"], dict(copied=0, finished=0))
+        path = self.root / "launcher.log"
+        path.write_text(self.text.replace("20, 7, 3, 1, 2]", "20, 0, 3, 0, 1]"))
+        seal(self.root)
+        self.assertEqual(self.analyze()["draw_records"]["net_srv_setters"], -21)
+
+    def test_singleton_requires_both_arrays_even_before_first_bank(self):
+        row = f"{t(23)} present interval sequence"
+        singleton = f"{t(21)} present interval sequence end=839 dropped=0 indirect=0 us=[100000]\n"
+        arrays = (f"{t(21)} {rr.RAW} counts=[0, 0, 0, 0, 0, 0, 0, 0]\n"
+                  f"{t(21)} {rr.RECORDS} counts=[0, 0, 0, 0, 0]\n")
+        path = self.root / "launcher.log"
+        path.write_text(self.text.replace(row, singleton + arrays + row))
+        seal(self.root)
+        self.assertEqual(self.analyze()["draw_records"]["frames"], 1050)
+        for omit in (rr.RECORDS, rr.RAW):
+            path.write_text(self.text.replace(row, singleton + arrays.replace(omit, "omitted") + row))
+            seal(self.root)
+            self.assertRaises(ValueError, self.analyze)
+
+    def test_invalid_measurement_and_coverage(self):
+        for original, bad in (
+            ("loaded_with_blob=6", "loaded_with_blob=0"), ("shader_misses=0", "shader_misses=1"),
+            (t(38) + " " + rr.RAW, t(38) + " missing"), (rr.FENCE, "absent"),
+            ("peak_charged_bytes=131072", "peak_charged_bytes=0"), ("making: 1", "making: 0"),
+            ("0, 10, 2, 20", "0, 0, 12, 0"), ("0, 0, 12, 0, 12", "0, 0, 0, 0, 0"),
+            ("0, 10, 2, 20", "0, 10, 2, 20, 7"), ("early_rewinds=2", "early_rewinds=-1"),
+            ("0, 10, 2, 20", "0, 10, 2, 18446744073709551616"),
+        ):
+            with self.subTest(original=original):
+                self.assertIn(original, self.text)
+                (self.root / "launcher.log").write_text(self.text.replace(original, bad))
+                seal(self.root)
+                self.assertRaises(ValueError, self.analyze)
+
+    def test_pins_profile_and_preparation(self):
+        changes = [patch.dict(self.prepared, accepted=0), patch.dict(self.prepared, launch_eligible=False),
+                   patch.dict(self.prepared["supplemental"], count=23),
+                   patch.dict(self.prepared["supplemental"], switches_sha256="f"*64),
+                   patch.dict(self.prepared["manifest"], identity="f"*64),
+                   patch.dict(self.plan, LARP_INDEXED_SRVS="1")]
+        for changed in changes:
+            with changed:
+                self.assertRaises(ValueError, self.analyze)
+        for file, k, changes in [
+            ("run", "env", dict(LARP_DRAW_RECORDS="fixed", LARP_STAGING_COPY_FENCE="0",
+                                LARP_UNKNOWN="1", LARP_CACHE_DIR=r"C:\trial")),
+            ("discovery", "grading", dict(twin=dict(exact=False), target_changed=False,
+                                         draw=dict(kind="unknown", args=[]))),
+        ]:
+            path = self.root / (file + ".json")
+            item = v.load(path)
+            for key, value in changes.items():
+                with patch.dict(item[k], {key: value}):
+                    save(path, item)
+                    seal(self.root)
+                    self.assertRaises(ValueError, self.analyze)
+            save(path, item)
+        seal(self.root)
+        (self.root / "INVALID.txt").write_text("invalidated")
+        self.assertRaises(ValueError, self.analyze)
 
 
 if __name__ == "__main__":

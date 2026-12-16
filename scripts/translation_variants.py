@@ -84,6 +84,31 @@ def fingerprint(obj):
     return sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+# Optional host PSOs have independent preparation receipts. Keep these
+# separate from compiler SWITCHES and from every scored plan.
+RAW_RECORD_MODES = frozenset(("fed", "fed0", "common", "biased", "biased-common"))
+
+
+def draw_records(value):
+    """Decode an exact LARP_DRAW_RECORDS plan. An empty set selects all meshes."""
+    require(isinstance(value, str) and value, "empty draw record plan")
+    head, colon, tail = value.partition(":")
+    if head in RAW_RECORD_MODES or head in ("inline", "fixed"):
+        mode = head
+        targets = tail if colon else "1"
+    else:
+        require(not colon, "unknown draw record mode")
+        mode, targets = "1", head
+    if targets == "1":
+        return mode, frozenset()
+    hashes = targets.split(",")
+    paired = "+" in targets
+    term = r"[a-f0-9]{16}\+[a-f0-9]{16}" if paired else r"[a-f0-9]{16}"
+    require(all(re.fullmatch(term, h) for h in hashes) and (not paired or hashes == sorted(hashes))
+            and len(set(hashes)) == len(hashes), "bad mesh hash list")
+    return mode, frozenset(hashes)
+
+
 def validate_plan(plan):
     require(isinstance(plan, dict) and set(plan) == {"A", "B"} and plan["A"] != plan["B"],
             "declare distinct, exact A and B compiler switch maps")

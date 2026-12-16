@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import tempfile
@@ -65,17 +66,21 @@ class History(unittest.TestCase):
                      "--settings", str(self.settings), "--jobs", "2"]
         # First two graphics states share a target. Only the second recorded
         # a mask. A third state with another target must remain unmasked.
-        vs, ms, cs, vs2 = [b"DXBC" + bytes([i]) for i in range(4)]
-        stages = [(0, vs, 28), (5, cs, None), (7, ms, 28), (0, vs2, 10)]
-        shaders = b"VICPSHD1" + b"".join(record(data) for _, data, _ in stages)
+        vs, ms, cs, ms2, ps = [b"DXBC" + bytes([i]) for i in range(5)]
+        self.targets = [a.b3(body).hexdigest()[:16] for body in (ms, ms2)]
+        stages = [(0, vs, 28), (5, cs, None), (7, ms, 28), (7, ms2, 10)]
+        shaders = b"VICPSHD1" + b"".join(record(data) for _, data, _ in stages) + record(ps)
         pipelines = b"VICPSOS1"
         for i, data, target in stages:
             name = int(a.b3(data).hexdigest()[:16], 16)
-            body = struct.pack("<BBQB", 1, i, name, int(i != 5))
+            body = struct.pack("<BBQ", 2 if i == 7 else 1, i, name)
+            if i == 7:
+                body += struct.pack("<BQ", 1, int(a.b3(ps).hexdigest()[:16], 16))
+            body += bytes([int(i != 5)])
             if i != 5:
                 body += struct.pack("<II9I", 15, 36, target, *([0]*7), 1) + struct.pack("<III", 16, 4, 45)
             pipelines += record(body)
-        self.vs, self.ms, self.vs2 = "1"*32, "2"*32, "3"*32
+        self.vs, self.ms, self.ms2 = "1"*32, "2"*32, "3"*32
         self.cs = a.b3(b"compute" + a.b3(cs).hexdigest()[:16].encode()).hexdigest()[:32]
         self.vq, self.mq = (a.b3((k + " quad mask").encode()).hexdigest()[:32] for k in (self.vs, self.ms))
         draw = (self.ms + "\n" + self.mq + "\n").encode()
@@ -83,10 +88,10 @@ class History(unittest.TestCase):
         data = dict(zip(v.HISTORY, [pipelines, shaders, draw, masks]))
         self.catalog.write_text("index\tkey\tknown\tdepth\tstate\tfamily\tproducer\tpixel\tcut\tsibling\trelated\n"
                                 + "".join(f"{i}\t{k}\t{int(i == 2)}\t0\t0\t0\t0\t0\t0\t0\t0\n"
-                                          for i, k in ((0, self.vs), (2, self.ms), (3, self.vs2)))
+                                          for i, k in ((0, self.vs), (2, self.ms), (3, self.ms2)))
                                 + "#end\t4\t3\t2\t1\n", encoding="ascii")
         self.old, self.new, self.cname = "a"*32, "b"*32, "c"*32
-        self.keys = (self.vs, self.ms, self.vq, self.mq, self.vs2)
+        self.keys = (self.vs, self.ms, self.vq, self.mq, self.ms2)
         for directory in (self.cache, self.seed):
             for file, value in data.items():
                 write(directory / "pipelines" / file, value)
@@ -125,11 +130,11 @@ class History(unittest.TestCase):
             f"history inputs cache={self.cache} pack={self.pack} settings_blake3={cfg['settings']}",
             *(f"history file={k} bytes={(self.cache / 'pipelines' / k).stat().st_size} blake3={h}"
               for k, h in self.pre["history"].items()),
-            "history checked records=4 compute=1 graphics=3 containers=4 drawn=2 quad_keys=1",
+            "history checked records=4 compute=1 graphics=3 containers=5 drawn=2 quad_keys=1",
             f"history adapter view_heap_limit=999999 view_title_limit=606782 wave32=true wave_max=32 replacement_blake3={'4'*64}",
             "history plan jobs=6 quad_mask_variants=2 matching_replacements=1",
             f"history selected={n} workers=2 smoke={str(smoke).lower()}",
-            f"history requested={n} accepted={n} compute=1 vertex={n-4} mesh=1 vertex_quad=1 mesh_quad=1 "
+            f"history requested={n} accepted={n} compute=1 vertex=1 mesh={n-4} vertex_quad=1 mesh_quad=1 "
             f"replacement_stages=1 fallback_stages=0 lean_stages=0 run_own=0 reusable_names={n-1}",
             "history writer unsent=0 CacheSummary { shader_hits: 6, shader_misses: 1, shader_store_failures: 0, "
             f"loaded_with_blob: {n-2}, made_without: 2, no_entry: 2, damaged: 0, refused: 0, written: 2, "
@@ -170,6 +175,161 @@ class History(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.post()
 
+    def host_fixture(self, spec, smoke=False, files=("d", "e")):
+        self.env[a.RECORDS] = spec
+        self.run_fixture(smoke)
+        self.raw, self.record = "d"*32, "e"*32
+        self.host_log = self.log.read_text()
+        self.writes = 2 + len(files)
+        for letter in files:
+            write(shard(self.cache, letter*32), blob(letter.encode()))
+
+    def receipts(self, rows):
+        # Construct the bytes and totals independently, including the case
+        # where multiple jobs reuse the same driver file.
+        records = ["\t".join(row) + "\n" for row in rows]
+        digest = a.b3("".join(records).encode()).hexdigest()
+        proof = "".join("history supplemental_mapping=" + row for row in records)
+        proof += f"history supplemental_count={len(rows)} supplemental_blake3={digest}\n"
+        n = len(self.graphics) + 1
+        text = self.host_log.replace(f"loaded_with_blob: {n-2}", f"loaded_with_blob: {n+len(rows)-self.writes}")
+        for field in ("made_without", "no_entry", "written"):
+            text = text.replace(field + ": 2", f"{field}: {self.writes}")
+        marker = "history manifest_parts " if self.pre["limit"] is None else "history smoke complete "
+        self.log.write_text(text.replace(marker, proof + marker))
+
+    def test_host_programs_change_manifest_only_and_stay_outside_score_arms(self):
+        plain = a.before(*self.args)["config"]
+        for mode in ("fixed", "common", "biased", "biased-common", "fed", "fed0", "inline", "1"):
+            for value in (mode, (mode + ":" if mode != "1" else "") + ",".join(self.targets)):
+                self.assertTrue(a.supported_switch(a.RECORDS, value))
+                self.assertEqual(v.draw_records(value), (mode, frozenset(self.targets if "," in value else [])))
+                self.assertRaises(ValueError, v.validate_plan, {"A": {}, "B": {a.RECORDS: value}})
+        for bad in ("", "inline:", "raw", "biased:A", "biased:0", "fixed:1:1",
+                    "1:" + self.targets[0], "fed0:" + self.targets[0] + ",",
+                    "fed:" + "A"*16, "biased-common:" + ",".join(self.targets*2)):
+            with patch.dict(self.env, {a.RECORDS: bad}):
+                self.assertFalse(a.supported_switch(a.RECORDS, bad))
+                self.assertRaises(ValueError, a.before, *self.args)
+        with patch.dict(self.env, {a.RECORDS: "common:" + "0"*16}):
+            self.assertRaises(ValueError, a.before, *self.args)
+        self.host_fixture("biased-common:" + ",".join(self.targets))
+        cfg = self.pre["config"]
+        self.assertEqual(cfg["translation"], plain["translation"])
+        self.assertEqual(cfg["blob_env"], {**plain["blob_env"], a.RECORDS: self.env[a.RECORDS]})
+        self.receipts([(k, role, name) for k in (self.ms, self.ms2)
+                       for role, name in (("raw", self.raw), ("record", self.record))])
+        result = self.post()
+        self.assertEqual(result["distinct_driver_names"], 5)
+        self.assertEqual(result["manifest"]["entries"], 5)
+        self.assertEqual(result["supplemental"]["count"], 4)
+        self.assertEqual(result["supplemental"]["by_mesh"], dict.fromkeys(self.targets, dict(record=1, raw=1)))
+        self.env[a.RECORDS] = "biased"
+        self.reject()
+
+    def test_host_mapping_cannot_authorize_another_job_or_driver(self):
+        self.host_fixture("biased:" + self.targets[0])
+        raw, record = (self.ms, "raw", self.raw), (self.ms, "record", self.record)
+        self.receipts([raw, record])
+        self.assertTrue(self.post()["launch_eligible"])
+        saved = self.log.read_text()
+        for old, new in (("supplemental_count=2", "supplemental_count=1"),
+                         ("supplemental_blake3=", "supplemental_blake3=0"),
+                         ("loaded_with_blob: 4", "loaded_with_blob: 3"),
+                         ("supplemental_mapping=", "missing=")):
+            self.log.write_text(saved.replace(old, new))
+            self.reject()
+        for job in (self.vs, self.cs, self.ms2, self.mq, self.vq):
+            self.receipts([(job, "raw", self.raw), (job, "record", self.record)])
+            self.reject()
+        for rows in ([record, raw], [raw, raw], [record, record], [raw], [record],
+                     [(self.ms, "raw", self.old), record], [(self.ms, "raw", self.record), record],
+                     [(self.ms, "raw", "f"*32), record]):
+            self.receipts(rows)
+            self.reject()
+        self.receipts([raw, record])
+        shard(self.cache, self.raw).unlink()
+        self.reject()
+
+    def test_pair_filter_selects_both_stages_in_canonical_order(self):
+        ps = a.b3(b"DXBC\x04").hexdigest()[:16]
+        pairs = sorted(h + "+" + ps for h in self.targets)
+        for bad in (pairs[::-1], [pairs[0], pairs[0]], [pairs[0], self.targets[1]],
+                    [pairs[0] + "+" + ps], [self.targets[0] + "+" + self.targets[1]]):
+            with patch.dict(self.env, {a.RECORDS: "common:" + ",".join(bad)}):
+                self.assertRaises(ValueError, a.before, *self.args)
+        spec = "biased-common:" + ",".join(pairs)
+        self.host_fixture(spec)
+        self.receipts([(k, role, name) for k in (self.ms, self.ms2)
+                       for role, name in (("raw", self.raw), ("record", self.record))])
+        info = self.post()["supplemental"]
+        self.assertEqual(info["by_mesh"], dict.fromkeys(pairs, dict(record=1, raw=1)))
+        self.assertEqual(info["states_sha256"], v.fingerprint(
+            {self.ms: [self.targets[0], ps], self.ms2: [self.targets[1], ps]}))
+        self.assertEqual(info["switches_sha256"], v.fingerprint(
+            {"LARP_DENSE_USER_DATA": "1", a.RECORDS: spec}))
+
+    def test_smoke_skips_unselected_draw_record_work(self):
+        self.host_fixture("fed:" + self.targets[1], smoke=True, files=())
+        self.receipts([])
+        result = self.post()
+        self.assertFalse(result["launch_eligible"])
+        self.assertEqual(result["supplemental"]["candidates"], 0)
+        self.assertEqual(result["supplemental"]["count"], 0)
+        self.log.write_text(self.host_log)
+        self.reject()
+        for key in (self.ms, self.ms2):
+            self.receipts([(key, "record", self.record)])
+            self.reject()
+
+    def test_smoke_allows_only_covered_supplemental_key(self):
+        self.host_fixture("fed", smoke=True)
+        self.receipts([(self.ms, "raw", self.raw), (self.ms, "record", self.record)])
+        self.assertFalse(self.post()["launch_eligible"])
+        self.receipts([(self.ms2, "raw", self.raw), (self.ms2, "record", self.record)])
+        self.reject()
+
+    def test_full_requires_requested_projection_for_each_filtered_mesh(self):
+        self.host_fixture("common:" + ",".join(self.targets))
+        self.receipts([(self.ms, "raw", self.raw), (self.ms, "record", self.record),
+                       (self.ms2, "record", self.record)])
+        self.reject()
+        self.receipts([(self.ms, "raw", self.raw), (self.ms2, "record", self.record)])
+        self.reject()
+
+    def test_fixed_cannot_authorize_raw(self):
+        self.host_fixture("fixed", files=("e",))
+        self.receipts([(self.ms, "record", self.record)])
+        self.assertTrue(self.post()["launch_eligible"])
+        self.receipts([(self.ms, "raw", self.record)])
+        self.reject()
+
+    def test_requested_mode_never_launches_without_a_successful_record(self):
+        self.host_fixture("1", files=())
+        self.receipts([])
+        self.reject()
+
+    def test_only_pinned_cohort_requires_every_pair_and_state(self):
+        plan = "fixed:" + self.targets[0]
+        self.env[a.RECORDS] = plan
+        pilot = v.fingerprint(self.targets[:1])
+        with patch.object(a, "PILOT_MESHES", pilot):
+            self.assertRaisesRegex(ValueError, "wrong render04", a.before, *self.args)
+        # Two states of a single requested mesh, one successful record.
+        # Legal for a generic filter. Incomplete on a prequalified set.
+        rows = f"{self.ms}\trecord\t{'d'*32}\n"
+
+        def read():
+            sequence = iter((f"supplemental_mapping={rows.strip()}",
+                             "supplemental_count=1 supplemental_blake3=" + a.b3(rows.encode()).hexdigest()))
+            return lambda pattern: re.fullmatch(pattern, next(sequence)).groups()
+
+        jobs = {self.ms: self.targets[0], self.ms2: self.targets[0]}
+        args = plan, jobs, dict.fromkeys(jobs, self.old), {self.old}, 1, False
+        self.assertEqual(a.supplementals(read(), *args)[1]["record"], 1)
+        with patch.object(a, "PILOT_MESHES", pilot):
+            self.assertRaisesRegex(ValueError, "partial render04", a.supplementals, read(), *args)
+
     def test_full_expansion_and_legal_sharing(self):
         self.run_fixture()
         report = self.post()
@@ -184,7 +344,7 @@ class History(unittest.TestCase):
         self.run_fixture(True)
         self.assertFalse(self.post()["launch_eligible"])
         saved = self.log.read_text()
-        self.log.write_text(saved.replace(self.vq, self.vs2))
+        self.log.write_text(saved.replace(self.vq, self.ms2))
         self.reject()
         self.log.write_text(saved)
         manifest(self.cache, "d"*64, self.graphics)

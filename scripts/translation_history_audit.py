@@ -36,6 +36,24 @@ CLASSES = ("compute", "vertex", "mesh", "vertex_quad", "mesh_quad")
 HEX = "[a-f0-9]{32}"
 CAPS = (128, 512, 16, 16)
 SWITCHES = v.SWITCHES
+RECORDS = "LARP_DRAW_RECORDS"
+# Chosen render04 experiment only. SHA-256 of the sorted MS allowlist
+# and of the frozen mapping from all twelve matching nonquad PSO keys
+# to [mesh, pixel]. Five distinct pairs share those three mesh hashes.
+PILOT_MESHES = "412cca5ea001e0337072f8f05982e9fd03abae5be72703fb76008a0f7d5a9f69"
+PILOT_PAIRS = "324753a1ba0e1b7b6acff303c673cd123b5affa70481888165829477eac2cd3b"
+PILOT_STATES = "0d7be1f3cd4eda40025bf3691d2e5cfa69ce7f58c1e754788b317f5c140305ee"
+
+
+def supported_switch(key, value):
+    """Offline preparation only. Host siblings change blob_env, not the shader key."""
+    if key == RECORDS:
+        try:
+            v.draw_records(value)
+        except ValueError:
+            return False
+        return True
+    return value in SWITCHES.get(key, ())
 
 
 def b3(data=b""):
@@ -214,9 +232,9 @@ def census(seed, catalog, published):
         short = b3(data).hexdigest()[:16]
         require(short not in containers and data.startswith(b"DXBC"), "ambiguous shader prefix or bad tag")
         containers[short] = None
-    groups, base = {}, []
+    groups, base, mesh_pairs = {}, [], {}
     for i, body in enumerate(streams.records(directory / v.HISTORY[0], b"VICPSOS1")):
-        streams.pair(body)
+        pair = streams.pair(body)
         end = 1 + 9 * body[0]
         stages = dict(struct.iter_unpack("<BQ", body[1:end]))
         for stage, h in stages.items():
@@ -232,6 +250,8 @@ def census(seed, catalog, published):
         require(row.known == (row.key in drawn or row.key in masks or quad(row.key) in drawn),
                 "drawn history disagrees with graphics catalog")
         groups[row.key] = targets(body[end+1:])
+        if pair is not None:
+            mesh_pairs[row.key] = pair
         base.append((row.key, "mesh" if 7 in stages else "vertex"))
     require(None not in containers.values() and
             footer == dict(records=len(base), keys=len(groups), draws=len(drawn), masks=len(masks)),
@@ -245,7 +265,7 @@ def census(seed, catalog, published):
     require(len(dict(work)) == len(work) and drawn <= dict(work).keys(), "ambiguous or missing title key")
     counts = dict(records=len(base), compute=len(base)-len(groups), graphics=len(groups),
                   containers=len(containers), drawn=len(drawn), quad_keys=len(masks))
-    return counts, work
+    return counts, work, mesh_pairs
 
 
 def select(work, limit):
@@ -283,7 +303,7 @@ def options(argv, env):
         if key in actual:
             require(Path(actual[key]).is_absolute(), "nonabsolute path")
             expected[key] = actual[key]
-    treatment = {k: val for k, val in actual.items() if val in SWITCHES.get(k, ())}
+    treatment = {k: val for k, val in actual.items() if supported_switch(k, val)}
     require(actual == {**expected, **treatment} and
             ("LARP_INDEXED_SRVS" not in treatment or "LARP_DENSE_USER_DATA" in treatment),
             "unexpected profile or experiment")
@@ -318,6 +338,9 @@ def source_settings(stage, env):
         h.update(part(name.encode()))
         h.update(b"\1" + part(env[name].encode()) if name in env else b"\0")
     pairs = sorted((k, value) for k, value in env.items() if k not in ignored and not k.startswith(prefixes))
+    if RECORDS in env:
+        require(supported_switch(RECORDS, env[RECORDS]) and RECORDS not in switches
+                and RECORDS in dict(pairs), "draw records must be a manifest-specific host setting")
     return dict(translation=h.hexdigest(), source=[v.digest(gpu), v.digest(shader)], blob_env=dict(pairs))
 
 
@@ -376,14 +399,29 @@ def check(seed, catalog, env, argv, post):
     require(proof == ledger(cache), "different ledgers")
     frozen, original = publication(seed, True)
     require(frozen["sha256"] == PINS["manifest"], "unexpected seed manifest")
-    counts, work = census(seed, catalog, original)
+    counts, work, mesh_pairs = census(seed, catalog, original)
     selected = select(work, limit)
+    eligible = {}
+    if RECORDS in active:
+        _, targets = v.draw_records(active[RECORDS])
+        paired = "+" in active[RECORDS]
+        labels = {k: "+".join(pair) if paired else pair[0] for k, pair in mesh_pairs.items()}
+        require(targets <= set(labels.values()), "requested mesh or pair absent from MS+PS history")
+        if v.fingerprint(sorted(targets)) in (PILOT_MESHES, PILOT_PAIRS):
+            matched = {k: pair for k, pair in mesh_pairs.items() if labels[k] in targets}
+            require(v.fingerprint(matched) == PILOT_STATES, "wrong render04 mesh/pixel state cohort")
+        # Start with the selected *jobs*. In particular, never authorize
+        # their quad siblings, unselected smoke jobs or single-stage meshes.
+        eligible = {k: labels[k] for k, kind in selected
+                    if kind == "mesh" and k in labels and (not targets or labels[k] in targets)}
     cfg = configuration(exe, settings, env, active)
     published, graphics = publication(cache, post and limit is None)
     base = dict(version=1, command=v.fingerprint(argv), profile=v.fingerprint(active), pins=v.fingerprint(PINS),
                 seed=str(seed), catalog=str(catalog), history=proof, config=cfg, counts=counts, jobs=len(work),
                 classes=dict(Counter(kind for _, kind in work)), selected=len(selected), limit=limit,
                 launch_eligible=False)
+    if RECORDS in active:
+        base["record_states_sha256"] = v.fingerprint({k: mesh_pairs[k] for k in eligible})
     update = {}
     for driver in (True, False):
         kind = "blobs" if driver else "shaders"
@@ -401,7 +439,7 @@ def check(seed, catalog, env, argv, post):
         else:
             update[kind]["keys_blake3"] = b3("".join(k + "\n" for k in sorted(new)).encode()).hexdigest()
             update[kind]["entries_blake3"] = mapping({k: actual[k][1] for k in new})
-    return base, selected, original, published, graphics, all_names, added, update
+    return base, selected, original, published, graphics, all_names, added, update, eligible
 
 
 def before(seed, catalog, env, argv):
@@ -418,7 +456,48 @@ def mapping(pairs):
     return b3("".join(f"{k}\t{n}\n" for k, n in sorted(pairs.items())).encode()).hexdigest()
 
 
-def reports(lines, argv, env, baseline, selected, published, graphics, all_names, added, shader_entries):
+def supplementals(read, spec, eligible, graphics, ordinary, count, smoke):
+    """Verify per-creation coverage separately from deduplicated files."""
+    mode, targets = v.draw_records(spec)
+    raw = mode in v.RAW_RECORD_MODES
+    require(0 <= count <= len(eligible) * (2 if raw else 1), "impossible supplemental creation count")
+    previous = None
+    digest = b3()
+    rows = {"record": {}, "raw": {}}
+    for _ in range(count):
+        key, role, name = read(fr"supplemental_mapping=({HEX})\t(record|raw)\t({HEX})")
+        require(previous is None or previous < (key, role), "duplicate or unsorted host PSO mapping")
+        require(key in eligible and key in graphics and name not in ordinary,
+                "unselected or aliased host PSO")
+        previous = key, role
+        rows[role][key] = name
+        digest.update(f"{key}\t{role}\t{name}\n".encode("ascii"))
+    value = digest.hexdigest()
+    read(fr"supplemental_count={count} supplemental_blake3={value}")
+    records, projected = rows["record"], rows["raw"]
+    require((raw or not projected) and projected.keys() <= records.keys(),
+            "projected PSO without shared record or matching mode")
+    names = set(records.values())
+    require(names.isdisjoint(projected.values()), "projected PSO aliases a shared record")
+    names.update(projected.values())
+    if not smoke:
+        # A requested mesh can have many states, only some of which admit
+        # this ABI. Require an actual PSO of the requested kind for each
+        # explicit hash, without treating ineligible states as covered.
+        jobs = projected if raw else records
+        reached = {eligible[k] for k in jobs}
+        require(reached and targets <= reached, "missing requested host PSO coverage")
+        if v.fingerprint(sorted(targets)) in (PILOT_MESHES, PILOT_PAIRS):
+            require(jobs.keys() == eligible.keys(), "partial render04 host PSO coverage")
+    info = dict(count=count, blake3=value, mode=mode, candidates=len(eligible),
+                record=len(records), raw=len(projected), distinct_driver_names=len(names))
+    if targets:
+        counts = {role: Counter(eligible[k] for k in jobs) for role, jobs in rows.items()}
+        info["by_mesh"] = {h: {role: hits[h] for role, hits in counts.items()} for h in sorted(targets)}
+    return names, info
+
+
+def reports(lines, argv, env, baseline, selected, published, graphics, all_names, added, shader_entries, eligible):
     exe, cache, settings, jobs, limit, active = options(argv, env)
     require(not any(re.search(r"\bERROR\b|panicked at", line) for line in lines), "process errors")
     device = v.one(lines, "host device: selected hardware adapter")
@@ -471,9 +550,10 @@ def reports(lines, argv, env, baseline, selected, published, graphics, all_names
     require(max(stages.values()) <= 2*n and (limit or stages["replacement_stages"]), "unexpected stage counts")
     pattern = r"writer unsent=0 CacheSummary \{ " + ", ".join(fr"{k}: (\d+)" for k in WRITER) + r" \}"
     writer = dict(zip(WRITER, map(int, read(pattern))))
+    extra = writer["loaded_with_blob"] + writer["made_without"] - n
     require(not any(writer[k] for k in WRITER if k not in (
         "shader_hits", "shader_misses", "loaded_with_blob", "made_without", "no_entry", "written"))
-        and writer["loaded_with_blob"] + writer["made_without"] == n
+        and (extra == 0 or (RECORDS in active and extra > 0))
         and writer["made_without"] == writer["no_entry"] and writer["no_entry"] >= writer["written"] == len(added),
         "incomplete writer receipts")
     replaced, = read(r"replacements replaced=(\d+) refused=0 untranslated=0")
@@ -498,6 +578,14 @@ def reports(lines, argv, env, baseline, selected, published, graphics, all_names
     pairs = mapping(graphics)
     exact(f"mapping_blake3={pairs} compute_blake3={compute_keys}")
     names = set(graphics.values()) | set(binds.values())
+    optional = {}
+    if RECORDS in active:
+        more, optional["supplemental"] = supplementals(
+            read, active[RECORDS], eligible, graphics, names, extra, limit is not None)
+        optional["supplemental"]["states_sha256"] = baseline["record_states_sha256"]
+        optional["supplemental"]["switches_sha256"] = v.fingerprint(
+            {k: value for k, value in active.items() if supported_switch(k, value)})
+        names.update(more)
     require(added <= names <= all_names, "unbacked mapping or unaccounted driver file")
     if limit:
         exact("smoke complete manifest_entries=0")
@@ -511,7 +599,7 @@ def reports(lines, argv, env, baseline, selected, published, graphics, all_names
     require(next(evidence, None) is None, "unexpected trailing history record")
     return dict(accepted=n, classes=counts, choices=stages, replaced=int(replaced), writer=writer,
                 workers=int(workers), mapping_blake3=pairs, compute_mapping_blake3=compute_mapping,
-                compute_blake3=compute_keys, distinct_driver_names=len(names))
+                compute_blake3=compute_keys, distinct_driver_names=len(names), **optional)
 
 
 def after(seed, catalog, env, argv, baseline, log, returncode):
@@ -520,10 +608,11 @@ def after(seed, catalog, env, argv, baseline, log, returncode):
     log = Path(log)
     require(0 < plain(log) <= 128 << 20, "empty or oversized log")
     raw = log.read_bytes()
-    base, selected, original, published, graphics, names, added, update = check(seed, catalog, env, argv, True)
+    base, selected, original, published, graphics, names, added, update, eligible = check(
+        seed, catalog, env, argv, True)
     require(base == baseline, "trusted preparation inputs changed")
     info = reports(raw.decode("utf-8-sig").splitlines(), argv, env, base, selected, published,
-                   graphics, names, added, update["shaders"])
+                   graphics, names, added, update["shaders"], eligible)
     stable = sum(original[k] == value for k, value in graphics.items())
     return dict(version=1, launch_eligible=published is not None, score=False, before=v.fingerprint(base),
                 log_blake3=b3(raw).hexdigest(), manifest=published, graphics_unchanged=stable,
