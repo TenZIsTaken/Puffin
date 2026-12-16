@@ -1,6 +1,12 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Engine build": "引擎版本",
+  "Original": "原版",
+  "Optimized": "最佳化版",
+  "Use bundled builds": "使用隨附版本",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "最佳化版需要將 puffin-optimized.exe 和 puffin.exe 放在同一個資料夾。",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "最佳化版是實驗性版本。它會按處理成本排定工作，並在繪圖呼叫中重複使用鎖定。兩個版本共用存檔，但使用各自的快取。",
   "Apply FSR preset": "套用 FSR 預設",
   "Check setup again after changing the runner or paths.": "變更相容層或路徑後請重新檢查設定。",
   "Check the runner in System before playing.": "開始遊戲前請在「系統」中檢查相容層。",

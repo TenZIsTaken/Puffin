@@ -1,4 +1,5 @@
 import { gameTabPathKeys, pathFields, pathsReady } from './controls'
+import { invalidateEngineChecks } from './engine-build'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { refreshBindings } from './pages/keybinds'
@@ -19,15 +20,21 @@ async function refreshReady(): Promise<void> {
   const snapshot = allKeys.map(k => state.config.paths[k])
 
   const game = state.config.linux?.gameFile || state.config.paths.gameDir
+  const platform = state.boot?.platform
+  const availability = !state.config.linux && platform?.optimizedAvailable != null
+    ? invoke<boolean>('optimized_available', { path: state.config.paths.larpExe }).catch(() => false) : undefined
   const results = await Promise.allSettled(
     allKeys.map((key, i) => key === 'gameDir' && snapshot[i] && (!state.ready || state.firstRunPending)
       ? invoke<string | null>('inspect_game_dir', { path: game })
       : invoke<void>('check_path', { key, path: key === 'gameDir' ? game : snapshot[i] })),
   )
 
+  const optimized = await availability
   if (game !== (state.config.linux?.gameFile || state.config.paths.gameDir)) return
   if (allKeys.some((k, i) => state.config.paths[k] !== snapshot[i])) return
 
+  const buildChanged = optimized != null && platform.optimizedAvailable !== optimized
+  if (buildChanged) platform.optimizedAvailable = optimized
   const wasReady = state.ready
   allKeys.forEach((key, i) => {
     const field = pathFields.find(f => f.key === key)!
@@ -51,7 +58,7 @@ async function refreshReady(): Promise<void> {
 
   state.ready = pathsReady('play', state.pathStates)
   if (!state.ready) state.firstRunPending = true
-  if (state.tab === 'Play' && (wasReady !== state.ready || state.firstRunPending)) {
+  if (state.tab === 'Play' && (buildChanged || wasReady !== state.ready || state.firstRunPending)) {
     views.renderPane()
   } else if (state.tab === 'Play') {
     updateFactsBar()
@@ -187,6 +194,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (reloadBindings) await refreshBindings()
     if (key === 'larpExe') {
+      if (!state.config.linux && state.boot?.platform?.optimizedAvailable != null) invalidateEngineChecks()
       state.packages = []
       state.runtimesChecked = false
       state.runtimeRequest++

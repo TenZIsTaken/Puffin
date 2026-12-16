@@ -803,6 +803,12 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   gap: 18px;
 }
 
+fieldset.quick-item {
+  margin: 0;
+  min-inline-size: 0;
+  border: 0;
+}
+
 .section-head {
   display: flex;
   align-items: baseline;

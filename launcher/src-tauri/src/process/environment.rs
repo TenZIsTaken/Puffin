@@ -100,12 +100,51 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
+// The same shader compiler inputs must reach Play, offline preparation and
+// compatibility translation. Device, quality and worker settings stay with
+// the user. None of the performance capture environment is needed here.
+#[cfg(windows)]
+pub(super) const OPTIMIZED_ENV: &[(&str, &str)] = &[
+    ("LARP_MESH_FINAL_INDICES", "1"),
+    ("LARP_MESH_SCHEDULE", "1"),
+    ("LARP_MESH_EARLY_COUNTS", "1"),
+    ("LARP_DENSE_USER_DATA", "1"),
+    ("LARP_BOUNDED_STRIDE_LOADS", "1"),
+    ("LARP_PACKED_RECORDS", "1"),
+    ("LARP_TABLE_FORWARD", "1"),
+    ("LARP_WAVE_SELECTOR", "1"),
+    ("LARP_RECORD_ADDRESS", "1"),
+    ("LARP_MESH_PREDICATE", "1"),
+    ("LARP_CUBE_DIRECTION", "1"),
+    ("LARP_INDEXED_SRVS", "adaptive"),
+    ("LARP_SCALAR_SELECTOR", "routes"),
+    ("LARP_UPLOAD_RESERVE_PACK", "1"),
+    ("LARP_TEXTURE_READS", "1"),
+    ("LARP_IDLE_READ_TRIM", "1"),
+    ("LARP_FRAME_PROGRAM", "1"),
+    ("LARP_HEAP_PACKED", "1"),
+    ("LARP_STAGING_REGIONS", "1"),
+    ("LARP_STREAM_CLOSE", "1"),
+    ("LARP_PROMOTED_PROGRAM", "1"),
+    ("LARP_STREAM_UNIFIED", "high_water"),
+    ("LARP_HEAP_SCATTER", "tiled"),
+    ("LARP_PRESENT_SOURCES", "ordered"),
+    ("LARP_WAIT_PIPELINES", "1"),
+    ("LARP_QUAD_VARIANT_WAIT", "1"),
+    ("LARP_DEFER_LISTS", "1"),
+    ("LARP_THIN_LARGEST_FIRST", "1"),
+    ("LARP_THIN_WORK", "weighted"),
+    ("LARP_THIN_DIRECT", "1"),
+];
+
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
 /// so a value from an earlier run or the launcher's own environment cannot leak into this one.
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
 #[cfg(windows)]
 pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+        || OPTIMIZED_ENV.iter().any(|(key, _)| *key == upper_name)
+        || upper_name == "LARP_STAGING_COPY_FENCE"
         || SETTINGS
             .iter()
             .filter_map(|def| def.env)
@@ -166,6 +205,14 @@ pub(super) fn build(
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
     if kind == Kind::Profile {
         return Ok(child);
+    }
+
+    #[cfg(windows)]
+    if config.launch.engine_build == config::EngineBuild::Optimized {
+        child.envs(OPTIMIZED_ENV.iter().copied());
+        // Keep ordered source lifetime tracking, without forwarding each
+        // frame's source transitions to the launcher log and WebView.
+        child.env("LARP_LOG", "info,larp_gpu::host::present_sources=warn");
     }
 
     #[cfg(windows)]

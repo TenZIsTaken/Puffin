@@ -1,5 +1,11 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Engine build": "引擎版本",
+  "Original": "原版",
+  "Optimized": "优化版",
+  "Use bundled builds": "使用随附版本",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "优化版要求 puffin-optimized.exe 和 puffin.exe 位于同一文件夹。",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "优化版是实验性版本。它按开销调度任务，并在绘制调用中复用锁。两个版本共享存档，但各自使用独立的缓存。",
   "Apply FSR preset": "应用 FSR 预设",
   "Check setup again after changing the runner or paths.": "更改兼容层或路径后请重新检查配置。",
   "Check the runner in System before playing.": "开始游戏前请在“系统”中检查兼容层。",

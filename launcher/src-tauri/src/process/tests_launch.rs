@@ -160,6 +160,83 @@ fn child_env<'a>(child: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> 
 }
 
 #[test]
+fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() -> Result<()> {
+    use config::EngineBuild::{Optimized, Original};
+    use std::ffi::OsStr;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    let original = root.join("puffin.exe");
+    let optimized = root.join("puffin-optimized.exe");
+    fs::write(&original, b"original")?;
+    fs::write(&optimized, b"optimized")?;
+    let capabilities = serde_json::to_value(crate::platform::capabilities(root, &cfg))?;
+    assert_eq!(capabilities["optimizedAvailable"], true);
+
+    for choice in [Original, Optimized, Original] {
+        cfg.launch.engine_build = choice;
+        cfg.save(root)?;
+        let saved = Config::load(root)?;
+        assert_eq!(saved.launch.engine_build, choice);
+        assert_eq!(saved.paths, cfg.paths);
+        let (exe, cache) = match choice {
+            Original => (&original, root.join("cache")),
+            Optimized => (&optimized, root.join("cache").join("optimized")),
+        };
+        for (kind, mode, translate) in [
+            (Kind::Play, "full", false),
+            (Kind::Shaders, "full", false),
+            (Kind::Shaders, "balanced", false),
+            (Kind::Shaders, "fast", false),
+            (Kind::Shaders, "fast", true),
+            (Kind::Profile, "full", false),
+        ] {
+            let mut run = saved.clone();
+            run.launch.prepare_mode = mode.into();
+            let ctx = LaunchContext::new(&mut run, kind)?;
+            let dir = runtime_dir(&run.paths.larp_exe)?;
+            let cmd = planned(&ctx, &run, &dir, kind, translate)?;
+            assert_eq!(cmd.get_program(), exe.as_os_str());
+            assert_eq!(dir, root);
+            if kind != Kind::Profile {
+                assert_eq!(child_env(&cmd, "LARP_CACHE_DIR"), Some(cache.as_os_str()));
+                assert_eq!(child_env(&cmd, "LARP_DATA_DIR"), Some(cfg.paths.data_dir.as_os_str()));
+                assert!(cache.join("shaders").is_dir());
+            }
+            let enabled = choice == Optimized && kind != Kind::Profile;
+            for &(key, value) in OPTIMIZED_ENV {
+                assert_eq!(child_env(&cmd, key), enabled.then(|| OsStr::new(value)), "{key}");
+            }
+            assert_eq!(child_env(&cmd, "LARP_THIN_WORK"), enabled.then(|| OsStr::new("weighted")));
+            assert_eq!(child_env(&cmd, "LARP_THIN_DIRECT"), enabled.then(|| OsStr::new("1")));
+            assert_eq!(child_env(&cmd, "LARP_STAGING_COPY_FENCE"), None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_or_aliased_optimized_build_never_falls_back() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    fs::write(&cfg.paths.larp_exe, b"original")?;
+    LaunchContext::new(&mut cfg, Kind::Play)?;
+    cfg.launch.engine_build = config::EngineBuild::Optimized;
+    assert!(LaunchContext::new(&mut cfg, Kind::Play).is_err());
+    assert_eq!(cfg.paths.cache_dir, root.join("cache"));
+    let other = root.join("puffin-optimized.exe");
+    fs::hard_link(&cfg.paths.larp_exe, &other)?;
+    assert!(LaunchContext::new(&mut cfg, Kind::Shaders).is_err());
+    assert!(crate::platform::check_path("larpExe", &other).is_err());
+    cfg.paths.larp_exe = other;
+    cfg.launch.engine_build = config::EngineBuild::Original;
+    assert!(LaunchContext::new(&mut cfg, Kind::Play).is_err());
+    Ok(())
+}
+
+#[test]
 fn shader_preparation_forwards_the_profile_without_creating_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

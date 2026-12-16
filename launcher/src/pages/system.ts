@@ -421,6 +421,11 @@ function renderHardware(): string {
 }
 
 function renderSetupRow(check: SetupCheck): string {
+  // Existing localized check messages refer to the standard executable.
+  const optimized = (check.id === 'gpupref' || check.id === 'nvprofile') &&
+    state.config.launch.engineBuild === 'optimized'
+  const engineText = (text: string) => optimized ? text.replace('puffin.exe', 'puffin-optimized.exe') : text
+  const title = esc(engineText(t(check.title)))
   const dot = check.status === 'ok' ? 'ok' : check.status === 'info' ? 'hollow' : 'warn'
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
@@ -430,14 +435,14 @@ function renderSetupRow(check: SetupCheck): string {
       <div class="runtime-info">
         <div class="runtime-title-line">
           <span class="dot ${dot}"></span>
-          <h3 class="runtime-title">${tx(check.title)}</h3>
+          <h3 class="runtime-title">${title}</h3>
           ${check.status === 'bad' ? `<span class="runtime-tag setup-tag-bad">${tx('Fix needed')}</span>` : ''}
           ${check.status === 'info' ? `<span class="runtime-tag">${tx('Info')}</span>` : ''}
         </div>
-        ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(backendText(check.detail))}</p>` : ''}
+        ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(engineText(backendText(check.detail)))}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
-      ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
+      ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${title}">
         ${flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('')}
         <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
           ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>

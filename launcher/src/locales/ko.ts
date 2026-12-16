@@ -1,6 +1,12 @@
 // Full Korean (ko) launcher translations for Puffin.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Engine build": "엔진 빌드",
+  "Original": "기본",
+  "Optimized": "최적화",
+  "Use bundled builds": "동봉된 빌드 사용",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "최적화 빌드를 사용하려면 puffin.exe와 같은 폴더에 puffin-optimized.exe가 있어야 합니다.",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "실험용 최적화 빌드는 비용에 따라 작업을 배정하고 그리기 호출 시 잠금을 재사용합니다. 두 빌드는 저장 파일을 공유하지만 캐시는 따로 사용합니다.",
   "Apply FSR preset": "FSR 프리셋 적용",
   "Check setup again after changing the runner or paths.": "호환성 계층이나 경로를 변경한 후 설정을 다시 확인하세요.",
   "Check the runner in System before playing.": "플레이하기 전에 시스템에서 호환성 계층을 확인하세요.",

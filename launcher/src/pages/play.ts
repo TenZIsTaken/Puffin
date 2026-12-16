@@ -1,5 +1,6 @@
 import { backendText } from '../backend-text'
 import { icons, segmentedTitleControls } from '../controls'
+import { engineBuildLocked, renderEngineBuild } from '../engine-build'
 import { updateFrameMetrics } from '../frameMetrics'
 import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
@@ -258,6 +259,7 @@ function renderPlay(): string {
     <div class="play-stack">
       <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
       ${setup ? renderFirstRunSetup() : ''}
+      ${renderEngineBuild()}
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('Puffin update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>
@@ -295,6 +297,8 @@ const playPage: Page = {
   render: renderPlay, restoreFocus: true,
   update() {
     if (showFirstRun()) updateFirstRunActions()
+    const build = el<HTMLFieldSetElement>('engine-build')
+    if (build) build.disabled = engineBuildLocked()
     updateFactsBar()
     const quick = el('quick-graphics-body')
     if (quick) quick.classList.toggle('playing', isPlaying())

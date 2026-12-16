@@ -139,6 +139,11 @@ pub(crate) fn shader_dir(root: &Path) -> Option<PathBuf> {
         .find(|p| p.is_dir())
 }
 
-pub(crate) use crate::config::validate_path as check_path;
+pub(crate) fn check_path(key: &str, path: &Path) -> anyhow::Result<()> {
+    if key == "larpExe" {
+        super::engine::check_original(path)?;
+    }
+    crate::config::validate_path(key, path)
+}
 
 pub(crate) use crate::config::migrate_core_exe as migrate_core;

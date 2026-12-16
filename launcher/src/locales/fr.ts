@@ -1,6 +1,12 @@
 // Traduction française du lanceur Puffin.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Engine build": "Version du moteur",
+  "Original": "Originale",
+  "Optimized": "Optimisée",
+  "Use bundled builds": "Utiliser les versions fournies",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "La version optimisée nécessite puffin-optimized.exe à côté de puffin.exe.",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "La version optimisée est expérimentale. Elle planifie les tâches selon leur coût et réutilise les verrous pour les appels de dessin. Les sauvegardes sont communes aux deux versions, les caches sont séparés.",
   "Apply FSR preset": "Appliquer le préréglage FSR",
   "Check setup again after changing the runner or paths.": "Vérifiez de nouveau la configuration après avoir changé la couche de compatibilité ou les chemins.",
   "Check the runner in System before playing.": "Vérifiez la couche de compatibilité dans Système avant de jouer.",

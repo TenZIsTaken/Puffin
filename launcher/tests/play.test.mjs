@@ -8,6 +8,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
 const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+  'renderEngineBuild', 'engineBuildLocked', 'invalidateEngineChecks', 'renderChoices', 'setLaunchOptionValue', 'isBusyProcess',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -95,6 +96,53 @@ test('individual changes clear the preset and the Settings shortcut remains limi
   })
 })
 
+test('Windows builds use separate readiness, persist explicitly and can recover from a missing optimized executable', () => {
+  const s = fixture()
+  const platform = { optimizedAvailable: true, bundledCore: 'F:/bundle/puffin.exe' }
+  Object.assign(s, {
+    boot: { platform }, launchFields: [], renderPane() {}, setupRevision: 0,
+    setupChecks: [{ id: 'cpu' }, { id: 'nvprofile' }, { id: 'gpupref' }, { id: 'shaders' }, { id: 'driver' }],
+    setupResults: { gpupref: 'old', driver: 'ok' },
+  })
+  s.config.paths.larpExe = 'F:/existing/puffin.exe'
+  assert.match(s.renderEngineBuild(), /data-seg-value="original"\s+aria-checked="true"/)
+  s.beginPreparation()
+  s.process = { kind: 'shaders', active: true }
+  for (const status of [{ active: true, kind: 'shaders' }, { active: true, kind: 'play' }]) {
+    s.process = status
+    assert.match(s.renderEngineBuild(), /<fieldset[^>]+ disabled>/)
+    s.setLaunchOptionValue('engineBuild', 'optimized')
+    assert.deepEqual(s.writes, [])
+  }
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+  s.finishPreparation()
+  assert.equal(s.shadersReady(), true)
+  s.shaderResult = { interrupted: false }
+  s.setLaunchOptionValue('engineBuild', 'optimized')
+  assert.deepEqual(s.writes, ['config'])
+  assert.equal(s.shadersReady(), false)
+  assert.equal(s.shaderResult, undefined)
+  assert.deepEqual(s.setupChecks, [{ id: 'driver' }])
+  assert.deepEqual(s.setupResults, { driver: 'ok' })
+  assert.equal(s.setupRevision, 1)
+  assert.match(s.renderEngineBuild(), /data-seg-value="optimized"\s+aria-checked="true"/)
+  assert.doesNotMatch(s.renderEngineBuild(), /data-use-bundled/)
+  platform.optimizedAvailable = false
+  assert.match(s.renderEngineBuild(), /data-use-bundled/)
+  assert.match(s.renderEngineBuild(), /data-seg-value="original"\s+aria-checked="false" tabindex="0">/)
+  s.setLaunchOptionValue('engineBuild', 'original')
+  s.setLaunchOptionValue('engineBuild', 'optimized')
+  assert.equal(s.config.launch.engineBuild, 'original')
+  assert.equal(s.config.paths.larpExe, 'F:/existing/puffin.exe')
+  assert.deepEqual(s.writes, ['config', 'config'])
+  platform.optimizedAvailable = null
+  assert.equal(s.renderEngineBuild(), '')
+  s.config.linux = {}
+  platform.optimizedAvailable = true
+  assert.equal(s.renderEngineBuild(), '')
+})
+
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {
   const s = fixture()
   assert.equal(s.shadersReady(), false)
@@ -119,6 +167,7 @@ test('cancelling, failure, compatibility, incomplete output and changed paths ne
     s => { s.process.cancelled = true }, s => { s.process.failed = true }, s => { s.stopping = true },
     s => { s.shaderStats.compatibility = true }, s => { s.shaderStats.ingest('PROGRESS 3/10') },
     s => { s.config.paths.cacheDir = 'changed' }, s => { s.config.paths.gameDir = 'changed' },
+    s => { s.config.launch.engineBuild = 'optimized' },
   ]) {
     const s = fixture()
     s.beginPreparation()

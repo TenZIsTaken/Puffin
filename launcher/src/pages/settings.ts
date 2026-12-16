@@ -1,5 +1,6 @@
 import { pinKeys } from '../runner-settings'
 import { icons, launchFields, settingsTabs } from '../controls'
+import { engineBuildLocked, invalidateEngineChecks } from '../engine-build'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { flushSettingWrites, saveConfig } from '../persistence'
@@ -67,14 +68,20 @@ function refreshSettingsViewPreservingFocus(): void {
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  if (key === 'engineBuild') {
+    if (state.config.linux || engineBuildLocked() || state.config.launch.engineBuild === value) return
+    if (value !== 'original' && (value !== 'optimized' || !state.boot.platform.optimizedAvailable)) return
+    invalidateEngineChecks()
+  }
   Object.assign(state.config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
+  const label = key === 'engineBuild' ? t('Engine build') : key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
   const valStr = choice ? launchChoiceLabel(choice[1])
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  if (key === 'engineBuild') return views.renderPane()
   refreshSettingsViewPreservingFocus()
 }
 

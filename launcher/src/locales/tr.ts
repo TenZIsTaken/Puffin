@@ -1,4 +1,10 @@
 export default {
+  "Engine build": "Motor sürümü",
+  "Original": "Orijinal",
+  "Optimized": "Optimize",
+  "Use bundled builds": "Paketle gelen sürümleri kullan",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "Optimize sürüm için puffin-optimized.exe ile puffin.exe aynı klasörde olmalıdır.",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "Optimize sürüm deneyseldir. Görevleri maliyete göre planlar ve çizim çağrılarında kilitleri yeniden kullanır. İki sürüm de aynı kayıtları ancak ayrı önbellekleri kullanır.",
   "Apply FSR preset": "FSR ön ayarını uygula",
   "Check setup again after changing the runner or paths.": "Uyumluluk katmanını veya yolları değiştirdikten sonra kurulumu yeniden kontrol edin.",
   "Check the runner in System before playing.": "Oynamadan önce Sistem sekmesinden uyumluluk katmanını kontrol edin.",

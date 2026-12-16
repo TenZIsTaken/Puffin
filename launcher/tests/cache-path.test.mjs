@@ -8,10 +8,10 @@ import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
 const names = ['launchProcess', 'saveConfig', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
-  'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
+  'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent', 'engineBuildLocked', 'invalidateEngineChecks']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:cache-path' })
+const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:cache-path' })
 
 function fixture() {
   const events = {}, capture = {}, checks = [], opened = [], saves = []
@@ -71,6 +71,53 @@ function fixture() {
   }
   return Object.assign(state, { type, press, click, input, button, checks, saves, opened, dot, label })
 }
+
+test('Use bundled builds changes only the core path and ignores a late availability result for the old folder', async () => {
+  const s = fixture()
+  const previous = 'F:/existing/puffin.exe', bundled = 'F:/bundle/puffin.exe'
+  const platform = { optimizedAvailable: false, bundledCore: bundled }
+  const oldProbe = Promise.withResolvers()
+  const writes = []
+  Object.assign(s, {
+    tab: 'Play', ready: true, boot: { platform }, setupChecks: [], setupResults: {}, setupRevision: 0,
+    runtimeRequest: 0, refreshRuntimes() {}, renderPane() {}, updateFactsBar() {},
+    async invoke(command, { path, config }) {
+      if (command === 'optimized_available') return path === previous ? oldProbe.promise : path === bundled
+      if (command === 'save_config') writes.push(config)
+    },
+  })
+  s.config.launch = { engineBuild: 'original' }
+  s.config.rememberWindowState = true
+  Object.assign(s.config.paths, { larpExe: previous, dataDir: 'F:/saves', gameDir: 'F:/game' })
+  s.button.dataset = { useBundled: '' }
+  const pending = s.refreshReady()
+  s.starting = true
+  await s.click()
+  assert.equal(writes.length, 0)
+  s.starting = false
+  await s.click()
+  assert.equal(s.setupBusy, null)
+  assert.equal(platform.optimizedAvailable, true)
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0], s.config)
+  assert.deepEqual(s.config.paths, { larpExe: bundled, dataDir: 'F:/saves', gameDir: 'F:/game', cacheDir: 'F:/old' })
+  assert.equal(s.config.launch.engineBuild, 'original')
+  oldProbe.resolve(false)
+  await pending
+  assert.equal(platform.optimizedAvailable, true)
+})
+
+test('Open uses the active Windows build cache without changing the configured folder', async () => {
+  const s = fixture()
+  s.config.paths.cacheDir = 'F:\\cache\\'
+  s.config.launch = { engineBuild: 'optimized' }
+  await s.click()
+  assert.equal(s.config.paths.cacheDir, 'F:\\cache\\')
+  s.config.launch.engineBuild = 'original'
+  await s.click()
+  assert.deepEqual(s.opened, ['F:\\cache\\optimized', 'F:\\cache\\'])
+  assert.deepEqual(s.saves, [])
+})
 
 test('Open waits for validation, saving and readiness even when blur finishes before click', async () => {
   for (const earlyClick of [true, false]) {

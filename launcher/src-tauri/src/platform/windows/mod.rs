@@ -4,6 +4,8 @@ pub(crate) mod shortcut;
 mod desktop;
 pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
+mod engine;
+pub(crate) use engine::{optimized_core, selected_core};
 mod launch;
 mod pagefile;
 mod paths;
@@ -29,6 +31,10 @@ pub(crate) fn dry_check(_: Config) -> Result<String> {
 pub(crate) fn install_compiler(_: bool) -> Result<String> {
     anyhow::bail!("Linux compiler setup is unavailable")
 }
-pub(crate) fn host_facts(_: &Path, _: &Config, facts: super::Capabilities) -> super::Capabilities {
+pub(crate) fn host_facts(_: &Path, c: &Config, mut facts: super::Capabilities) -> super::Capabilities {
+    facts.optimized_available = Some(optimized_core(&c.paths.larp_exe).is_ok());
+    facts.bundled_core = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.join("puffin.exe")))
+        .filter(|path| optimized_core(path).is_ok());
     facts
 }

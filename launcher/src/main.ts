@@ -2,6 +2,7 @@ import { editRunner, resolvePendingImport, runRunnerAction } from './runner-acti
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
+import { engineBuildLocked } from './engine-build'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
@@ -145,6 +146,17 @@ function wireEvents(): void {
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
         if (button.dataset.action.startsWith('setup-') && state.firstRunPending && state.tab === 'Play') renderPane()
+      } else if (button.dataset.useBundled !== undefined) {
+        const bundled = state.boot.platform.bundledCore
+        if (!bundled || state.config.linux || engineBuildLocked()) return
+        state.setupBusy = 'setup-path'
+        updateChrome()
+        try {
+          await changePath('larpExe', bundled)
+        } finally {
+          state.setupBusy = null
+          updateChrome()
+        }
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {

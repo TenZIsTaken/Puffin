@@ -1,5 +1,11 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Engine build": "Сборка движка",
+  "Original": "Исходная",
+  "Optimized": "Оптимизированная",
+  "Use bundled builds": "Использовать сборки из комплекта",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "Для оптимизированной сборки нужен файл puffin-optimized.exe рядом с puffin.exe.",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "Оптимизированная сборка экспериментальная. Она распределяет задачи по трудоёмкости и повторно использует блокировки при отрисовке. У сборок общие сохранения и отдельные кэши.",
   "Apply FSR preset": "Применить профиль FSR",
   "Check setup again after changing the runner or paths.": "Проверьте конфигурацию снова после смены слоя совместимости или путей.",
   "Check the runner in System before playing.": "Проверьте слой совместимости в разделе «Система» перед игрой.",

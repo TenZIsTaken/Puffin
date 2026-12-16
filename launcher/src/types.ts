@@ -35,6 +35,7 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
+  engineBuild: 'original' | 'optimized'
   console: string
   resolution: string
   skipIntro: boolean
@@ -89,6 +90,8 @@ export interface LinuxOptions {
 }
 
 export interface PlatformFacts {
+  optimizedAvailable: boolean | null
+  bundledCore: string | null
   updateMode: 'automatic' | 'manual'
   archive: string
   profile: boolean

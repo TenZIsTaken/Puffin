@@ -4,7 +4,8 @@ import { state } from './state'
 // Only a completed, non-legacy run for these inputs can establish readiness.
 function preparationPaths(): string {
   const { gameDir, larpExe, dataDir, cacheDir, shaderReplace } = state.config.paths
-  return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace])
+  // The optimized executable has its own cache under the configured folder.
+  return JSON.stringify([gameDir, larpExe, state.config.launch.engineBuild ?? 'original', dataDir, cacheDir, shaderReplace])
 }
 
 function preparationInputs(): string {

@@ -596,7 +596,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         if (state.cacheEdit || revision !== state.updateRevision || state.updateInstalling) return
       }
       if (triggerBtn?.isConnected === false) return
-      await invoke<void>('open_cache', { path: state.config.paths.cacheDir })
+      const base = state.config.paths.cacheDir
+      const optimized = !state.config.linux && state.config.launch?.engineBuild === 'optimized'
+      const path = base && optimized ? base.replace(/[\\/]+$/, '') + '\\optimized' : base
+      await invoke<void>('open_cache', { path })
       break
     }
     case 'open-logs':

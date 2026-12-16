@@ -506,7 +506,9 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
+    if let Ok(core) = super::selected_core(config)
+        && let Ok(exe) = setup_runner(&core)
+    {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
             checks.push(cpu_check(reason));
         } else {
@@ -546,7 +548,12 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let _installation = crate::instance::lock_setup(id, root, config)?;
-    match setup_fix(id, &config.paths.larp_exe)? {
+    let core = if matches!(id, "nvprofile" | "gpupref") {
+        super::selected_core(config)?
+    } else {
+        config.paths.larp_exe.clone()
+    };
+    match setup_fix(id, &core)? {
         SetupFix::Pagefile => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
             elevated_powershell(&format!(
@@ -577,7 +584,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         SetupFix::GpuPref(exe) => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("puffin.exe now runs on the High performance GPU.".into())
+            Ok(format!("{} now runs on the High performance GPU.", exe.file_name().unwrap_or_default().to_string_lossy()))
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }

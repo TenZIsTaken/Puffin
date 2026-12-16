@@ -1,4 +1,10 @@
 export default {
+  "Engine build": "Versión del motor",
+  "Original": "Original",
+  "Optimized": "Optimizada",
+  "Use bundled builds": "Usar versiones incluidas",
+  "Optimized needs puffin-optimized.exe beside puffin.exe.": "La versión optimizada requiere puffin-optimized.exe junto a puffin.exe.",
+  "Optimized is experimental. It schedules work by cost and reuses locks for draw calls. Both builds share saves but use separate caches.": "La versión optimizada es experimental. Programa tareas según su coste y reutiliza bloqueos para las llamadas de dibujo. Ambas versiones comparten partidas guardadas y usan cachés separadas.",
   "Apply FSR preset": "Aplicar preajuste FSR",
   "Check setup again after changing the runner or paths.": "Comprueba la configuración de nuevo tras cambiar la capa de compatibilidad o las rutas.",
   "Check the runner in System before playing.": "Comprueba la capa de compatibilidad en Sistema antes de jugar.",

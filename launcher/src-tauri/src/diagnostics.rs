@@ -210,6 +210,11 @@ fn report(
     hw: &hardware::Hardware,
 ) -> String {
     let scrub = Redactor::new(&config.paths, base);
+    #[cfg(windows)]
+    let selected = crate::platform::selected_core(config).unwrap_or_default();
+    #[cfg(windows)]
+    let exe = &selected;
+    #[cfg(not(windows))]
     let exe = &config.paths.larp_exe;
     let root = process::runtime_dir(exe).ok();
     let build = root.as_ref().and_then(|_| updater::installed_build_id(exe));
@@ -234,6 +239,7 @@ fn report(
     if config.validate().is_ok() {
         let opt = &config.launch;
         let launch = serde_json::json!({
+            "engineBuild": opt.engine_build,
             "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
             "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,
             "useMfgUnlocker": opt.use_mfg_unlocker, "asyncCompute": opt.async_compute,

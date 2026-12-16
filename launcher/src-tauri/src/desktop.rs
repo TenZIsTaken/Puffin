@@ -124,6 +124,17 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(platform::check_path(&key, &path))
 }
 
+#[tauri::command]
+fn optimized_available(path: PathBuf) -> bool {
+    #[cfg(windows)]
+    return platform::optimized_core(&path).is_ok();
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 // The mutex serializes saves. A transition to frozen waits for the last
 // writer, then releases the mutex so a late IPC cannot block the UI thread
 // (including CloseRequested) during a download.
@@ -685,6 +696,7 @@ fn main() {
             platform::import_launcher_settings,
             hardware_info,
             check_path,
+            optimized_available,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,

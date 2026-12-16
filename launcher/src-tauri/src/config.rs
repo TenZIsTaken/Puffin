@@ -75,9 +75,19 @@ mod ds_input {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineBuild {
+    #[default]
+    Original,
+    Optimized,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
+    #[cfg_attr(not(windows), serde(skip))]
+    pub engine_build: EngineBuild,
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
@@ -118,6 +128,7 @@ pub struct LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
+            engine_build: EngineBuild::Original,
             console: "series-s".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,

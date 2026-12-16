@@ -17,7 +17,13 @@ use anyhow::Result;
 use std::{ffi::OsStr, path::Path};
 pub(crate) struct LaunchContext;
 impl LaunchContext {
-    pub(crate) fn new(_: &mut Config, _: Kind) -> Result<Self> {
+    pub(crate) fn new(config: &mut Config, _: Kind) -> Result<Self> {
+        // Only the runner's private copy is resolved. Play and every fallback
+        // shader pass use the same executable, runtime directory and cache.
+        config.paths.larp_exe = super::selected_core(config)?;
+        if config.launch.engine_build == crate::config::EngineBuild::Optimized {
+            config.paths.cache_dir.push("optimized");
+        }
         Ok(Self)
     }
     pub(crate) fn child(&self, c: &Config, root: &Path, _: Kind) -> Command {
