@@ -47,6 +47,8 @@ mod prebind;
 
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(super) mod history;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) mod shadow_residency;
 
 pub use metal_prepare::prepare_ranked;
 
@@ -563,6 +565,13 @@ impl Pending {
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
         let keep_preload = self.should_preload_keep();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let retention = shadow_residency::attempt(self, keep_preload, prebind_on_worker);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let host = || match &retention {
+            Some(candidate) => candidate.observe(host),
+            None => host(),
+        };
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
         if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
@@ -628,6 +637,8 @@ impl Pending {
         };
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || !self.release_if_unasked();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let keep = keep && !retention.is_some_and(|candidate| candidate.release(self, made.as_ref()));
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
@@ -731,7 +742,11 @@ impl Pending {
     }
 
     fn release_unasked(&self, warmed: bool) -> bool {
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        self.release_unasked_locked(&queue, warmed)
+    }
+
+    fn release_unasked_locked(&self, _queue: &Queue, warmed: bool) -> bool {
         let asked = self.requested_or_hinted();
         if !asked {
             #[cfg(feature = "diagnostics")]
@@ -1878,6 +1893,11 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
             return;
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut trusted = shadow_residency::enabled(lazy, replay_drawn, plan);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut list = super::created::residency::list(&mut trusted);
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
         let mut list = super::created::list();
         let with_variant = prior_quads();
         let drawn_keys = prior_draws();
@@ -1904,7 +1924,14 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
         } else {
-            super::created::containers()
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            {
+                super::created::residency::containers(&mut trusted, &list, drawn_keys, with_variant)
+            }
+            #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+            {
+                super::created::containers()
+            }
         };
         let selected = list.len();
         let stored_shaders = containers.len();
@@ -1940,7 +1967,12 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             {
                 target_sets.insert(g.target_set());
             }
-            Some(shared(p))
+            let p = shared(p);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if trusted && !matches!(listed_quad_key(&listed.shaders, &p), Cow::Borrowed(_)) {
+                trusted = false;
+            }
+            Some(p)
         });
         let mut related_preloads = 0;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
@@ -1985,6 +2017,10 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if trusted && pending.len() == count {
+                shadow_residency::install(&pending, drawn_keys, with_variant);
+            }
             for p in pending {
                 let variant = !target_sets.is_empty()
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
@@ -2047,6 +2083,8 @@ pub(super) fn startup_active() -> bool {
 
 fn end_startup() {
     set_worker_phase(&HOLD, false);
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    shadow_residency::finish();
     prebind::finish();
 }
 
@@ -4118,7 +4156,7 @@ mod tests {
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
     }
 
-    fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+    pub(super) fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),

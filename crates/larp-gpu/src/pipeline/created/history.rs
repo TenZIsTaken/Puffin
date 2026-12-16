@@ -49,7 +49,7 @@ fn read(dir: &Path, index: usize, proof: &mut Proof) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn keys(bytes: &[u8]) -> Result<HashSet<String>> {
+pub(super) fn keys(bytes: &[u8]) -> Result<HashSet<String>> {
     let mut out = HashSet::new();
     for line in std::str::from_utf8(bytes)?.lines() {
         ensure!(
@@ -108,7 +108,7 @@ fn layout(data: &[u8]) -> Option<()> {
 // Check the exact payload sizes before Stream::decode can interpret any bytes.
 // A zero-padded subobject or a layout silently omitted by a lenient reader is
 // insufficient evidence of the captured PSO state.
-fn state(data: &[u8]) -> Option<()> {
+pub(super) fn state(data: &[u8]) -> Option<()> {
     let mut at = Reader(data);
     let mut seen = 0u32;
     while !at.0.is_empty() {

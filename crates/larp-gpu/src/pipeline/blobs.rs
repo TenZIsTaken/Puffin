@@ -838,6 +838,8 @@ pub(super) fn pipeline(
     kind: &str,
     create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    super::make::shadow_residency::begin_driver();
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -852,6 +854,8 @@ pub(super) fn pipeline(
             };
             match made {
                 Ok(pso) => {
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    super::make::shadow_residency::loaded(name);
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);

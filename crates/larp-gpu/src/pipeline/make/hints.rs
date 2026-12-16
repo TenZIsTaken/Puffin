@@ -23,6 +23,13 @@ pub(super) struct Hint {
     at: Option<Instant>,
 }
 
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn test_admit(p: &Arc<Pending>, queue: &Mutex<Queue>) -> bool {
+    admit(p, "record", &OnceLock::from(true), queue, |queue, p, priority| {
+        let _ = queue.push(p, priority);
+    })
+}
+
 pub(super) fn trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_PSO_HINT_TRACE").is_some_and(|v| v == "1"))
