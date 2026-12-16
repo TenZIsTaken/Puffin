@@ -1160,6 +1160,36 @@ Based on `6f83c63ce8ad`, the [new Optimized profile](windows-pipeline-anticipati
 
 No title run, visual comparison, power measurement or new native score in this batch. Preserve the pinned Original at `e079c48d7306` and the existing cache. Next collect a matched route with the same lazy setting and driver conditions from independent copies of one starting cache. Also repeat after a clean restart with learning retained and use a never-trained segment. Separate freezes above 250 ms and one second from dense frames with zero waits. Compare first-use readiness, startup, memory and visible output against the previous Optimized build. Distinguish live prediction from existing draw replay and the newly learned ranking before attributing any benefit. If lead time is short even on accepted hints, move earlier in the asset path. If predictions finish in time but dense frames remain slow, prioritize command preparation.
 
+### 16 December, 22:27 UTC — Laptop test with the saved Optimized cache
+
+Compared the previous Optimized engine `7a40b07` and launcher `0b4ed22` with `8fff50b` on the i5-12450H, 16 GiB DDR5 and RTX 4050 Laptop 6 GB. This is a separate laptop test at the existing 1080p Series S profile, DLSS Performance M, hardware RT, no frame generation and selective replay. Private evidence is in `PuffinBuild/pso-20261214/retest-8fff50b` under local app data. Verified independent copies of the 11,131-file post-playtest archive. Each launch preloaded 3,164 draw keys, loaded 5,850 startup pipelines from blobs and logged zero shader misses.
+
+One 110 s sample per condition, previous then updated on the camera sweep, reversed order with a copy of the later autosave and matching movement inputs. Preserve each arm's own history on restart. The exact movement path can vary. The final camera diagnostic restored the original seed. Results are descriptive.
+
+| Workload | Translation workers | FPS | p95 / p99 ms | Frames over 50 / 65 ms | Inline translation ms/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous camera | 6 | 27.82 | 47.88 / 58.14 | 109 / 12 | 0.80 |
+| Updated camera | 2 | 24.87 | 50.98 / 57.44 | 179 / 9 | 22.47 |
+| Updated camera with only `LARP_THIN_THREADS=6` | 6 | 26.56 | 51.42 / 65.59 | 175 / 32 | 1.44 |
+| Previous movement | 6 | 26.97 | 45.43 / 55.17 | 70 / 6 | 1.47 |
+| Updated movement | 2 | 23.04 | 50.29 / 54.96 | 140 / 5 | 23.58 |
+
+No gaps over 250 ms, logged pipeline stalls, timed dropped draws, indirect skips or ordering errors. All five returned zero after the familiar suspension timeout on exit. No fresh visual comparison. No new draw keys. The updated runtime recorded zero matches to the earlier 106 stalled keys. One first-use sample was omitted on the automatic camera run. On restart 1,294 entries loaded with zero priority promotions. The movement run reported 1,284 of 1,284 first uses ready with zero accepted hints associated with them. This does not establish first-use gains.
+
+The updated camera run triggered the new VRAM warning and came within 17 MiB of the Windows local budget. The six-worker diagnostic came within 8 MiB. The updated movement load briefly exceeded the budget by 72 MiB before the scored markers. During scored play, sampled available RAM stayed below the 2 GiB floor for optional recorded predictions. No evidence attributes these frame-time differences to a specific eviction.
+
+**Next action.** Examine the two-worker choice on four physical performance cores and the increased inline work under `submitted_impl`. Test alternative scheduling offline on matched command streams before another grouped measurement. Evaluate first-use prediction separately during genuinely new traversal with memory admission and lead-time evidence. The six-worker override increased the slow tail and was left process-local. No tests or builds running. All five native criteria remain open.
+
+### 16 December, 22:47 UTC — Manual laptop traversal with a combat-heavy ending
+
+Private comparison in `retest-8fff50b/drive-20261216-223020` under the laptop lab. The user drove two different routes on the same laptop. Keep the earlier pause and the new map window out. Compare complete gameplay reporting periods after startup. The previous 7a40b07 sample had 13,233 frames over 440.32 s and the updated 8fff50b sample had 14,984 over 562.39 s. Both used the same Series S output, DLSS Performance M and strict pipeline waits. The updated run used the earlier cache plus its separate residency history. No dropped draws reported.
+
+* Intervals of at least 250 ms fell from 27 to 17, or 3.68 to 1.81 per minute. Their share of play time fell from 8.57% to 4.53%. The rate of 65 to under 100 ms gaps stayed near 8.4 per minute. All 17 updated freezes overlapped logged pipeline stalls for a combined 24.54 of 25.47 s after merging simultaneous waits.
+* The final 95 s are an approximation of the user-reported combat-heavy ending. This segment had 9,242 draws per frame, 16.53 FPS and 16.56 s of frozen frames. Even its 25.66 s with zero measured pipeline wait ran at 21.20 FPS. The previous ending involved a boat. Complete road-driver periods alone had no freezes in 81.5 s before and three in 153.3 s after. No controlled comparison of prediction efficacy.
+* Of 106 historical stalled keys, 51 appeared among the new first uses, all under 1 ms. All 47 newly stalled keys were absent from the saved draw history. Four sampled first uses had a recording hint and two of those were ready on entry. No stream or history hints were associated with first uses. One observation was omitted. Streaming pressure was nonzero for 91.5% of sampled play. The admission rule in `pipeline/make/hints.rs` rejects new predictions during such pressure, including at the start of 16 of the 17 freezes. The Windows budget was reached in 210 of 14,400 samples across complete in-world VRAM periods. The pressure signal can persist below the budget.
+
+**Next action.** Measure lead time and rejection reasons for exact recorded states under streaming pressure. Evaluate bounded scheduling with explicit limits on incremental memory, keeping strict waits and the existing fallback. Separately check inline translation under the two-worker choice in high-draw scenes. No tests are running. All native criteria remain open.
+
 ## Priorities and next measurements
 
 1. Measure the laptop first-use freeze tail and held-out prediction lead time first. In parallel, isolate CPU command recording and waits in dense gameplay outside pipeline stalls. Confirm the direct terminal path on a real draw, measure weighted chunk memory and lock costs and separate pipeline stalls from load imbalance. Both guarded arms completed once. The cause of the prior presentation failure remains unknown. Keep the matched pair descriptive. Investigate the cold pipeline blob reuse gap independently from steady-state gains.
