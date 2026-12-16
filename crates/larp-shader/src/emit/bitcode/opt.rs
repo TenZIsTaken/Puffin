@@ -70,6 +70,7 @@ mod metal_interpolation;
 mod packed;
 mod predicate;
 mod stride;
+pub(in crate::emit) mod table_forward;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -2337,6 +2338,7 @@ impl Module {
                 if remat || schedule {
                     self.relieve_pressure(remat, schedule);
                 }
+                table_forward::run(self);
                 mesh_schedule::run(self);
                 mesh_early_counts::run(self);
             }

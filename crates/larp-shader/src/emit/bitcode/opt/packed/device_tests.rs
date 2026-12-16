@@ -1,4 +1,4 @@
-//! Emit independent inputs to scripts/native/packed/fixture.cpp --compiler.
+//! Emit standalone inputs to scripts/native/packed/fixture.cpp --compiler.
 //! All branches and scalar address guards are built before optimization.
 //! The compute wrapper exposes every selected DWORD to the CPU oracle.
 use crate::emit::{

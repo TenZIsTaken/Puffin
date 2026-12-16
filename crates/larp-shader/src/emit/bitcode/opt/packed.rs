@@ -4,10 +4,10 @@
 
 use super::{Bin, FxHashMap, Module, Op, Term, V, for_each_operand, map_operands, pred, resolve};
 
+#[cfg(all(test, windows, feature = "host"))]
+mod device_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, windows, feature = "host"))]
-mod device;
 
 impl Module {
     // Only ordinary scalar arithmetic and raw reads between fields. In
