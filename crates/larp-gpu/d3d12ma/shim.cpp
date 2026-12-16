@@ -679,6 +679,48 @@ extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64
     piece->Release();
 }
 
+// Read-only high_water survey. The numeric heap identity matches the
+// existing Hosted::heap() token. It is compared only between two matching
+// revisions, never dereferenced, retained between calls or logged. Serial
+// numbers, unlike pointer values, are never reused. No device or trace
+// calls while holding the occupancy lock.
+struct WaterSurvey {
+    UINT64 identity;
+    UINT32 serial;
+    UINT16 units, used;
+    UINT16 spans[water::max_slots];
+};
+static_assert(sizeof(WaterSurvey) == 2064);
+
+extern "C" UINT32 larp_d3d12ma_water_survey(
+    Heaps* heaps, WaterSurvey* rows, UINT32 capacity, UINT64* revision, UINT32* count) noexcept {
+    const HRESULT result = guarded([&]() -> HRESULT {
+        if (!heaps || !revision || !count || !heaps->water_pages.active) return E_FAIL;
+        std::unique_lock<std::mutex> lock(heaps->lock, std::try_to_lock);
+        if (!lock.owns_lock()) return S_FALSE;
+        const auto& arena = heaps->water_pages;
+        if (arena.count > water::max_pages || (rows && capacity < arena.count)) return E_FAIL;
+        if (rows) {
+            for (UINT i = 0; i < arena.count; ++i) {
+                const water::Page* p = arena.pages[i];
+                if (!p || !p->heap || !p->serial || !p->slots.units ||
+                    p->slots.units > water::max_slots || p->slots.used > p->slots.units)
+                    return E_FAIL;
+                auto& row = rows[i];
+                row.identity = reinterpret_cast<UINT64>(p->heap);
+                row.serial = p->serial;
+                row.units = static_cast<UINT16>(p->slots.units);
+                row.used = static_cast<UINT16>(p->slots.used);
+                std::memcpy(row.spans, p->slots.spans, sizeof(row.spans));
+            }
+        }
+        *revision = heaps->revision[water::pool];
+        *count = arena.count;
+        return S_OK;
+    });
+    return result == S_OK ? 1u : 0u;
+}
+
 // Supplemental results for the synchronous texheap calls. Keep their ABI
 // intact. Each caller (submission or worker) copies its own snapshot before
 // another scan. No resource or allocator pointers escape in the snapshot.

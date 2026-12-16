@@ -4,6 +4,8 @@
 //! switch and the drain together in Host::mips_send. No extra GPU queue.
 
 use super::*;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod eligibility;
 mod index;
 pub(super) use index::Sources;
 
@@ -117,6 +119,9 @@ pub(super) fn submit(frame: u64) {
                 // a cache hold. A missed wake leaves the original cache.
                 weak_suffix::maintain(frame);
                 prepare(Caller::Worker);
+                // Survey after the normal worker pass, never on submission.
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                eligibility::observe(frame);
             })
         });
         if let Some(worker) = worker {
