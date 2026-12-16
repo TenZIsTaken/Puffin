@@ -425,8 +425,6 @@ fn inc_promoted_table_srv(idx: usize) {
 pub(crate) fn promoted_srv_report(frames: f64) {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     crate::pipeline::host::table_sibling::report();
-    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-    crate::pipeline::host::draw_record::report();
     fn take<const N: usize>(frames: f64, field: impl Fn(&DrawCounterShard) -> &[AtomicU64; N]) -> [f64; N] {
         std::array::from_fn(|i| {
             DRAW_COUNTERS.iter().map(|shard| field(shard)[i].swap(0, Ordering::Relaxed)).sum::<u64>() as f64 / frames
@@ -3762,6 +3760,8 @@ impl RootArgs {
 #[derive(Default)]
 struct Sent {
     args: [RootArgs; 2],
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    raw_comparison: crate::pipeline::host::draw_record::raw::Comparison,
     #[cfg(feature = "replay")]
     probe: Option<Box<root_replay::Probe>>,
 }
@@ -3771,9 +3771,13 @@ impl Sent {
     /// known.
     fn begin(&mut self, compute: bool) {
         self.args[usize::from(compute)].begin();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if !compute { self.raw_comparison.reset(); }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if !compute { self.raw_comparison.forget(param); }
         if let Some(h) = self.args[usize::from(compute)].params.get_mut(param as usize) {
             h.kind = 0;
         }
@@ -3791,6 +3795,10 @@ impl Sent {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
         let changed = self.args[usize::from(compute)].change(param, kind, value);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if !compute && kind == Arg::Srv {
+            self.raw_comparison.setter(param, value, changed);
+        }
         #[cfg(feature = "replay")]
         if let Some(probe) = &mut self.probe {
             probe.view(param, kind, value, changed);
@@ -5539,6 +5547,8 @@ impl State {
                         (view.heap.as_raw() as usize == self.record_view_heap
                             && self.host_heaps == self.heaps).then_some((view, &mut offset))
                     });
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let heap_bound = witness.is_some();
                     let Ok((gpu, bias)) = self.promoted_srv_gpu(
                         list, compute, table_slot, entry, max_bytes,
                         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -5550,7 +5560,7 @@ impl State {
                     promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                     if let Some(pending) = selected {
-                        pending.resolve(srv_idx, param, gpu, offset);
+                        pending.resolve(srv_idx, param, gpu, offset, bias, heap_bound);
                         continue;
                     }
                     // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
@@ -5964,7 +5974,9 @@ impl State {
                     // The alternate program has no declaration for these
                     // slots. Never claim an omitted write in the root cache.
                     if ready && let Some(old) = self.sent.args[0].known_srv(param) {
-                        omitted += u64::from(old != gpu);
+                        if crate::cardzones::draws_by_pipeline() {
+                            omitted += u64::from(self.sent.raw_comparison.skip(param, old, gpu));
+                        }
                         continue;
                     }
                     // SAFETY: ordinary root address retained by this list.

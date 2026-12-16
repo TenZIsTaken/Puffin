@@ -69,10 +69,30 @@ fn archived_graphics_driver() {
             .map(|(s, h)| stored.get_mut(h).unwrap().resolve(s))
             .collect();
         let key = record.key();
-        let Some(pso) = HostPipeline::new(&shaders, Some(&state), false) else {
+        let make = || HostPipeline::new(&shaders, Some(&state), false);
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let (pipeline, names) = crate::pipeline::blobs::with_record_receipts(make);
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+        let pipeline = make();
+        let Some(pso) = pipeline else {
             eprintln!("refused {key} {first}+{ps}");
             continue;
         };
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        {
+            let baseline = crate::pipeline::blobs::take_last_name();
+            let expected = pso
+                .record
+                .as_ref()
+                .map_or(0, |pair| 1 + usize::from(pair.raw.is_some()));
+            assert_eq!(names.len(), expected);
+            for (i, (role, name)) in names.iter().enumerate() {
+                assert_eq!(*role, ["record", "raw"][i]);
+                assert_eq!(name.len(), 32);
+                assert_ne!(Some(name), baseline.as_ref());
+            }
+            assert!(names.len() < 2 || names[0].1 != names[1].1);
+        }
         assert!(!pso.compute && pso.stages.len() == 2);
         let mut words = 0;
         let mut replacements = 0;

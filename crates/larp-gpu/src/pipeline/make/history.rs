@@ -201,6 +201,7 @@ fn expand(
 struct Outcome {
     name: Option<String>,
     compute_name: Option<String>,
+    supplemental: Vec<(&'static str, String)>,
     run_own: bool,
     replacements: usize,
     fallback: usize,
@@ -216,9 +217,15 @@ fn compile(job: &Job) -> Result<Outcome> {
     // Same host creation and panic isolation as the startup workers, without
     // pass-over, retained PSOs, prebind, job publication or title callbacks.
     job.base.make_with(|base| {
-        let Some(pso) = HostPipeline::new(&base.shaders, base.graphics.as_deref(), job.mask) else {
+        let (Some(pso), supplemental) = blobs::with_record_receipts(|| {
+            HostPipeline::new(&base.shaders, base.graphics.as_deref(), job.mask)
+        }) else {
             return;
         };
+        let raw = pso.record.as_ref().is_some_and(|pair| pair.raw.is_some());
+        if !valid_supplemental(&supplemental, job.class(), pso.record.is_some(), raw) {
+            return;
+        }
         let extra_pixel = job.mask && !base.shaders.iter().any(|s| s.stage == "pixel");
         if pso.compute != base.computes()
             || pso.quad_stage != extra_pixel
@@ -234,6 +241,7 @@ fn compile(job: &Job) -> Result<Outcome> {
         outcome = Some(Outcome {
             name: blobs::take_last_name(),
             compute_name: blobs::take_compute_receipt(),
+            supplemental,
             run_own: samplers::take_run_own(),
             replacements: pso
                 .stages
@@ -256,8 +264,27 @@ fn compile(job: &Job) -> Result<Outcome> {
     Ok(result)
 }
 
+fn valid_supplemental(receipts: &[(&str, String)], class: usize, record: bool, raw: bool) -> bool {
+    let roles: &[&str] = match (class, record, raw) {
+        (_, false, false) => &[],
+        (2, true, false) => &["record"],
+        (2, true, true) => &["record", "raw"],
+        _ => return false,
+    };
+    receipts.len() == roles.len()
+        && receipts.iter().zip(roles).all(|((role, name), expected)| {
+            role == expected
+                && name.len() == 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        && (receipts.len() != 2 || receipts[0].1 != receipts[1].1)
+}
+
 #[derive(Default)]
 struct Totals {
+    supplemental: Vec<(String, &'static str, String)>,
     successful: [usize; 5],
     names: HashMap<String, String>,
     compute_keys: Vec<(String, String)>,
@@ -273,6 +300,18 @@ impl Totals {
         self.replacements += result.replacements;
         self.fallback += result.fallback;
         self.lean += result.lean;
+        for (role, name) in result.supplemental {
+            ensure!(
+                !result.run_own
+                    && result.name.as_ref().is_some_and(|n| n != &name)
+                    && result.lean == 0
+                    && result.fallback == 0
+                    && result.replacements == 0,
+                "incompatible supplemental PSO for {}",
+                job.key()
+            );
+            self.supplemental.push((job.key(), role, name));
+        }
         if let Some(name) = result.name {
             if result.run_own {
                 // A driver slot assigned by creation order is process-local.
@@ -329,6 +368,20 @@ impl Totals {
             graphics.finalize(),
             compute.finalize()
         );
+        if std::env::var_os("LARP_DRAW_RECORDS").is_some() {
+            self.supplemental.sort_unstable();
+            let mut digest = blake3::Hasher::new();
+            for (key, role, name) in &self.supplemental {
+                let line = format!("{key}\t{role}\t{name}");
+                digest.update(line.as_bytes()).update(b"\n");
+                println!("history supplemental_mapping={line}");
+            }
+            println!(
+                "history supplemental_count={} supplemental_blake3={}",
+                self.supplemental.len(),
+                digest.finalize()
+            );
+        }
     }
 
     fn count(&self) -> usize {
@@ -502,7 +555,7 @@ pub fn prepare_history(cache: &Path, warm: bool, jobs: usize, limit: Option<usiz
     let mut totals = Totals::default();
     let attempted = run(&work, workers, &mut totals);
     totals.report(work.len());
-    let drained = blobs::drain_history(totals.count());
+    let drained = blobs::drain_history(totals.count() + totals.supplemental.len());
     let unchanged = proof.check(&dir);
     let [replaced, refused, untranslated] = shader_replace::counts();
     println!(
@@ -520,6 +573,7 @@ pub fn prepare_history(cache: &Path, warm: bool, jobs: usize, limit: Option<usiz
             .names
             .values()
             .chain(totals.compute_keys.iter().map(|(_, name)| name))
+            .chain(totals.supplemental.iter().map(|(_, _, name)| name))
             .all(|name| blobs::on_disk(name)),
         "missing persisted pipeline blob"
     );
@@ -539,6 +593,35 @@ pub fn prepare_history(cache: &Path, warm: bool, jobs: usize, limit: Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_mesh_history_can_publish_variant_names() {
+        let entries = [("record", "a".repeat(32)), ("raw", "b".repeat(32))];
+        for class in 0..5 {
+            assert!(valid_supplemental(&[], class, false, false));
+            assert_eq!(valid_supplemental(&entries, class, true, true), class == 2);
+            assert_eq!(
+                valid_supplemental(&entries[..1], class, true, false),
+                class == 2
+            );
+        }
+        assert!(!valid_supplemental(&entries[..1], 2, true, true));
+        assert!(!valid_supplemental(&entries[1..], 2, false, true));
+        assert!(!valid_supplemental(&entries[1..], 2, true, false));
+        for bad in [
+            String::new(),
+            "a".repeat(32),
+            "A".repeat(32),
+            "0".repeat(33),
+        ] {
+            assert!(!valid_supplemental(
+                &[entries[0].clone(), ("raw", bad)],
+                2,
+                true,
+                true
+            ));
+        }
+    }
 
     #[test]
     fn history_late_quad_selects_earlier_targets_and_uses_original_variant_key() {

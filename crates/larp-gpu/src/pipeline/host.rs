@@ -1150,7 +1150,7 @@ impl HostPipeline {
                     Ok(None) => {}
                     Ok(Some(linked)) => {
                         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                        if !quad && !lean && !fallback && draw_record::enabled(&ms.hash) {
+                        if !quad && !lean && !fallback && draw_record::enabled(&ms.hash, &stages[1].0.hash) {
                             before_link = Some((dxils[0].clone()?, dxils[1].clone()?));
                         }
                         let Some(bytes) = original.matching_dxil(linked) else {

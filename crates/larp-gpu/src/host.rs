@@ -16134,6 +16134,12 @@ impl Meter {
                 end, dropped = costs.dropped, indirect = costs.indirect,
                 us = ?times, "present interval sequence"
             );
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            record_arena::report();
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if crate::cardzones::draws_by_pipeline() {
+                crate::pipeline::host::draw_record::report();
+            }
         }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -16163,8 +16169,6 @@ impl Meter {
             crate::submitzones::report(times.len());
             dependency_plan::report();
             TitleCloses::report(times.len());
-            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-            record_arena::report();
             if crate::cardzones::draws_by_pipeline() {
                 crate::draw::promoted_srv_report(times.len() as f64);
             }

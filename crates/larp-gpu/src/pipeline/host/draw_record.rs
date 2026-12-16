@@ -19,14 +19,15 @@ pub(crate) mod raw;
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 pub(crate) fn report() {
+    if spec().is_empty() {
+        return;
+    }
     raw::report();
     let counts = STATS.each_ref().map(|c| c.swap(0, Relaxed));
-    if counts != [0; 5] {
-        tracing::info!(
-            ?counts,
-            "draw records candidates, PSOs, reservations, fallbacks, publications (LARP_DRAW_RECORDS)"
-        );
-    }
+    tracing::info!(
+        ?counts,
+        "draw records candidates, PSOs, reservations, fallbacks, publications (LARP_DRAW_RECORDS)"
+    );
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -37,9 +38,11 @@ enum Mode {
     Fed,
     SlotZero,
     Common,
+    Biased,
+    BiasedCommon,
 }
 
-fn select(spec: &str, hash: &str) -> Option<Mode> {
+fn select(spec: &str, hash: &str, pixel: &str) -> Option<Mode> {
     let (head, filter) = spec.split_once(':').unwrap_or((spec, "1"));
     let (mode, filter) = match head {
         "inline" => (Mode::Inline, filter),
@@ -47,15 +50,41 @@ fn select(spec: &str, hash: &str) -> Option<Mode> {
         "fed" => (Mode::Fed, filter),
         "fed0" => (Mode::SlotZero, filter),
         "common" => (Mode::Common, filter),
+        "biased" => (Mode::Biased, filter),
+        "biased-common" => (Mode::BiasedCommon, filter),
         _ if !spec.contains(':') => (Mode::Cbv, spec),
         _ => return None,
     };
-    (filter == "1" || (hash.len() == 16 && filter.split(',').any(|s| s == hash))).then_some(mode)
+    if filter == "1" {
+        return Some(mode);
+    }
+    let is_pair = filter.contains('+');
+    let mut matched = false;
+    let valid = |s: &str| {
+        s.len() == 16
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    for term in filter.split(',') {
+        if is_pair {
+            let (ms, ps) = term.split_once('+')?;
+            if !valid(ms) || !valid(ps) {
+                return None;
+            }
+            matched |= ms == hash && ps == pixel;
+        } else {
+            if !valid(term) {
+                return None;
+            }
+            matched |= term == hash;
+        }
+    }
+    matched.then_some(mode)
 }
 
-fn mode(hash: &str) -> Option<Mode> {
+fn spec() -> &'static str {
     static SPEC: OnceLock<String> = OnceLock::new();
-    let spec = SPEC.get_or_init(|| {
+    SPEC.get_or_init(|| {
         if larp_core::host::on_wine() {
             return String::new();
         }
@@ -67,12 +96,11 @@ fn mode(hash: &str) -> Option<Mode> {
             return String::new();
         }
         value
-    });
-    select(spec, hash)
+    })
 }
 
-pub(super) fn enabled(hash: &str) -> bool {
-    mode(hash).is_some()
+pub(super) fn enabled(hash: &str, pixel: &str) -> bool {
+    select(spec(), hash, pixel).is_some()
 }
 
 // Share work across PSOs with identical shader inputs, including cold
@@ -162,7 +190,12 @@ fn compile(
                 return None;
             }
             if let Some(selection) = raw {
-                let bytes = emit::project_fed_pixel(
+                let project = if selection.biased {
+                    emit::project_biased_pixel
+                } else {
+                    emit::project_fed_pixel
+                };
+                let bytes = project(
                     source,
                     &t.host,
                     offset,
@@ -270,10 +303,14 @@ impl Pair {
         {
             cut
         } else {
-            STATS[3].fetch_add(1, Relaxed);
+            if crate::cardzones::draws_by_pipeline() {
+                STATS[3].fetch_add(1, Relaxed);
+            }
             return None;
         };
-        STATS[2].fetch_add(1, Relaxed);
+        if crate::cardzones::draws_by_pipeline() {
+            STATS[2].fetch_add(1, Relaxed);
+        }
         Some(Write {
             gpu,
             target,
@@ -334,7 +371,9 @@ impl<'a> Write<'a> {
         if self.stage != 2 {
             return None;
         }
-        STATS[4].fetch_add(1, Relaxed);
+        if crate::cardzones::draws_by_pipeline() {
+            STATS[4].fetch_add(1, Relaxed);
+        }
         if self.gpu != 0 {
             return Some(Publication::Cbv(self.gpu));
         }
@@ -518,7 +557,7 @@ pub(super) fn build(
     let [m, p] = base.stages.as_slice() else {
         return None;
     };
-    let mode = mode(&m.shader.hash)?;
+    let mode = select(spec(), &m.shader.hash, &p.shader.hash)?;
     if !base.mesh
         || base.compute
         || base.quad_stage
@@ -558,8 +597,12 @@ pub(super) fn build(
     else {
         return None;
     };
-    let args = layout.params(params, mode)?;
+    let mut args = layout.params(params, mode)?;
     let stages = vec![layout.stage(m)?, layout.stage(p)?];
+    let selection = raw::Selection::new(mode, &stages[1], flags, layout.widths);
+    if let Some(projected) = selection {
+        projected.prepare_root(&stages[1], &mut args)?;
+    }
     let (root, blob) = root_signature(device, &args, samplers, flags).ok()?;
     let mut key = blob.to_vec();
     key.extend_from_slice(places);
@@ -568,14 +611,15 @@ pub(super) fn build(
         pShaderBytecode: data.as_ptr().cast(),
         BytecodeLength: data.len(),
     };
-    let pso =
-        blobs::supplemental_mesh(|| mesh_pipeline(device, &root, ms, pixel, g, mask, depth, &name))
-            .inspect_err(|e| tracing::warn!(?e, "draw record PSO refused"))
-            .ok()?;
+    let pso = blobs::record_mesh("record", &name, || {
+        mesh_pipeline(device, &root, ms, pixel, g, mask, depth, &name)
+    })
+    .inspect_err(|e| tracing::warn!(?e, "draw record PSO refused"))
+    .ok()?;
     let pso_unk = Some(pso.cast().ok()?);
     let root_unk = Some(root.cast().ok()?);
     crate::host::name(&pso, || format!("draw record {}", base.name));
-    let raw = raw::Selection::new(mode, &stages[1], flags, layout.widths).and_then(|selection| {
+    let raw = selection.and_then(|selection| {
         let Product::Code(program) = compile(
             p,
             code_bytes(&ps),
@@ -595,7 +639,7 @@ pub(super) fn build(
             pShaderBytecode: program.as_ptr().cast(),
             BytecodeLength: program.len(),
         };
-        let extra = blobs::supplemental_mesh(|| {
+        let extra = blobs::record_mesh("raw", &label, || {
             mesh_pipeline(device, &root, ms, pixel, g, mask, depth, &label)
         })
         .inspect_err(|e| tracing::warn!(?e, "raw draw record PSO refused"))
@@ -642,6 +686,17 @@ mod tests {
     #[test]
     fn explicit_selection_never_grants_fixed_addresses_to_inline_roots() {
         let hash = "fedcba9876543210";
+        let pixel = "abababababababab";
+        let select = |spec: &str, hash: &str| super::select(spec, hash, pixel);
+        let pair = format!("biased-common:{hash}+{pixel}");
+        assert_eq!(select(&pair, hash), Some(Mode::BiasedCommon));
+        assert_eq!(super::select(&pair, hash, hash), None);
+        assert_eq!(select(&format!("{pair},{hash}"), hash), None);
+        assert_eq!(select(&format!("{pair},{hash}+a"), hash), None);
+        assert_eq!(
+            select(&format!("{pair},{pixel}+{hash}"), hash),
+            Some(Mode::BiasedCommon)
+        );
         for (label, mode) in [("inline", Mode::Inline), ("fixed", Mode::Fixed)] {
             assert_eq!(select(label, hash), Some(mode));
             assert_eq!(select(&format!("{label}:{hash}"), hash), Some(mode));

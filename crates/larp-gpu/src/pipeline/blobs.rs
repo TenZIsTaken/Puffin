@@ -498,6 +498,8 @@ thread_local! {
     // They are excluded from LAST_NAME and from every warm manifest.
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     static COMPUTE_RECEIPT: RefCell<Option<String>> = const { RefCell::new(None) };
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    static RECORD_RECEIPTS: RefCell<Option<Vec<(&'static str, String)>>> = const { RefCell::new(None) };
 }
 
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
@@ -554,6 +556,46 @@ pub(super) fn supplemental_mesh<T>(make: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(WARMING.replace((false, false)), take_last_name());
     make()
+}
+
+/// Only the private history compiler requests sidecar mappings. The
+/// ordinary warm manifest still identifies a single baseline per job.
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn with_record_receipts<T>(make: impl FnOnce() -> T) -> (T, Vec<(&'static str, String)>) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECORD_RECEIPTS.set(None);
+        }
+    }
+    assert!(RECORD_RECEIPTS.with_borrow(Option::is_none));
+    RECORD_RECEIPTS.set(Some(Vec::new()));
+    let _restore = Restore;
+    let result = make();
+    (result, RECORD_RECEIPTS.take().expect("collecting history PSO names"))
+}
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(super) fn record_mesh<T, E>(
+    role: &'static str,
+    expected: &str,
+    make: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    supplemental_mesh(|| {
+        let made = make()?;
+        RECORD_RECEIPTS.with_borrow_mut(|slot| {
+            if let Some(receipts) = slot {
+                // Capture the actual driver lookup, before supplemental_mesh
+                // restores the ordinary name. Fail the whole history job on
+                // any mismatch, including a missing or partial publication.
+                let name = take_last_name()
+                    .filter(|s| s == expected && parse_hex::<16>(s).is_some())
+                    .unwrap_or_default();
+                receipts.push((role, name));
+            }
+        });
+        Ok(made)
+    })
 }
 
 /// Record the name once for the manifest and check the cache when warming.
@@ -1496,6 +1538,30 @@ mod tests {
         drop(held);
         let note = stall_snapshot(&calls);
         assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn supplemental_receipts_follow_actual_driver_lookups_and_preserve_baseline() {
+        let base = "0".repeat(32);
+        let key = "1".repeat(32);
+        let other = "2".repeat(32);
+        let _ = take_last_name();
+        assert!(!pass_over_if_on_disk("mesh triangles", &base));
+        let ((), names) = with_record_receipts(|| {
+            let make = |expected: &str, actual: &str, accepted: bool| {
+                record_mesh("record", expected, || {
+                    assert!(!pass_over_if_on_disk("mesh triangles", actual));
+                    accepted.then_some(()).ok_or(())
+                })
+            };
+            assert!(make(&key, &key, true).is_ok());
+            assert!(make(&other, &key, false).is_err());
+            assert!(make(&other, &key, true).is_ok());
+        });
+        assert_eq!(names, vec![("record", key), ("record", String::new())]);
+        assert_eq!(take_last_name(), Some(base));
+        assert!(with_record_receipts(|| ()).1.is_empty());
     }
 
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]

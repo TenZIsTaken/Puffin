@@ -7,21 +7,76 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{IUnknown, Interface};
 
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static REFUSALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(super) fn report() {
     let counts = STATS.each_ref().map(|n| n.swap(0, Relaxed));
-    if counts != [0; 6] {
-        tracing::info!(
-            ?counts,
-            "raw draw records PSOs, ready, fallback, projected views, omitted changed setters, PSO switches"
-        );
+    tracing::info!(
+        ?counts,
+        "raw draw records PSOs, ready, fallback, projected views, omitted changes, PSO changes, resume savings, resume costs"
+    );
+    let refusals = REFUSALS.each_ref().map(|n| n.swap(0, Relaxed));
+    tracing::info!(
+        ?refusals,
+        "raw record fallback by first failure, heap binding, direct resolution, record proof"
+    );
+}
+
+/// Diagnostic-only counterfactual for this graphics root signature. Keep
+/// exactly the values that *would* have been set without raw projection.
+/// Ordinary setters restore agreement even when the real cache suppressed
+/// the call. These values are never used by binding or lifetime management.
+#[derive(Default)]
+pub(crate) struct Comparison {
+    mask: u64,
+    previous: Option<Box<[u64; 64]>>,
+}
+impl Comparison {
+    pub(crate) fn reset(&mut self) {
+        self.mask = 0;
+    }
+    pub(crate) fn forget(&mut self, param: u32) {
+        if param < 64 {
+            self.mask &= !(1u64 << param);
+        }
+    }
+    pub(crate) fn skip(&mut self, param: u32, actual: u64, wanted: u64) -> bool {
+        let Some(bit) = 1u64.checked_shl(param) else {
+            return false;
+        };
+        let slot = &mut self.previous.get_or_insert_with(|| Box::new([0; 64]))[param as usize];
+        let previous = if self.mask & bit == 0 { actual } else { *slot };
+        *slot = wanted;
+        self.mask |= bit;
+        previous != wanted
+    }
+    pub(crate) fn resume(&mut self, param: u32, wanted: u64, changed: bool) -> i8 {
+        if self.mask == 0 || param >= 64 || self.mask & (1u64 << param) == 0 {
+            return 0;
+        }
+        self.forget(param);
+        let ordinary = self.previous.as_ref().unwrap()[param as usize] != wanted;
+        i8::from(ordinary) - i8::from(changed)
+    }
+    #[inline]
+    pub(crate) fn setter(&mut self, param: u32, wanted: u64, changed: bool) {
+        match self.resume(param, wanted, changed) {
+            1 => {
+                STATS[6].fetch_add(1, Relaxed);
+            }
+            -1 => {
+                STATS[7].fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Selection {
     mask: u16,
+    pub(super) biased: bool,
     pub(super) heap: u32,
     limit: u32,
 }
@@ -33,7 +88,8 @@ impl Selection {
         flags: D3D12_ROOT_SIGNATURE_FLAGS,
         widths: [u32; 2],
     ) -> Option<Self> {
-        if !matches!(mode, Mode::Fed | Mode::SlotZero | Mode::Common)
+        let biased = matches!(mode, Mode::Biased | Mode::BiasedCommon);
+        if (!biased && !matches!(mode, Mode::Fed | Mode::SlotZero | Mode::Common))
             || !flags.contains(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
         {
             return None;
@@ -64,13 +120,18 @@ impl Selection {
             mask |= bit;
         }
         let n = mask.count_ones();
-        (n >= 2 && widths.iter().sum::<u32>() + n <= 64).then_some(Self { mask, heap, limit })
+        (n >= 2 && widths.iter().sum::<u32>() + n <= 64).then_some(Self {
+            mask,
+            heap,
+            limit,
+            biased,
+        })
     }
     fn wanted(mode: Mode, slot: u8, entry: u32) -> bool {
         match mode {
-            Mode::Fed => true,
+            Mode::Fed | Mode::Biased => true,
             Mode::SlotZero => slot == 0,
-            Mode::Common => slot == 0 && matches!(entry, 50 | 55),
+            Mode::Common | Mode::BiasedCommon => slot == 0 && matches!(entry, 50 | 55),
             _ => false,
         }
     }
@@ -79,6 +140,39 @@ impl Selection {
             .filter(|&i| self.mask & (1 << i) != 0)
             .map(|i| emit::PROMOTED_SRV_BASE + i)
             .collect()
+    }
+
+    // A root VA can stay physically set through draws where the projected
+    // program no longer uses it. A GPU write to that resource followed by
+    // fallback to the same VA must not inherit a static-data promise.
+    pub(super) fn prepare_root(
+        self,
+        stage: &Stage,
+        params: &mut [D3D12_ROOT_PARAMETER1],
+    ) -> Option<()> {
+        let mut chosen = 0;
+        for &(i, _, _, _, param) in &stage.promoted_srvs {
+            let bit = 1u16.checked_shl(i.into())?;
+            if self.mask & bit == 0 {
+                continue;
+            }
+            let entry = params.get_mut(param as usize)?;
+            if entry.ParameterType != D3D12_ROOT_PARAMETER_TYPE_SRV
+                || entry.ShaderVisibility != D3D12_SHADER_VISIBILITY_PIXEL
+            {
+                return None;
+            }
+            // SAFETY: checked the active union member immediately above.
+            let d = unsafe { &mut entry.Anonymous.Descriptor };
+            if d.RegisterSpace != emit::ROOT_CBV_SPACE
+                || d.ShaderRegister != u32::from(emit::PROMOTED_SRV_BASE + i)
+            {
+                return None;
+            }
+            d.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+            chosen |= bit;
+        }
+        (chosen == self.mask).then_some(())
     }
     pub(super) fn current(self) -> bool {
         self.limit == emit::view_heap_limit() && self.heap == emit::heap_view_slot()
@@ -105,6 +199,7 @@ impl Alternate {
             alternate: self,
             seen: 0,
             valid: true,
+            refusal: 2,
             views: SmallVec::new(),
             words: [0; 16],
         }
@@ -119,6 +214,7 @@ pub(crate) struct Pending<'a> {
     pub(crate) alternate: &'a Alternate,
     seen: u16,
     valid: bool,
+    refusal: usize,
     pub(crate) views: SmallVec<[(u32, u64); 8]>,
     words: [u32; 16],
 }
@@ -127,10 +223,21 @@ impl Pending<'_> {
         i < 16 && self.alternate.selection.mask & (1 << i) != 0
     }
 
-    pub(crate) fn resolve(&mut self, i: u8, param: u32, gpu: u64, offset: Option<u32>) {
+    pub(crate) fn resolve(
+        &mut self,
+        i: u8,
+        param: u32,
+        gpu: u64,
+        offset: Option<u32>,
+        bias: u32,
+        heap_bound: bool,
+    ) {
         // Preserve each ordinary setter including short, cached, zero and
         // non-FED resolutions. No resolver may run a second time.
         self.views.push((param, gpu));
+        if self.valid && offset.is_none() {
+            self.refusal = usize::from(heap_bound);
+        }
         self.valid &= collect(
             self.alternate.selection.mask,
             &mut self.seen,
@@ -138,6 +245,11 @@ impl Pending<'_> {
             i,
             offset,
         );
+        if self.valid && self.alternate.selection.biased {
+            let rank = (self.alternate.selection.mask & ((1u16 << i) - 1)).count_ones() as usize;
+            // The resolver may encounter the registers out of order.
+            self.valid &= include_bias(&mut self.words[rank], bias);
+        }
     }
 
     pub(crate) fn publish(&self, packet: &mut Write<'_>) -> bool {
@@ -148,13 +260,20 @@ impl Pending<'_> {
             && self.views.len() == n
             && selection.current()
             && packet.suffix(&self.words[..n]);
-        STATS[if valid { 1 } else { 2 }].fetch_add(1, Relaxed);
-        if valid {
-            STATS[3].fetch_add(n as u64, Relaxed);
+        if crate::cardzones::draws_by_pipeline() {
+            STATS[if valid { 1 } else { 2 }].fetch_add(1, Relaxed);
+            if valid {
+                STATS[3].fetch_add(n as u64, Relaxed);
+            } else {
+                REFUSALS[self.refusal].fetch_add(1, Relaxed);
+            }
         }
         valid
     }
     pub(crate) fn record(&self, omitted: u64, changed: bool) {
+        if !crate::cardzones::draws_by_pipeline() {
+            return;
+        }
         if omitted != 0 {
             STATS[4].fetch_add(omitted, Relaxed);
         }
@@ -162,6 +281,16 @@ impl Pending<'_> {
             STATS[5].fetch_add(1, Relaxed);
         }
     }
+}
+
+fn include_bias(aligned: &mut u32, bias: u32) -> bool {
+    if *aligned % 16 != 0 || !matches!(bias, 0 | 4 | 8 | 12) {
+        return false;
+    }
+    // The checked direct resolution includes the complete visible tail.
+    // Alignment also guarantees the low four bits cannot carry.
+    *aligned |= bias;
+    true
 }
 
 fn collect(mask: u16, seen: &mut u16, words: &mut [u32; 16], i: u8, offset: Option<u32>) -> bool {
@@ -182,6 +311,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_values_alternation_and_resume_match_an_ordinary_setter_stream() {
+        let mut d = Comparison::default();
+        for encoded in 0..4096u32 {
+            d.reset();
+            let (mut actual, mut ordinary) = (1u64, 1u64);
+            let (mut measured, mut reference) = (0i32, 0i32);
+            for i in 0..6 {
+                let action = (encoded >> (2 * i)) & 3;
+                let value = u64::from(action & 1) + 1;
+                let skip = action >= 2;
+                let changed = actual != value && !skip;
+                reference += i32::from(ordinary != value) - i32::from(changed);
+                ordinary = value;
+                if skip {
+                    measured += i32::from(d.skip(4, actual, value));
+                } else {
+                    measured += i32::from(d.resume(4, value, changed));
+                    actual = value;
+                }
+                assert_eq!(measured, reference);
+            }
+        }
+        d.reset();
+        assert!(d.skip(63, 0, 16));
+        d.forget(63);
+        assert_eq!(d.resume(63, 16, true), 0);
+    }
+
+    #[test]
     fn staged_in_resolver_order_but_published_by_register() {
         let mut words = [u32::MAX; 16];
         let mask = 0x8092;
@@ -193,6 +351,7 @@ mod tests {
         assert_eq!(words[..4], [48, 0, 96, 32]);
         let selection = Selection {
             mask,
+            biased: false,
             heap: 10,
             limit: 11,
         };
@@ -207,6 +366,21 @@ mod tests {
         ] {
             assert!(!collect(mask, &mut seen, &mut words, i, v));
             assert_eq!(words, old);
+        }
+    }
+
+    #[test]
+    fn prebiased_offsets_preserve_the_original_low_bits_once() {
+        for top in [0, 16, 0x1_0000, 0xffff_fff0] {
+            for bias in 0..=16 {
+                let mut word = top;
+                let ok = include_bias(&mut word, bias);
+                assert_eq!(ok, bias < 16 && bias % 4 == 0);
+                assert_eq!(word, if ok { top + bias } else { top });
+                if ok && bias != 0 {
+                    assert!(!include_bias(&mut word, bias));
+                }
+            }
         }
     }
 
