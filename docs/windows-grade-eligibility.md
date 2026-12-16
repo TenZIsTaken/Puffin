@@ -84,3 +84,19 @@ The synthetic offscreen procedure and terminology are in the [four-way compariso
 | Filmic | 397.776 | 237.376 | 231.184 | 179.904 |
 
 Against the original, median within-block changes were −54.96% and −41.67%. Against three CBVs they were −8.41% and −2.60%. Retain the large all-original order controls, including a 44.17% maximum absolute deviation for the legacy C versus B labels. The filmic C versus B order medians ranged from −3.54% to +51.95%. Incremental benefit is unresolved. Against fixed binding the filmic median paired delta was +28.64%, positive in every order. Clocks covered all 32 samples per branch and budgets all 16. One process per branch, synthetic inputs and no descriptor packing CPU time. These results support investigating direct binding on the filmic path. No title speed or image conclusion follows.
+
+## Fixed table in the original view heap
+
+The [bundle generator](../scripts/native/fullscreen/bundle.py) emits a fixed t0–22,space2 layout with b128–130,space1 and a b131 word carrying the original three raw byte offsets. Use a new private output folder followed by a separate verification.
+
+~~~powershell
+python -IB scripts/native/fullscreen/bundle.py $out
+python -IB scripts/native/fullscreen/bundle.py $out --audit-only
+cargo rustc --locked -p larp-gpu --lib --profile test --features replay --message-format=json-render-diagnostics -- -C link-arg=/EXPORT:D3D12SDKVersion,DATA -C link-arg=/EXPORT:D3D12SDKPath,DATA
+~~~
+
+Use the executable in the last larp-gpu compiler artifact with the launcher's matching D3D12 directory and SDL3.dll in a fresh private folder. Require both exported symbols via dumpbin /exports. Run draw::fullscreen_capture::twin::device::hardware_grade_twin_restores_original with --exact --ignored --test-threads=1. The standard Windows test binary may load a system runtime unable to provide creation receipts. Also run the isolated archived_graphics_driver check against both plans and require acceptance of the actual PS table-use map. Each needs its own process. Neither exercise proves the identity of a live title allocation.
+
+The [private path](../crates/larp-gpu/src/draw/fullscreen_capture/bundle.rs) only runs with capture enabled and the complete pinned bundle.dxil path in LARP_FULLSCREEN_TWIN. It resolves both placed lists, validates stage readiness requirements, and accepts only staged slots with matching live epochs or attributable list-owned views. Buffer slots require explicit S_OK, held separately from the public shape. The original inline constants must use the confirmed fed buffer. Never reread a game descriptor to choose a new source for the copy. Failed admission preserves the original draw. The trial copies 23 CPU-only descriptors into a new visible range. It retains the recording's ordinary list holds, staging epoch and table through reset or release, including on post-draw readback failure. This can prolong other retirements. A new readable history with matching GPU words, all three independent shift dwords, masks, disjoint destination, exact images and final submission seal is required for live evidence. The extra 256-byte scratch block is a witness for indices. Only its original slot values feed the gather. It is not a fourth bound CBV.
+
+[Independent four-way results and controls](../scripts/native/fullscreen/direct/README.md) measure isolated synthetic GPU and CPU sections. The private PSO retains the title root prefix, unlike the independent minimal signature. The benchmark excludes full Puffin resolution, matching, allocation, retention and image-capture costs. Do not infer cost or live title eligibility from its medians.
