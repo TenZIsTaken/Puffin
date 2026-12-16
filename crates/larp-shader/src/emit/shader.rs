@@ -1057,6 +1057,9 @@ impl Shader {
             self.m.bounded_stride_loads = self.mesh.is_some() && super::bounded_stride_loads();
             self.m.packed_records = self.mesh.is_some() && super::packed_records();
             self.m.optimise(passes);
+            if self.mesh.is_some() && self.lds.is_none() && passes & super::bitcode::opt::DEAD != 0 {
+                super::bitcode::opt::mesh_shared_prefix::run(&mut self);
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()

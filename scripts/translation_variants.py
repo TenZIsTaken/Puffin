@@ -24,7 +24,9 @@ SWITCHES = {
     "LARP_MESH_EARLY_COUNTS": ("1",),
     "LARP_MESH_FINAL_INDICES": ("1",),
     "LARP_MESH_SCHEDULE": ("1",),
+    "LARP_MESH_SHARED_PREFIX": ("1",),
     "LARP_PACKED_RECORDS": ("1",),
+    "LARP_TABLE_FORWARD": ("1",),
 }
 # Pin the desktop runner's score profile. Any new probe or undeclared treatment
 # must be reviewed before admission, even when set identically on both sides.

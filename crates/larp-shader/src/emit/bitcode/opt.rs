@@ -66,6 +66,7 @@ mod amd_branches;
 mod guarded;
 pub(in crate::emit) mod mesh_early_counts;
 pub(in crate::emit) mod mesh_schedule;
+pub(in crate::emit) mod mesh_shared_prefix;
 mod metal_interpolation;
 mod packed;
 mod predicate;
