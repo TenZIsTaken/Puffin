@@ -7,6 +7,7 @@ const OLD: Name = Name {
     first: 2,
 };
 const NEW: Name = Name { first: 1, ..OLD };
+const FINE: Name = Name { first: 0, ..OLD };
 const FRAME: u64 = 100;
 const BYTES: u64 = 1 << 20;
 
@@ -102,9 +103,19 @@ fn add_pair(m: &mut Mips, index: u32, bytes: u64) {
         loaded: None,
     };
     let handle = insert(m, r);
-    offer(&mut m.store, handle, old, &a, new, &b);
-    let t = m.store.suffixes.as_mut().unwrap();
-    t.pending.back_mut().unwrap().offered = FRAME;
+    offer(
+        &mut m.store,
+        handle,
+        Proof {
+            id: 2,
+            key: KEY,
+            old,
+            new,
+            source: Arc::downgrade(&a),
+            destination: Arc::downgrade(&b),
+        },
+        FRAME,
+    );
 }
 
 fn fixture() -> Mips {
@@ -134,6 +145,229 @@ fn counts(m: &Mips) -> Counts {
     m.store.suffixes.as_ref().unwrap().counts
 }
 
+// Keep this entirely device-free. open_change() for a real growth would
+// queue the creation worker. Model its FIFO entry and a completed fill.
+fn queue_fine(m: &mut Mips) {
+    let r = m.slots[0].record.as_mut().unwrap();
+    let (shape, _) = image_at(FINE.first);
+    r.changes.push_back(Change {
+        id: r.next_change,
+        first: FINE.first,
+        new: (FINE.first, NEW.first),
+        shape: Some(shape),
+        hosted: Some(Hosted::for_compaction_test(11)),
+        open: 0,
+        issued: true,
+        done: [(0, 0)].into_iter().collect(),
+        name: Some(FINE),
+        checked_at: m.store.insertions,
+        found: false,
+        found_hashes: None,
+        hashes: Hashes::new(),
+    });
+    r.target = FINE.first;
+    r.next_change += 1;
+    assert!(ordered_tail(r, NEW, 2));
+}
+
+// The first proof ends at NEW. Its exact destination is the input here.
+// Use real shapes and subresource numbers, inert Hosted identities, and
+// mimic Store::release without device allocation or a live card budget.
+fn finish_fine(m: &mut Mips, bytes: u64, mutate: impl FnOnce(&mut Mips, &mut Proof)) {
+    let handle = handle_of(0, m.slots[0].generation);
+    let r = m.slots[0].record.as_mut().unwrap();
+    let c = r.changes.pop_front().unwrap();
+    assert!(ordered_tail(r, FINE, c.id));
+    let shape = c.shape.unwrap();
+    let h = c.hosted.unwrap();
+    let (_, before, from) = r.shown.as_ref().unwrap();
+    let (_, old_desc) = image_at(NEW.first);
+    let (_, new_desc) = image_at(FINE.first);
+    assert!(copied(
+        (before, &old_desc, NEW.first),
+        (&shape, &new_desc, FINE.first),
+        c.new,
+        &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)],
+    ));
+    let mut edge = Proof {
+        id: c.id,
+        key: r.key,
+        old: NEW,
+        new: FINE,
+        source: Arc::downgrade(from),
+        destination: Arc::downgrade(&h),
+    };
+    assert!(m.store.enter(FINE, KEY, &h, None));
+    m.store.tick += 1;
+    let s = m.store.by_name.get_mut(&NEW).unwrap();
+    assert!(Arc::ptr_eq(from, &s.hosted));
+    s.users = 0;
+    s.since = m.store.tick;
+    s.bytes = bytes;
+    m.store.kept.insert(s.since, NEW);
+    m.store.kept_bytes += bytes;
+    r.shown = Some((FINE.first, shape, h));
+    r.shown_name = Some(FINE);
+    mutate(m, &mut edge);
+    offer(&mut m.store, handle, edge, FRAME);
+}
+
+fn joined() -> Mips {
+    let mut m = fixture();
+    queue_fine(&mut m);
+    finish_fine(&mut m, 2 * BYTES, |_, _| {});
+    let t = m.store.suffixes.as_ref().unwrap();
+    assert_eq!((t.ready.len(), t.pending.len(), t.edges), (1, 1, 2));
+    assert_eq!(counts(&m).joined, 1);
+    m
+}
+
+#[test]
+fn queued_growth_is_not_evidence_and_every_copy_must_retire() {
+    let mut m = fixture();
+    let a = Arc::downgrade(&m.store.by_name[&OLD].hosted);
+    let b = Arc::downgrade(&m.store.by_name[&NEW].hosted);
+    queue_fine(&mut m);
+    for done in [10, 11, 99] {
+        assert!(advance(&mut m, done).is_empty());
+    }
+    assert_eq!((counts(&m).stale, counts(&m).joined), (0, 0));
+    finish_fine(&mut m, 2 * BYTES, |_, _| {});
+    assert_eq!((a.strong_count(), b.strong_count()), (1, 1));
+    let mut out = Released::new();
+    for heap in [7, 9, 11] {
+        poll(&mut m, FRAME, |h| h.heap() != heap, || 105, &mut out);
+        assert!(out.is_empty());
+    }
+    let lease = m.store.by_name[&NEW].hosted.clone();
+    assert!(advance(&mut m, 106).is_empty());
+    assert!(advance(&mut m, 106).is_empty());
+    let released = advance(&mut m, 107);
+    assert_eq!(released.len(), 2);
+    assert_eq!((a.strong_count(), b.strong_count()), (1, 2));
+    assert_eq!(m.store.kept_bytes, 0);
+    assert!(m.store.kept.is_empty() && m.store.going.is_empty());
+    assert_eq!(m.store.by_name[&FINE].users, 1);
+    let c = counts(&m);
+    assert_eq!((c.demoted, c.demoted_bytes), (2, 3 * BYTES));
+    assert_eq!((c.transitive, c.transitive_bytes), (1, BYTES));
+    drop(released);
+    assert_eq!((a.strong_count(), b.strong_count()), (0, 1));
+    assert!(restore(&mut m.store, OLD, &KEY, false).is_none());
+    let restored = restore(&mut m.store, NEW, &KEY, false).unwrap();
+    assert!(Arc::ptr_eq(&restored, &lease));
+    assert!(!Arc::ptr_eq(&restored, &m.store.by_name[&FINE].hosted));
+    assert_eq!(counts(&m).expired_hosted_bytes, BYTES);
+}
+
+#[test]
+fn joining_after_the_first_watermark_requires_a_fresh_watermark() {
+    let mut m = fixture();
+    assert!(advance(&mut m, 10).is_empty());
+    queue_fine(&mut m);
+    finish_fine(&mut m, BYTES, |_, _| {});
+    assert!(advance(&mut m, 11).is_empty());
+    assert!(advance(&mut m, 11).is_empty());
+    assert_eq!(advance(&mut m, 12).len(), 2);
+}
+
+#[test]
+fn invalid_or_skipped_fifo_head_cannot_certify_a_prefix() {
+    let changes: &[fn(&mut Record)] = &[
+        |r| r.changes[0].id += 1,
+        |r| r.changes[0].found = true,
+        |r| r.changes[0].first = 1,
+        |r| r.changes[0].new = (0, 2),
+        |r| r.changes[0].name.as_mut().unwrap().index += 1,
+        |r| r.changes[0].shape = None,
+        |r| r.changes[0].hosted.as_ref().unwrap().failed_for_test(),
+        |r| r.next_change += 1,
+        |r| r.changes.clear(),
+    ];
+    for change in changes {
+        let mut m = fixture();
+        assert!(advance(&mut m, 10).is_empty());
+        queue_fine(&mut m);
+        let r = m.slots[0].record.as_mut().unwrap();
+        change(r);
+        assert!(!ordered_tail(r, NEW, 2));
+        assert!(!ordered_tail(r, NEW, u64::MAX));
+        assert!(advance(&mut m, 11).is_empty());
+        assert_eq!(counts(&m).stale, 1);
+        assert_eq!(m.store.kept_bytes, BYTES);
+    }
+}
+
+#[test]
+fn same_heap_or_name_is_not_a_link_and_id_gaps_break_composition() {
+    let changes: &[fn(&mut Mips, &mut Proof)] = &[
+        |m, p| {
+            let s = m.store.by_name.get_mut(&NEW).unwrap();
+            s.hosted = Hosted::for_compaction_test(9);
+            p.source = Arc::downgrade(&s.hosted);
+        },
+        |_, p| p.id += 1,
+        |_, p| p.id -= 1,
+        |_, p| p.key[4] += 1,
+        |_, p| p.source = p.destination.clone(),
+    ];
+    for change in changes {
+        let mut m = fixture();
+        queue_fine(&mut m);
+        finish_fine(&mut m, 2 * BYTES, change);
+        assert!(advance(&mut m, 3).is_empty());
+        assert!(advance(&mut m, 4).is_empty());
+        let c = counts(&m);
+        assert_eq!((c.joined, c.stale, c.demoted), (0, 1, 0));
+        assert_eq!(m.store.kept_bytes, 3 * BYTES);
+    }
+}
+
+#[test]
+fn every_identity_and_idle_epoch_is_rechecked_before_any_unlink() {
+    let changes: &[fn(&mut Mips)] = &[
+        |m| m.slots[0].generation += 1,
+        |m| m.slots[0].record.as_mut().unwrap().next_change += 1,
+        |m| m.store.by_name.get_mut(&OLD).unwrap().users += 1,
+        |m| m.store.by_name.get_mut(&NEW).unwrap().users += 1,
+        |m| m.store.by_name.get_mut(&NEW).unwrap().since += 1,
+        |m| m.store.by_name.get_mut(&NEW).unwrap().key[4] += 1,
+        |m| m.store.by_name.get_mut(&NEW).unwrap().hosted = Hosted::for_compaction_test(9),
+        |m| m.store.by_name.get_mut(&FINE).unwrap().hosted = Hosted::for_compaction_test(11),
+        |m| m.store.by_name[&NEW].hosted.failed_for_test(),
+        |m| m.store.by_name[&FINE].hosted.failed_for_test(),
+        |m| m.store.kept_bytes = 2 * BYTES,
+    ];
+    for change in changes {
+        let mut m = joined();
+        assert!(advance(&mut m, 10).is_empty());
+        change(&mut m);
+        assert!(advance(&mut m, 11).is_empty());
+        let t = m.store.suffixes.as_ref().unwrap();
+        assert_eq!((t.ready.len(), t.pending.len(), t.edges, t.ghosts.len()), (0, 0, 0, 0));
+        assert_eq!(t.counts.stale, 2);
+        assert!(m.store.by_name.contains_key(&OLD) && m.store.by_name.contains_key(&NEW));
+        assert_eq!(m.store.kept.len(), 2);
+    }
+}
+
+#[test]
+fn a_chain_cannot_straddle_a_partial_wake_budget() {
+    let mut m = Mips::default();
+    add_pair(&mut m, 0, DROP_BYTES / 2);
+    queue_fine(&mut m);
+    finish_fine(&mut m, DROP_BYTES / 2, |_, _| {});
+    add_pair(&mut m, 1, BYTES);
+    m.store.suffixes.as_mut().unwrap().ready.rotate_right(1);
+    assert!(advance(&mut m, 10).is_empty());
+    assert_eq!(advance(&mut m, 11).len(), 1);
+    assert_eq!(m.store.kept_bytes, DROP_BYTES);
+    assert_eq!(counts(&m).transitive, 0);
+    assert_eq!(advance(&mut m, 12).len(), 2);
+    assert_eq!(counts(&m).transitive_bytes, DROP_BYTES / 2);
+    assert_eq!(m.store.kept_bytes, 0);
+}
+
 #[test]
 fn requires_settlement_and_a_subsequent_full_completion() {
     let mut m = fixture();
@@ -147,7 +381,8 @@ fn requires_settlement_and_a_subsequent_full_completion() {
     assert!(advance(&mut m, 15).is_empty());
     poll(&mut m, FRAME, |_| false, || 16, &mut out);
     assert!(out.is_empty());
-    let released = advance(&mut m, 16);
+    assert!(advance(&mut m, 16).is_empty());
+    let released = advance(&mut m, 17);
     assert_eq!(released.len(), 1);
     assert_eq!(weak.strong_count(), 1);
     assert_eq!(counts(&m).demoted_bytes, BYTES);
@@ -157,6 +392,20 @@ fn requires_settlement_and_a_subsequent_full_completion() {
     assert!(advance(&mut m, 17).is_empty());
     assert!(advance(&mut m, 18).is_empty());
     assert_eq!(counts(&m).expired_hosted_bytes, BYTES);
+}
+
+#[test]
+fn intermediate_copy_resets_retirement_for_every_link() {
+    for heap in [7, 9, 11] {
+        let mut m = joined();
+        assert!(advance(&mut m, 10).is_empty());
+        let mut out = Released::new();
+        poll(&mut m, FRAME, |h| h.heap() != heap, || 11, &mut out);
+        assert!(out.is_empty());
+        assert!(advance(&mut m, 12).is_empty());
+        assert_eq!(m.store.kept_bytes, 3 * BYTES);
+        assert_eq!(advance(&mut m, 13).len(), 2);
+    }
 }
 
 #[test]

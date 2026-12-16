@@ -2384,8 +2384,11 @@ fn complete(
     // Examine the actual copy before handing its ownership to the queue.
     // Nothing becomes eligible unless the whole replacement was indexed
     // and the old image survived normal release and pressure trimming.
-    let suffix = whole && weak_suffix::enabled()
-        && weak_suffix::proven(r, c.name, c.first, c.new, &shape, &hosted, &ops);
+    let suffix = if whole && weak_suffix::enabled() {
+        weak_suffix::proven(r, c.id, c.name, c.first, c.new, &shape, &hosted, &ops)
+    } else {
+        None
+    };
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2394,8 +2397,8 @@ fn complete(
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
-        if suffix && let Some(new_name) = indexed {
-            weak_suffix::offer(store, handle, old_name, old, new_name, &hosted);
+        if indexed.is_some() && let Some(proof) = suffix {
+            weak_suffix::offer(store, handle, proof, crate::frame::current());
         }
     }
     store.sources.replaced(handle);

@@ -7,6 +7,12 @@
 //! none can keep a texture or GPU allocation alive. Only the compaction
 //! worker relinquishes a store hold, outside every lock. The existing
 //! descriptor, linger, submission and final COM retirement paths apply.
+//!
+//! A handle may grow again before the worker runs. Join consecutive
+//! complete copies only at the *same* intermediate Hosted. Each edge
+//! maps title level L to L in the finer image. The terminal image must
+//! still be shown, and every intermediate must still be exactly the idle
+//! entry we saw after its own copy. Retire a chain together or leave it.
 
 use super::*;
 use std::sync::Weak;
@@ -44,7 +50,32 @@ fn ordinary(r: &Record, name: Name) -> bool {
         && r.key == crate::resource::placed_desc_key(&r.range.desc)
         && r.shown_whole
         && r.shown_hashes.is_none()
-        && r.changes.is_empty()
+}
+
+// complete() has already popped this FIFO head. Later changes are only
+// a reason to defer. They never count as proof until their own complete()
+// verifies a fresh, whole copy. A failed or skipped ID breaks the chain.
+fn ordered_tail(r: &Record, mut name: Name, id: u64) -> bool {
+    let Some(mut next) = id.checked_add(1) else { return false };
+    if r.changes.len() > name.first as usize {
+        return false;
+    }
+    for c in &r.changes {
+        if c.id != next
+            || c.found
+            || c.first >= name.first
+            || c.new != (c.first, name.first)
+            || c.name != Some(Name { first: c.first, ..name })
+            || c.shape.is_none()
+            || c.hosted.as_ref().is_none_or(|h| h.unmade())
+        {
+            return false;
+        }
+        let Some(after) = next.checked_add(1) else { return false };
+        next = after;
+        name.first = c.first;
+    }
+    r.next_change == next && r.target == name.first
 }
 
 // Restrict the proof to one non-MSAA color plane, a single slice and
@@ -89,17 +120,29 @@ fn copied(
             .eq((coarse..a.layout().desc.mips).map(|l| (l - coarse, l - fine)))
 }
 
+// No extra strong owner, even between validating the copy and observing
+// the result of indexing and trimming the store.
+pub(super) struct Proof {
+    id: u64,
+    key: [u32; 14],
+    old: Name,
+    new: Name,
+    source: Weak<Hosted>,
+    destination: Weak<Hosted>,
+}
+
 /// Called only for a complete fresh change, never a store hit. Check the
 /// actual ordered source/destination subresources and resource identities.
 pub(super) fn proven(
     r: &Record,
+    id: u64,
     name: Option<Name>,
     first: u32,
     delta: (u32, u32),
     shape: &Shape,
     new: &Arc<Hosted>,
     ops: &[Op],
-) -> bool {
+) -> Option<Proof> {
     let [
         Op::Copy {
             from,
@@ -108,22 +151,19 @@ pub(super) fn proven(
         },
     ] = ops
     else {
-        return false;
+        return None;
     };
-    let Some((coarse, before, old)) = &r.shown else {
-        return false;
-    };
+    let (coarse, before, old) = r.shown.as_ref()?;
     if first >= *coarse {
-        return false;
+        return None;
     }
     GROWTH_COPIES.fetch_add(1, Relaxed);
-    let Some(old_name) = r.shown_name else {
-        return false;
-    };
+    let old_name = r.shown_name?;
+    let new_name = name?;
     let exact = ordinary(r, old_name)
-        && name == Some(Name { first, ..old_name })
+        && new_name == Name { first, ..old_name }
         && old_name.first == *coarse
-        && r.target == first
+        && ordered_tail(r, new_name, id)
         && Arc::ptr_eq(from, old)
         && Arc::ptr_eq(into, new)
         && !Arc::ptr_eq(old, new)
@@ -135,21 +175,34 @@ pub(super) fn proven(
             delta,
             subresources,
         );
-    if exact {
-        PROVED.fetch_add(1, Relaxed);
+    if !exact {
+        return None;
     }
-    exact
+    PROVED.fetch_add(1, Relaxed);
+    Some(Proof {
+        id,
+        key: r.key,
+        old: old_name,
+        new: new_name,
+        source: Arc::downgrade(old),
+        destination: Arc::downgrade(new),
+    })
+}
+
+struct Idle {
+    old: Name,
+    source: Weak<Hosted>,
+    since: u64,
+    bytes: u64,
 }
 
 struct Candidate {
-    handle: u64,
     key: [u32; 14],
-    old: Name,
-    new: Name,
-    source: Weak<Hosted>,
-    destination: Weak<Hosted>,
-    since: u64,
+    idle: SmallVec<[Idle; 1]>,
     bytes: u64,
+    id: u64,
+    new: Name,
+    destination: Weak<Hosted>,
     offered: u64,
     wait_for: Option<u64>,
 }
@@ -168,6 +221,10 @@ struct Ghost {
 #[derive(Copy, Clone, Default, Debug)]
 struct Counts {
     offered: u64,
+    joined: u64,
+    discontinuous: u64,
+    transitive: u64,
+    transitive_bytes: u64,
     overflow: u64,
     stale: u64,
     demoted: u64,
@@ -187,44 +244,84 @@ struct Counts {
 
 #[derive(Default)]
 pub(super) struct Tracker {
-    pending: VecDeque<Candidate>,
+    // One chain per generation-bearing handle, one queue entry per
+    // chain. Bound total proof edges across all chains, not just handles.
+    pending: HashMap<u64, Candidate>,
+    ready: VecDeque<u64>,
+    edges: usize,
     ghosts: HashMap<Name, Ghost>,
     order: VecDeque<Name>,
     counts: Counts,
 }
 
-pub(super) fn offer(
-    store: &mut Store,
-    handle: u64,
-    old: Name,
-    source: &Arc<Hosted>,
-    new: Name,
-    destination: &Arc<Hosted>,
-) {
-    let Some(s) = store.by_name.get(&old) else { return };
-    if s.users != 0 || !Arc::ptr_eq(source, &s.hosted) || !(65536..=(16 << 20)).contains(&s.bytes) {
+pub(super) fn offer(store: &mut Store, handle: u64, p: Proof, frame: u64) {
+    let Some(s) = store.by_name.get(&p.old) else { return };
+    let Some(d) = store.by_name.get(&p.new) else { return };
+    if s.users != 0 || d.users != 1 || d.since != 0
+        || s.key != p.key || d.key != p.key
+        || p.source.as_ptr() != Arc::as_ptr(&s.hosted)
+        || p.destination.as_ptr() != Arc::as_ptr(&d.hosted)
+        || p.source.ptr_eq(&p.destination)
+        || s.hosted.unmade() || d.hosted.unmade()
+        || s.hashes.is_some() || d.hashes.is_some()
+        || store.kept.get(&s.since) != Some(&p.old)
+        || !(65536..=(16 << 20)).contains(&s.bytes)
+    {
         return;
     }
     let t = store.suffixes.get_or_insert_with(Default::default);
-    if t.ghosts.contains_key(&old) {
+    if t.ghosts.contains_key(&p.old) {
         return;
     }
-    if t.pending.len() >= PENDING || t.pending.try_reserve(1).is_err() {
+    if t.edges >= PENDING {
         t.counts.overflow += 1;
         return;
     }
-    t.pending.push_back(Candidate {
-        handle,
-        key: s.key,
-        old,
-        new,
-        source: Arc::downgrade(source),
-        destination: Arc::downgrade(destination),
-        since: s.since,
-        bytes: s.bytes,
-        offered: crate::frame::current(),
-        wait_for: None,
-    });
+    let idle = Idle { old: p.old, source: p.source, since: s.since, bytes: s.bytes };
+    if let Some(c) = t.pending.get_mut(&handle) {
+        if c.id.checked_add(1) != Some(p.id)
+            || c.key != p.key
+            || c.new != p.old
+            || !c.destination.ptr_eq(&idle.source)
+            || c.idle.last().is_none_or(|i| i.since >= idle.since)
+            || c.idle.iter().any(|i| i.source.ptr_eq(&p.destination))
+            || frame < c.offered || frame - c.offered >= EXPIRE
+        {
+            // The FIFO id and endpoint checks in poll will reject the
+            // broken prefix. Never replace its evidence with a guessed link.
+            t.counts.discontinuous += 1;
+            return;
+        }
+        if c.idle.len() >= DROPS || c.bytes + s.bytes > DROP_BYTES || c.idle.try_reserve(1).is_err() {
+            t.counts.overflow += 1;
+            return;
+        }
+        c.idle.push(idle);
+        c.bytes += s.bytes;
+        c.id = p.id;
+        c.new = p.new;
+        c.destination = p.destination;
+        // The previous watermark said nothing about this new copy.
+        c.wait_for = None;
+        t.counts.joined += 1;
+    } else {
+        if t.pending.try_reserve(1).is_err() || t.ready.try_reserve(1).is_err() {
+            t.counts.overflow += 1;
+            return;
+        }
+        t.pending.insert(handle, Candidate {
+            key: p.key,
+            idle: SmallVec::from_buf([idle]),
+            bytes: s.bytes,
+            id: p.id,
+            new: p.new,
+            destination: p.destination,
+            offered: frame,
+            wait_for: None,
+        });
+        t.ready.push_back(handle);
+    }
+    t.edges += 1;
     t.counts.offered += 1;
 }
 
@@ -312,25 +409,23 @@ pub(super) fn restore(store: &mut Store, name: Name, key: &[u32; 14], drop_only:
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
     Stale,
-    Pending,
+    Pending(Option<u64>),
     Release,
 }
 
 impl Candidate {
     fn check(
-        &mut self,
+        &self,
         m: &Mips,
+        handle: u64,
         frame: u64,
         settled: impl Fn(&Hosted) -> bool,
         finished: impl Fn() -> u64,
     ) -> Decision {
-        let Ok(r) = mip_record_ref(m, self.handle) else {
+        let Ok(r) = mip_record_ref(m, handle) else {
             return Decision::Stale;
         };
         let Some((first, _, shown)) = &r.shown else {
-            return Decision::Stale;
-        };
-        let Some(s) = m.store.by_name.get(&self.old) else {
             return Decision::Stale;
         };
         let Some(d) = m.store.by_name.get(&self.new) else {
@@ -338,44 +433,61 @@ impl Candidate {
         };
         if frame < self.offered
             || frame - self.offered >= EXPIRE
-            || self.new.first >= self.old.first
-            || self.old.path != self.new.path
-            || self.old.index != self.new.index
             || r.key != self.key
             || !ordinary(r, self.new)
-            || r.target != self.new.first
+            || !ordered_tail(r, self.new, self.id)
             || *first != self.new.first
             || r.shown_name != Some(self.new)
             || !Arc::ptr_eq(shown, &d.hosted)
             || self.destination.as_ptr() != Arc::as_ptr(&d.hosted)
-            || self.source.as_ptr() != Arc::as_ptr(&s.hosted)
-            || s.key != self.key
             || d.key != self.key
-            || s.users != 0
             || d.users == 0
-            || s.hosted.unmade()
+            || d.since != 0
             || d.hosted.unmade()
-            || s.hashes.is_some()
             || d.hashes.is_some()
-            || s.since != self.since
-            || s.bytes != self.bytes
-            || m.store.kept.get(&self.since) != Some(&self.old)
+            || self.idle.is_empty()
             || m.store.kept_bytes < self.bytes
         {
             return Decision::Stale;
         }
-        if !settled(&s.hosted) || !settled(&d.hosted) {
-            return Decision::Pending;
+        let mut all_settled = settled(&d.hosted);
+        let mut finer = self.new.first;
+        for i in self.idle.iter().rev() {
+            let Some(s) = m.store.by_name.get(&i.old) else {
+                return Decision::Stale;
+            };
+            if i.old.path != self.new.path
+                || i.old.index != self.new.index
+                || i.old.first <= finer
+                || i.source.as_ptr() != Arc::as_ptr(&s.hosted)
+                || s.key != self.key
+                || s.users != 0
+                || s.hosted.unmade()
+                || s.hashes.is_some()
+                || s.since != i.since
+                || s.bytes != i.bytes
+                || m.store.kept.get(&i.since) != Some(&i.old)
+            {
+                return Decision::Stale;
+            }
+            finer = i.old.first;
+            all_settled &= settled(&s.hosted);
+        }
+        // A fresh pending copy can move the first safe completion beyond
+        // a previous watermark. Sample again once every link is settled.
+        if !r.changes.is_empty() || !all_settled {
+            return Decision::Pending(None);
         }
         // settled() permits first sent == finished + 1. Sample *after*
-        // both checks, then wait for this conservative upper bound on
-        // the two first sends. A coalesced prelude is not completion.
+        // all checks, then wait for this conservative upper bound on
+        // every first send. A coalesced prelude is not completion.
         let done = finished();
         if done >= u64::MAX - 1 {
             return Decision::Stale;
         }
-        if done < *self.wait_for.get_or_insert(done + 1) {
-            return Decision::Pending;
+        let watermark = self.wait_for.unwrap_or(done + 1);
+        if done < watermark {
+            return Decision::Pending(Some(watermark));
         }
         Decision::Release
     }
@@ -393,50 +505,69 @@ fn poll(
     let Some(t) = &mut m.store.suffixes else { return };
     t.age(frame);
     let mut budget = DROP_BYTES;
-    let checks = CHECKS.min(t.pending.len());
-    for _ in 0..checks {
-        if released.len() == DROPS {
+    let mut left = CHECKS;
+    for _ in 0..CHECKS.min(t.ready.len()) {
+        let Some(t) = m.store.suffixes.as_ref() else { break };
+        let Some(&handle) = t.ready.front() else { break };
+        let Some(c) = t.pending.get(&handle) else { break };
+        let n = c.idle.len();
+        // Leave the whole chain at the front for the next wake. Never
+        // spend a later edge's budget after dropping just its prefix.
+        if n > left || n + released.len() > DROPS || c.bytes > budget {
             break;
         }
-        let Some(mut c) = m.store.suffixes.as_mut().and_then(|t| t.pending.pop_front()) else {
-            break;
+        left -= n;
+        let decision = if c.idle.iter().any(|i| t.ghosts.contains_key(&i.old)) {
+            Decision::Stale
+        } else {
+            c.check(m, handle, frame, &settled, &finished)
         };
-        let decision = c.check(m, frame, &settled, &finished);
         let store = &mut m.store;
         let Some(t) = &mut store.suffixes else { break };
-        if decision == Decision::Stale || t.ghosts.contains_key(&c.old) {
-            t.counts.stale += 1;
+        t.ready.pop_front();
+        if let Decision::Pending(wait_for) = decision {
+            if let Some(c) = t.pending.get_mut(&handle) {
+                c.wait_for = wait_for;
+                t.ready.push_back(handle);
+            }
             continue;
         }
-        if decision == Decision::Pending || c.bytes > budget {
-            t.pending.push_back(c);
+        let Some(c) = t.pending.remove(&handle) else { break };
+        t.edges -= n;
+        if decision == Decision::Stale {
+            t.counts.stale += n as u64;
             continue;
         }
-        if t.ghosts.len() >= GHOSTS || t.ghosts.try_reserve(1).is_err() || t.order.try_reserve(1).is_err() {
-            t.counts.overflow += 1;
+        if t.ghosts.len() + n > GHOSTS || t.ghosts.try_reserve(n).is_err() || t.order.try_reserve(n).is_err() {
+            t.counts.overflow += n as u64;
             continue;
         }
-        // Unlink precisely the idle Store hold revalidated above. No
-        // Store::going credit: another slot may keep it alive indefinitely.
-        let Some(old) = store.by_name.remove(&c.old) else {
-            continue;
-        };
-        released.push(old);
-        store.kept.remove(&c.since);
-        store.kept_bytes -= c.bytes;
-        t.ghosts.insert(
-            c.old,
-            Ghost {
-                key: c.key,
-                held: Some(c.source),
-                bytes: c.bytes,
-                frame,
-                closed: false,
-            },
-        );
-        t.order.push_back(c.old);
-        t.counts.demoted += 1;
-        t.counts.demoted_bytes += c.bytes;
+        // All entries revalidated under the same write lock. No going
+        // credit: another lease may keep each resource alive indefinitely.
+        for (index, i) in c.idle.into_iter().enumerate() {
+            let Some(old) = store.by_name.remove(&i.old) else { break };
+            released.push(old);
+            store.kept.remove(&i.since);
+            store.kept_bytes -= i.bytes;
+            t.ghosts.insert(
+                i.old,
+                Ghost {
+                    key: c.key,
+                    held: Some(i.source),
+                    bytes: i.bytes,
+                    frame,
+                    closed: false,
+                },
+            );
+            t.order.push_back(i.old);
+            t.counts.demoted += 1;
+            t.counts.demoted_bytes += i.bytes;
+            // Only the earlier links require the transitive proof.
+            if index + 1 < n {
+                t.counts.transitive += 1;
+                t.counts.transitive_bytes += i.bytes;
+            }
+        }
         budget -= c.bytes;
     }
 }
@@ -469,7 +600,7 @@ pub(super) fn report() {
         g.as_ref()
             .and_then(|m| m.store.suffixes.as_ref())
             .map_or((Counts::default(), 0, 0), |t| {
-                (t.counts, t.pending.len(), t.ghosts.len())
+                (t.counts, t.edges, t.ghosts.len())
             })
     };
     // Hosted expiry means no remaining strong Arc. Final COM releases
