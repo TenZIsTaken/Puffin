@@ -30,6 +30,12 @@ For a per-user Windows installation, download `Puffin-Setup.exe` and `SHA256SUMS
 
 For a portable installation, download `puffin-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\puffin-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
+**Windows dual-build testing.** Extract `puffin-win64-dual.zip` into a fresh writable folder. Keep `puffin-launcher.exe`, `puffin.exe`, `puffin-optimized.exe` and `shader-replace` together. Start `puffin-launcher.exe`. On **Play**, click **Use bundled builds** if offered. Select your game folder and install the recommended **Runtimes** for this folder.
+
+Under **Play → Engine build**, **Original** defaults to the regular core (`e079c48d7306` in the dual package). **Optimized** uses the experimental renderer with weighted command-list scheduling and direct draw and dispatch submission. Stop the game before switching. The launcher remembers the choice and applies it to **Prepare Shaders** and **Play**. Both builds share saves, controls and graphics settings. Original uses the existing cache and Optimized uses its `optimized` subfolder. Prepare and warm both separately before comparing the same route. The first run can stutter while shaders compile.
+
+To build this package, use a clean checkout with full Git history and the [Windows build tools](#build-from-source). Run `.\scripts\build-dual.ps1` from the repository root. The script puts the ZIP and `SHA256SUMS.txt` in `dist\dual`. For repeat builds, pass a fresh `-OutputDir`. The regular single-build package continues to work with Original.
+
 To keep launcher settings beside the executable, create an empty file named `puffin-portable.txt` next to `puffin-launcher.exe` before first launch. Existing saves and settings stay where they are.
 
 New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.

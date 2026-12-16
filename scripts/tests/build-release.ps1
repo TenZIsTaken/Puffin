@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $temp = [IO.Path]::GetTempPath()
 $fixture = Join-Path $temp ('puffin-package-[local]-' + [guid]::NewGuid().ToString('N'))
 $packager = Join-Path $fixture 'scripts\build-release.ps1'
+$dualPackager = Join-Path $fixture 'scripts\build-dual.ps1'
 $mirror = Join-Path $PSScriptRoot '..\publish-mirror.ps1'
 $mirrorArgs = @{ Tag = 'v1.2.3'; Dist = Join-Path $fixture 'dist'; CheckAssets = $true }
 $target = Join-Path $fixture 'target'
@@ -16,6 +17,17 @@ function Set-FixtureFile([string]$Name, [string]$Content) {
 # No commits needed. Leave status to Git so the test exercises its real porcelain output.
 function git {
     if ($args[2] -eq 'rev-parse') { return 'a' * 40 }
+    if ($args[0] -eq '--no-replace-objects') {
+        if ($args[3] -eq 'rev-parse') { return 'a' * 40 }
+        if ($args[3] -in 'merge-base', 'diff') {
+            & git.exe --version | Out-Null
+            return
+        }
+        if ($args[3] -eq 'archive' -and $args[6] -eq 'e079c48d7306151ae7f31cd0c9ade0e506c7391b') {
+            & tar.exe -cf $args[5].Substring('--output='.Length) -C $fixture README.md
+            return
+        }
+    }
     & git.exe @args
 }
 
@@ -42,6 +54,7 @@ function Assert-PackageFailure([string]$Pattern) {
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-dual.ps1') -Destination $dualPackager
     foreach ($file in @('LICENSE', 'README.md', 'launcher/public/puffin.svg', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
@@ -75,6 +88,12 @@ try {
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
     $id = 'PUFFIN-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
+    $original = $id.Replace('aaaaaaaaaaaa','e079c48d7306') + 'PUFFIN-CPU:x86-64-v3;'
+    $optimized = $id.Replace('aaaaaaaaaaaa','bbbbbbbbbbbb') + 'PUFFIN-CPU:x86-64-v3;replay-tables LARP_FRAME_PROGRAM LARP_HEAP_SCATTER LARP_PRESENT_SOURCES LARP_THIN_WORK LARP_THIN_DIRECT'
+    $dualLauncher = $id + 'puffin-optimized.exe'
+    Set-FixtureFile 'target/original.exe' $original
+    Set-FixtureFile 'target/optimized.exe' $optimized
+    Set-FixtureFile 'target/dual-launcher.exe' $dualLauncher
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/puffin.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     $native = Join-Path $target 'linux launcher'
@@ -102,6 +121,88 @@ try {
     Set-FixtureFile 'dist/puffin-win64/README.md' 'old folder'
     $setup = Join-Path $fixture 'dist\Puffin-Setup.exe'
     $zip = Join-Path $fixture 'dist\puffin-win64.zip'
+    $dualArgs = @{
+        OriginalExe = Join-Path $target 'original.exe'
+        OptimizedExe = Join-Path $target 'optimized.exe'
+        LauncherExe = Join-Path $target 'dual-launcher.exe'
+    }
+    foreach ($bad in @(
+        @{ Name = 'original'; Value = $optimized; Pattern = 'Original must be built' },
+        @{ Name = 'optimized'; Value = $optimized.Replace('LARP_THIN_DIRECT',''); Pattern = 'Optimized engine lacks' },
+        @{ Name = 'dual-launcher'; Value = $id; Pattern = 'Launcher lacks' }
+    )) {
+        $file = "target/$($bad.Name).exe"
+        $valid = [IO.File]::ReadAllText((Join-Path $fixture $file))
+        Set-FixtureFile $file $bad.Value
+        try {
+            & $dualPackager @dualArgs
+            throw 'Accepted a mismatched dual build.'
+        } catch {
+            if ($_.Exception.Message -notmatch $bad.Pattern) { throw }
+        } finally { Set-FixtureFile $file $valid }
+    }
+    & $dualPackager @dualArgs
+    $dualZip = Join-Path $fixture 'dist\dual\puffin-win64-dual.zip'
+    $dualSums = [IO.File]::ReadAllText((Join-Path $fixture 'dist\dual\SHA256SUMS.txt')).Trim()
+    if ($dualSums -ne "$((Get-FileHash -LiteralPath $dualZip).Hash)  puffin-win64-dual.zip") { throw 'Incorrect dual sums.' }
+    $archive = [IO.Compression.ZipFile]::OpenRead($dualZip)
+    try {
+        $expected = @{ 'puffin.exe' = $original; 'puffin-optimized.exe' = $optimized; 'puffin-launcher.exe' = $dualLauncher }
+        foreach ($name in $expected.Keys) {
+            $reader = [IO.StreamReader]::new($archive.GetEntry($name).Open())
+            try {
+                if ($reader.ReadToEnd() -cne $expected[$name]) { throw "Wrong dual payload in $name." }
+            } finally { $reader.Dispose() }
+        }
+        if (-not $archive.GetEntry($odName)) { throw 'Dual package missing shader pack.' }
+    } finally { $archive.Dispose() }
+    try {
+        & $dualPackager @dualArgs
+        throw 'Overwrote a prior dual build.'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Choose a new -OutputDir') { throw }
+    }
+    if ([IO.File]::ReadAllText($setup) -ne 'old installer' -or [IO.File]::ReadAllText($zip) -ne 'old zip') {
+        throw 'Dual package changed published release.'
+    }
+    # Simulate both Cargo builds and inspect their actual release flags without
+    # compiling the game runner or downloading launcher dependencies.
+    & {
+        $buildRoot = Join-Path $fixture 'dist\mock-target'
+        function pnpm { & git.exe --version | Out-Null }
+        function cargo {
+            $marker = 'PUFFIN-BUILD-ID:' + $env:PUFFIN_BUILD_ID + ';'
+            if ($args -contains 'larp') {
+                if ($env:RUSTFLAGS -ne '-C target-cpu=x86-64-v3' -or $env:CARGO_PROFILE_RELEASE_LTO -ne 'fat' -or
+                    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS -ne '1') { throw 'Unexpected dual release flags.' }
+                if ($env:CARGO_TARGET_DIR -eq (Join-Path $buildRoot 'original')) {
+                    if ($args -contains '--features' -or $PWD.Path -notmatch '\\\.baseline-[a-f0-9]+\\src$' -or
+                        -not [IO.File]::Exists((Join-Path $PWD.Path 'README.md'))) { throw 'Wrong baseline build.' }
+                    $marker += 'PUFFIN-CPU:x86-64-v3;'
+                } elseif (($args -join ' ') -like '*--features replay' -and $PWD.Path -eq $fixture) {
+                    $marker += $optimized.Split(';', 2)[1]
+                } else { throw 'Wrong optimized build.' }
+                $file = 'x86_64-pc-windows-msvc\release\puffin.exe'
+            } else {
+                $marker += 'puffin-optimized.exe'
+                $file = 'release\larp-launcher.exe'
+            }
+            $destination = Join-Path $env:CARGO_TARGET_DIR $file
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+            [IO.File]::WriteAllText($destination, $marker)
+            & git.exe --version | Out-Null
+        }
+        $previousDxc = $env:DXC
+        try {
+            # Preflight invokes only -help, supported by Windows PowerShell.
+            $env:DXC = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
+            & $dualPackager -TargetDir $buildRoot -OutputDir (Join-Path $fixture 'dist\mock-dual')
+            if (Get-ChildItem -LiteralPath $buildRoot -Force -Filter '.baseline-*') { throw 'Baseline source left behind.' }
+        } finally {
+            if ($null -eq $previousDxc) { Remove-Item -LiteralPath Env:DXC -ErrorAction SilentlyContinue }
+            else { $env:DXC = $previousDxc }
+        }
+    }
     # A missing installer tool must be diagnosed before checking an absent
     # binary, even in a checkout whose name contains wildcard characters.
     $oldNsis = $env:MAKENSIS

@@ -28,6 +28,8 @@ Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux bui
 With -SkipBuild the staged Windows executables provide the identity.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER DualPackage
+Internal inputs from build-dual.ps1 for a separate Windows-only portable archive.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\puffin-fat
 #>
@@ -41,6 +43,7 @@ param(
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
     [switch]$AllowDirty,
+    [hashtable]$DualPackage,
     [switch]$Help
 )
 
@@ -48,6 +51,9 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+if ($DualPackage -and ($AllowDirty -or $WithLinux -or -not $SkipInstaller -or -not $DualPackage.OutputDir)) {
+    throw 'Use build-dual.ps1 for a clean, portable Windows dual package.'
 }
 
 # PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
@@ -223,7 +229,10 @@ if ($WithLinux) {
 $exe = Join-Path $TargetDir "$targetTriple\release\puffin.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
-if ($SkipBuild) {
+if ($SkipBuild -and $DualPackage) {
+    $exe = $DualPackage.OptimizedExe
+    $launcherExe = $DualPackage.LauncherExe
+} elseif ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Release executable missing at '$path'. Run the script without -SkipBuild first."
@@ -268,8 +277,8 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
-    # puffin.exe: fat LTO and one codegen unit, as the published builds are.
-    Invoke-Build $repo @{
+    # Both sides of the dual package use the regular CPU target and link settings.
+    $runtimeEnv = @{
         DXC = $dxc
         RUSTFLAGS = '-C target-cpu=x86-64-v3'
         CARGO_ENCODED_RUSTFLAGS = $null
@@ -277,7 +286,18 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         PUFFIN_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    }
+    $featureArgs = @()
+    if ($DualPackage) {
+        $originalEnv = $runtimeEnv.Clone()
+        $originalEnv.CARGO_TARGET_DIR = $DualPackage.OriginalTarget
+        $originalEnv.PUFFIN_BUILD_ID = $DualPackage.OriginalId
+        Invoke-Build $DualPackage.OriginalSource $originalEnv {
+            cargo build --release --locked -p larp --target $targetTriple
+        }
+        $featureArgs = @('--features', 'replay')
+    }
+    Invoke-Build $repo $runtimeEnv { cargo build --release --locked -p larp --target $targetTriple @featureArgs }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -288,12 +308,38 @@ if ($SkipBuild) {
     } { cargo build --release --locked }
 }
 
-Assert-BuildId 'puffin.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'puffin-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+$programs = [ordered]@{
+    'puffin.exe' = @{ File = $exe; Id = $buildId }
+    'puffin-launcher.exe' = @{ File = $launcherExe; Id = $buildId }
+}
+if ($DualPackage) {
+    $programs['puffin.exe'] = @{ File = $DualPackage.OriginalExe; Id = $DualPackage.OriginalId }
+    $programs['puffin-optimized.exe'] = @{ File = $exe; Id = $DualPackage.OptimizedId }
+}
+foreach ($name in $programs.Keys) {
+    $program = $programs[$name]
+    $bytes = [IO.File]::ReadAllBytes($program.File)
+    Assert-BuildId $name $bytes $program.Id
+    if (-not $DualPackage) { continue }
+    $strings = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    if ($name -eq 'puffin-launcher.exe') {
+        if (-not $strings.Contains('puffin-optimized.exe')) { throw 'Launcher lacks dual engine support.' }
+        continue
+    }
+    if (-not $strings.Contains('PUFFIN-CPU:x86-64-v3;')) { throw "$name lacks the x86-64-v3 release marker." }
+    if ($name -eq 'puffin-optimized.exe') {
+        foreach ($key in 'replay-tables','LARP_FRAME_PROGRAM','LARP_HEAP_SCATTER','LARP_PRESENT_SOURCES','LARP_THIN_WORK','LARP_THIN_DIRECT') {
+            if (-not $strings.Contains($key)) { throw "Optimized engine lacks $key. Build with --features replay." }
+        }
+    } elseif ($strings.Contains('replay-tables')) {
+        throw 'Build Original without replay.'
+    }
+}
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
+if ($DualPackage -and $DualPackage.ShaderDir) { $shaderOutput = $DualPackage.ShaderDir }
 # Exclude shaders listed in RETIRED (crates/larp-gpu/src/retired_shaders.rs) so clean installs
 # do not ship retired replacements or log "is retired" lines on boot (#227).
 $shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
@@ -361,6 +407,11 @@ $zipName = "$package.zip"
 $setupName = 'Puffin-Setup.exe'
 $linuxName = 'puffin-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
+if ($DualPackage) {
+    $zipName = 'puffin-win64-dual.zip'
+    $dist = $DualPackage.OutputDir
+    if (Test-Path -LiteralPath $dist) { throw "Choose a new -OutputDir. '$dist' already exists." }
+}
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
@@ -427,8 +478,9 @@ try {
     foreach ($folder in $subfolders.Keys) {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'puffin.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'puffin-launcher.exe')
+    foreach ($name in $programs.Keys) {
+        Copy-Item -LiteralPath $programs[$name].File -Destination (Join-Path $payload $name)
+    }
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -444,7 +496,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('puffin.exe', 'puffin-launcher.exe') + @($copies.Keys) +
+    $entryNames = @($programs.Keys) + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -463,11 +515,12 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('puffin.exe', 'puffin-launcher.exe')) {
+        if ($archive.Entries.Count -ne $entryNames.Count) { throw 'Unexpected ZIP entries.' }
+        foreach ($name in $programs.Keys) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-            Assert-BuildId "zipped $name" $memory.ToArray() $buildId
+            Assert-BuildId "zipped $name" $memory.ToArray() $programs[$name].Id
         }
     } finally {
         $archive.Dispose()
@@ -518,6 +571,15 @@ try {
     }
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
+
+    if ($DualPackage) {
+        # Publish only these two files into a new directory. Never rotate or prune
+        # an existing portable install, installer, or archive.
+        [IO.File]::Move($zip, (Join-Path $dist $zipName))
+        [IO.File]::Move($sums, (Join-Path $dist 'SHA256SUMS.txt'))
+        Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version ($($shaderFiles.Count) shader files)."
+        return
+    }
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
