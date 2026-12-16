@@ -59,6 +59,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+mod upload_reserve;
+
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
@@ -312,6 +314,20 @@ impl<T> Heap<T> {
         self.free_bytes == self.size
     }
 
+    // The caller selected this exact hole under POOLS. Keep all
+    // accounting identical whichever policy chose the offset.
+    fn claim(&mut self, at: u64, n: u64, len: u64) {
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        self.free_bytes -= len;
+        if n == self.largest {
+            self.largest = if self.free.len() <= 1 { self.free_bytes } else { self.free.values().copied().max().unwrap_or(0) };
+        }
+        self.empty_since = None;
+    }
+
     fn put(&mut self, mut at: u64, mut len: u64) {
         self.free_bytes += len;
         if let Some((&before, &n)) = self.free.range(..at).next_back()
@@ -350,15 +366,7 @@ fn reserve<T>(heaps: &mut [Option<Heap<T>>], len: u64, card: bool) -> Option<(us
     } else {
         fits.next()
     }?;
-    h.free.remove(&at);
-    if n > len {
-        h.free.insert(at + len, n - len);
-    }
-    h.free_bytes -= len;
-    if n == h.largest {
-        h.largest = if h.free.len() <= 1 { h.free_bytes } else { h.free.values().copied().max().unwrap_or(0) };
-    }
-    h.empty_since = None;
+    h.claim(at, n, len);
     Some((i, at))
 }
 
@@ -415,6 +423,8 @@ struct Pool {
     growth: Growth,
     /// Successful heap creations, including replacements in reused slots.
     grows: u64,
+    /// Used only by the upload pool, protected by the same lock as its holes.
+    reserve: upload_reserve::Policy,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -446,8 +456,9 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> =
-    Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready, grows: 0 } }; KINDS]);
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const {
+    Pool { heaps: Vec::new(), growth: Growth::Ready, grows: 0, reserve: upload_reserve::Policy::new() }
+}; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -614,12 +625,27 @@ pub(crate) fn second() {
         return;
     }
     let trim_extra = !pressure && !near && trim_upload_spare_enabled();
+    // The same order as refill: permit, then POOLS, never the reverse.
+    // A busy creator cancels the observation. Pressure does not need a
+    // permit and remains free to retire any of its ordinary candidates.
+    let permit = if !pressure && !near && upload_reserve::requested() {
+        UPLOAD_GROWTH.begin(std::time::Duration::ZERO)
+    } else {
+        None
+    };
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
     let mut extra_bytes = 0;
+    let mut packed_room = None;
     {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
+        let packed = if pool.reserve.active() {
+            let permitted = permit.is_some() && upload_growth_allowed();
+            pool.reserve.sweep(&pool.heaps, pool.growth, limit, permitted, crate::host::now_ms())
+        } else {
+            None
+        };
         let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
         });
@@ -634,11 +660,15 @@ pub(crate) fn second() {
             if slot.as_ref().is_some_and(|h| h.empty() && if near && !pressure {
                 trim_unified_upload(empty, h.empty_since, now)
             } else {
-                extra == Some(i) || trim_upload(empty, h.empty_since, now, limit, newest == Some(i))
+                extra == Some(i) || packed.is_some_and(|(slot, _)| slot == i)
+                    || trim_upload(empty, h.empty_since, now, limit, newest == Some(i))
             }) {
                 if let Some(heap) = slot.take() {
                     if extra == Some(i) {
                         extra_bytes = heap.size;
+                    }
+                    if let Some((slot, room)) = packed && slot == i {
+                        packed_room = Some(room);
                     }
                     retired.push((Kind::Upload, heap));
                 }
@@ -648,11 +678,15 @@ pub(crate) fn second() {
             }
         }
     }
+    drop(permit);
     if !retired.is_empty() {
         retire_heaps(retired);
     }
     if extra_bytes != 0 {
         tracing::info!(extra_bytes, "upload heaps: retired second cold spare");
+    }
+    if let Some(room) = packed_room {
+        tracing::info!(bytes = HEAP, room, chunk_bytes = MOST, "upload reserve: detached sole cold spare");
     }
 }
 
@@ -750,7 +784,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if let Some((i, at)) = reserve(&mut pool.heaps, len, kind.on_card()) {
+        let placement = if kind == Kind::Upload && pool.reserve.active() {
+            let normal = pool.growth == Growth::Ready && upload_growth_allowed();
+            pool.reserve.take(&mut pool.heaps, len, normal)
+        } else {
+            reserve(&mut pool.heaps, len, kind.on_card())
+        };
+        if let Some((i, at)) = placement {
             let h = pool.heaps[i].as_mut().expect("reserved in a live heap");
             let recycled = kind == Kind::CardObjects && h.recycled_tail(at + len);
             let result = (h.heap.clone(), i, at, recycled);
@@ -828,8 +868,27 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let rebound = if kind == Kind::Upload && upload_reserve::requested() {
+        let compatible = size == HEAP && native_discrete(device);
+        // Feature check outside POOLS. Only the eligible upload path
+        // takes this extra lock, and only on actual CreateHeap attempts.
+        pools()[kind as usize].reserve.growing(compatible, len == 0)
+    } else {
+        None
+    };
+    let start = rebound.map(|detached| (detached, crate::host::now_ms()));
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if let Some((detached, start)) = start {
+        tracing::info!(
+            after_ms = start.saturating_sub(detached),
+            create_ms = crate::host::now_ms().saturating_sub(start),
+            speculative = len == 0,
+            requested_bytes = len,
+            success = made.is_ok() && heap.is_some(),
+            "upload reserve: growth after detaching spare"
+        );
+    }
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {
@@ -860,6 +919,9 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
+    }
+    if kind == Kind::Upload && len == 0 && pool.reserve.active() {
+        pool.reserve.prefilled();
     }
     pool.grows += 1;
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -917,6 +979,9 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             h.empty_since = Some(crate::host::now_ms());
         }
         let returned = h.size;
+        if kind == Kind::Upload {
+            pool.reserve.emptied();
+        }
         let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
