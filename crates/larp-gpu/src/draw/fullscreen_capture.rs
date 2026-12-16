@@ -395,8 +395,9 @@ fn inspect<'a>(request: &Request, state: &'a State, site: Site) -> Option<(&'a H
         Site::Mesh => Some("mesh dispatch"),
         Site::Indirect(_) => Some("indirect arguments not proven"),
         Site::Draw(draw) if !draw.triangle() => Some("expected one three-element instance"),
-        Site::Draw(_) if p.rects != crate::pipeline::host::RectMode::None
-            || state.topology != 4 || state.host_topology != Some(4) => Some("non-triangle-list or expansion"),
+        Site::Draw(draw) if p.rects != crate::pipeline::host::RectMode::None
+            || !state.topology_set || !draw.supported(state.topology, state.host_topology) =>
+                Some("unsupported physical topology, offset or expansion"),
         Site::Draw(_) => None,
     };
     if let Some(reason) = reason {
@@ -523,6 +524,7 @@ fn record(
         state.blend,
         state.stencil
     );
+    writeln!(report, "title_topology={}\nexpanded=false", state.topology).map_err(|_| "topology inventory")?;
     evidence.describe(&mut report).map_err(|_| "draw inventory")?;
     // last_use is the logical state. Native barriers queued by the title
     // must execute before our copies, even if the twin later declines.

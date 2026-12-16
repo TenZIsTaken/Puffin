@@ -111,6 +111,20 @@ class PackChecks(unittest.TestCase):
             with self.subTest(report=bad), self.assertRaises(ValueError):
                 inventory.parse(bad)
 
+    def test_observed_strip_keeps_first_vertex_and_rejects_expansion(self):
+        data = ("FS_PROBE_2\ncomplete=false\nreplay_allowed=false\nvertex=7affbd5bbaa830f3\n"
+                "pixel=7c649c422f6208e4\npixel_blake3=" + inventory.ORIGINAL + "\ntopology=Some(5)\n"
+                "title_topology=5\nexpanded=false\ndraw_kind=direct\ndraw=[3, 1, 3, 0]\nvertex_capacity=6")
+        self.assertEqual(inventory.invocation(inventory.parse(data)),
+                         dict(kind="direct", args=[3, 1, 3, 0], vertex_capacity=6, topology=5))
+        for a, b in (("Some(5)", "Some(4)"), ("title_topology=5", "title_topology=4"),
+                     ("title_topology=5\n", ""), ("expanded=false", "expanded=true"),
+                     ("expanded=false\n", ""), ("capacity=6", "capacity=5"),
+                     (", 3, 0]", ", 0, 0]"), (", 3, 0]", ", 3, 1]"),
+                     ("direct", "indexed"), ("[3, 1", "[4, 1")):
+            with self.subTest(change=a), self.assertRaises(ValueError):
+                inventory.parse(data.replace(a, b))
+
     def test_lookup_indices_derive_from_original_shader(self):
         layout = pack.ref.reference(pack.ref.SHADER.read_text(encoding="utf-8"))[1]
         indices = [v["offset"] // 32 + (1024 if v["table"] == "B" else 512) for v in layout]

@@ -18,6 +18,17 @@ pub(in crate::draw) enum Draw {
 }
 
 impl Draw {
+    /// Keep the title and host topology intact. The observed strip starts
+    /// a fresh primitive with vertices 3, 4, 5. No strip continuation,
+    /// index/restart interpretation or conversion to a triangle list.
+    pub(super) fn supported(self, title: u32, host: Option<u32>) -> bool {
+        host == Some(title) && match title {
+            4 => self.triangle(),
+            5 => self == Self::Direct([3, 1, 3, 0]),
+            _ => false,
+        }
+    }
+
     pub(super) fn triangle(self) -> bool {
         matches!(
             self,
@@ -221,6 +232,22 @@ mod tests {
 
     fn index() -> IndexView {
         IndexView { address: 4096, size: 14, format: 57 }
+    }
+
+    #[test]
+    fn offset_strip_requires_the_original_topology_and_complete_vertex_span() {
+        let exact = Draw::Direct([3, 1, 3, 0]);
+        assert!(exact.supported(5, Some(5)));
+        assert!(exact.check(6, None).is_ok());
+        assert!(exact.check(5, None).is_err());
+        for (title, host) in [(5, None), (5, Some(4)), (4, Some(5)), (6, Some(6))] {
+            assert!(!exact.supported(title, host));
+        }
+        for args in [[3, 1, 0, 0], [3, 1, 3, 1], [3, 2, 3, 0], [4, 1, 3, 0]] {
+            assert!(!Draw::Direct(args).supported(5, Some(5)));
+        }
+        assert!(!indexed(3, 0).supported(5, Some(5)));
+        assert!(indexed(3, 0).supported(4, Some(4)));
     }
 
     #[test]

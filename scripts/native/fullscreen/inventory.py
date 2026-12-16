@@ -32,13 +32,22 @@ def invocation(fields):
 
     capacity = number("vertex_capacity")
     kind = fields.get("draw_kind")
-    if fields.get("topology") != "Some(4)" or capacity < 3:
-        raise ValueError("expected triangle list and sufficient vertices")
+    topology = fields.get("topology")
+    if topology not in ("Some(4)", "Some(5)") or capacity < 3:
+        raise ValueError("unsupported topology or insufficient vertices")
     if kind not in ("direct", "indexed"):
         raise ValueError("unsupported draw class")
     args = dwords(fields.get("draw", ""), 4 if kind == "direct" else 5)
     if args[:2] != [3, 1] or json.dumps(args) != fields["draw"]:
         raise ValueError("expected exactly one triangle")
+    # Earlier list captures had no guest topology fields. No earlier
+    # writer could authorize a strip, so both attestations are mandatory.
+    strip = topology == "Some(5)"
+    if strip or "title_topology" in fields or "expanded" in fields:
+        if fields.get("expanded") != "false" or fields.get("title_topology") != ("5" if strip else "4"):
+            raise ValueError("unproven physical topology")
+    if strip and (kind != "direct" or args != [3, 1, 3, 0]):
+        raise ValueError("unsupported strip invocation")
     end = args[2] + args[0]
     if kind == "direct":
         if "index_format" in fields or "index_bytes" in fields or end > capacity:
@@ -52,7 +61,7 @@ def invocation(fields):
         # must fit after the nonnegative signed vertex offset.
         if args[3] >= 2**31 or args[3] + 2**(width * 8) > capacity:
             raise ValueError("unproven indexed vertex range")
-    return dict(kind=kind, args=args, vertex_capacity=capacity)
+    return dict(kind=kind, args=args, vertex_capacity=capacity, topology=5 if strip else 4)
 
 
 def parse(data):

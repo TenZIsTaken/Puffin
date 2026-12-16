@@ -309,7 +309,9 @@ pub(super) fn record(
     draw: Draw,
 ) -> Result<Images, &'static str> {
     let twin = p.grade.as_deref().ok_or("pipeline")?;
-    if state.host_topology != Some(4) || list.compute {
+    if list.compute || !state.topology_set || !draw.supported(state.topology, state.host_topology)
+        || p.rects != crate::pipeline::host::RectMode::None
+    {
         return Err("topology");
     }
     let stable = snapshot(&twin.parameters, &state.sent.args[0]).ok_or("root arguments")?;
