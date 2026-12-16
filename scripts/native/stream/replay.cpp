@@ -28,6 +28,13 @@ static void ok(HRESULT result, const char* what) {
     }
 }
 
+#ifndef PUFFIN_STREAM_COHORTS
+#define PUFFIN_STREAM_COHORTS 0
+#endif
+#if PUFFIN_STREAM_COHORTS
+#include "cohorts.hpp"
+#endif
+
 struct ReleaseHeaps {
     void operator()(Heaps* h) const noexcept {
         for (auto* p : h->pools) p->Release();
@@ -40,6 +47,9 @@ struct Occupant {
     ComPtr<D3D12MA::Allocation> piece;
     U size = 0;
     int pool = -1;
+#if PUFFIN_STREAM_COHORTS
+    CohortLocation location;
+#endif
 };
 
 class Trial {
@@ -54,9 +64,15 @@ class Trial {
     UINT next = 1, marks = 0;
     U dedicated = 0;
     UINT shared;
+#if PUFFIN_STREAM_COHORTS
+    std::unique_ptr<Cohorts> cohorts;
+#endif
     U total() const {
         U n = 0;
         for (auto d : demand) n += d;
+#if PUFFIN_STREAM_COHORTS
+        if (cohorts) n += cohorts->live;
+#endif
         return n;
     }
     void allocate(const Row& r) {
@@ -79,6 +95,13 @@ class Trial {
         const int expected = (shared == 1 || shared == 2) && owner->block >= 64*MiB && (source == 3 || source == 4)
             ? (shared == 1 ? 0 : 3) : source;
         check(pool == expected && r.a <= owner->sizes[pool], "unexpected production pool");
+#if PUFFIN_STREAM_COHORTS
+        if (cohorts && (pool == 0 || pool == 3 || pool == 4)) {
+            slot.pool = -2;
+            cohorts->allocate(r, slot.location, total() - cohorts->live);
+            return;
+        }
+#endif
         slot.pool = pool;
         D3D12MA::ALLOCATION_DESC config = {};
         config.CustomPool = owner->pools[pool];
@@ -101,6 +124,13 @@ class Trial {
         auto found = live.find(key);
         check(found != live.end(), "retirement of unknown allocation");
         const auto& slot = found->second;
+#if PUFFIN_STREAM_COHORTS
+        if (slot.pool == -2) {
+            cohorts->retire(key, slot.location, slot.size);
+            live.erase(found);
+            return;
+        }
+#endif
         if (slot.pool >= 0) {
             auto* heap = slot.piece->GetHeap();
             auto& index = pages.at(heap).occupied;
@@ -123,6 +153,14 @@ class Trial {
             capacity += stats[2*i];
             count += stats[2*i] / block;
         }
+#if PUFFIN_STREAM_COHORTS
+        if (cohorts) {
+            check(row.id == ++marks && total() == row.b && capacity == stats[10]+demand[5] &&
+                  total() == stats[11]+demand[5]+cohorts->live, "fixed allocator census");
+            cohorts->sample(shared, row, capacity, count, dedicated, live.size());
+            return;
+        }
+#endif
         check(row.id == ++marks && total() == row.b && capacity == stats[10]+demand[5] &&
               total() == stats[11]+demand[5] && capacity <= max_capacity, "allocator census");
         std::printf("%u %u %llu %llu %llu %llu %llu %zu\n", unsigned(shared), marks, row.a,
@@ -132,7 +170,15 @@ public:
     Trial(ID3D12Device* device, IDXGIAdapter* adapter, U block, UINT enabled) : shared(enabled) {
         Heaps* h = nullptr;
         const UINT flags[] = {0, LARP_D3D12MA_SHARED_TEXTURES, LARP_D3D12MA_SHARED_LARGE, LARP_D3D12MA_SEPARATE_XL};
-        ok(larp_d3d12ma_create(device, adapter, block, flags[shared], &h), "allocator creation");
+        UINT config = shared;
+#if PUFFIN_STREAM_COHORTS
+        if (shared >= 4) {
+            check(block == 128*MiB, "cohorts require 128 MiB top block");
+            cohorts = std::make_unique<Cohorts>(device, shared - 4);
+            config = 0;
+        }
+#endif
+        ok(larp_d3d12ma_create(device, adapter, block, flags[config], &h), "allocator creation");
         owner.reset(h);
     }
     void play(const std::vector<Row>& rows) {
@@ -144,6 +190,9 @@ public:
         }
         check(marks >= 2 && rows.back().op == 8, "missing final checkpoint");
         while (!live.empty()) retire(live.begin()->first);
+#if PUFFIN_STREAM_COHORTS
+        if (cohorts) cohorts->finish();
+#endif
         U all = 0, used = 0;
         larp_d3d12ma_bytes(owner.get(), &all, &used);
         check(!used && !total() && pages.empty(), "leaked allocation");
@@ -168,6 +217,10 @@ int main() {
         ok(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "device");
         for (UINT shared = 0; shared < 4; ++shared)
             Trial(device.Get(), adapter.Get(), header.a, shared).play(rows);
+#if PUFFIN_STREAM_COHORTS
+        for (UINT mode = 4; mode < 8; ++mode)
+            Trial(device.Get(), adapter.Get(), header.a, mode).play(rows);
+#endif
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "stream replay failed: %s\n", e.what());

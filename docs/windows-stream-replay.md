@@ -189,3 +189,24 @@ The ordinary allocator matched all 726 recorded capacities. The independent Pyth
 The additional [paired growth model](../scripts/translation_stream_pairs.py) reserves a smaller first heap for each class, buying the remaining capacity on demand. Run `python -IB scripts/translation_stream_pairs.py PATH_TO_STREAM` with the same files. The first variant (`--round-mixed`) spent 250.94 MiB peak on the startup-only Discovery01 stream. Preserving residual space in mixed-size classes cut this to 223.5 MiB. The control used 320 MiB. Extra allocations and sparse survivors are risks. One 15 MiB request and seven 16 MiB requests increased peak from 128 to 160 MiB.
 
 On the longer stream paired growth used 57 pooled creations against 35 for the independent class model. It ended with 1947.31 MiB, up from 1920 in that model and 1856 recorded. Its mean was 1625.19 MiB. Defer this design. A more promising direction is to reduce stranded free space in heaps with a few long-lived allocations. The recorded final holes are 538.06 MiB across nonempty heaps. Address lifetime separation and relocation safety before considering more aggressive growth policies.
+
+### Online lifetime and pressure decision, 16 December
+
+[Four explicit heap policies](../scripts/native/stream/cohorts.hpp) use the original chronological allocation events up through the last census, without reading future lifetimes. They reuse the oldest fitting heap and lowest available aligned range and can retain a spare. The two triggers for small heaps are recent retirement of a matching size and at least 1 GiB of live eligible allocations. The combined policy uses either. Only eligible 64 KiB requests change. The [independent verifier](../scripts/translation_stream_cohorts.py) tracks occupancy in bits, compares every physical checkpoint and checks placements and retirement order with a rolling fingerprint. WARP runs all original D3D12MA controls first. The earlier control output SHA-256 must remain 447a39e208ee329579185142a89967baec3dcadde98b44152aca4cae5dd1bd21 on Discovery02. Preserve the prior redirection to a private build directory. In that directory run the additional build with the same absolute variables defined above.
+
+```powershell
+cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MD /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /DPUFFIN_STREAM_COHORTS=1 /I"$ma" /Fe"cohorts.exe" $cpp "$ma\D3D12MemAlloc.cpp" /link d3d12.lib dxgi.lib dxguid.lib
+if ($LASTEXITCODE) { throw 'build' }
+python -IB "$root/scripts/translation_stream_cohorts.py" "$HOME/PuffinLab/runs/Discovery02/stream.bin" --helper ./cohorts.exe --sha256 81b2e7f442e35210b4eb852545bfb15010473ec04f8cf794ec0df8b8bc423b4d
+```
+
+The physical replay retained all 726 checkpoints. The table includes actual fixed classes in capacity totals. Counts concern only eligible heap creations. Discovery02 remains excluded from gameplay comparisons.
+
+| Layout | Peak MiB | Time-weighted mean MiB | Final MiB | Creations | Final heaps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed 64 MiB | 1856 | 1550.237 | 1856 | 23 | 23 |
+| Recent release | 1846.125 | 1542.574 | 1846.125 | 30 | 29 |
+| High water | 1819 | 1370.103 | 1593.688 | 72 | 36 |
+| Combined | 1818.875 | 1365.348 | 1587 | 79 | 42 |
+
+tests/cohorts-01/result-01.json SHA-256 d9c67bb56326d792a4b120df586c584d51c82487d9d802124750df6e603fdd0c. Combined reduced reserved bytes versus shared standard at 600 checkpoints and tied at 126. It used 137.15 MiB less on average but saved only 5.125 MiB at peak. High water came within 0.125 MiB of that peak with seven fewer eligible creations. At high water, twelve 5 MiB resources and another 3 MiB can cost 66 MiB across 13 heaps when one 64 MiB heap suffices. Keep this adverse case. Time to create heaps, residency costs, whole-process memory and frame tails on the hardware remain unknown. Carry the frozen policies forward to an independent trace before considering an allocator change.
