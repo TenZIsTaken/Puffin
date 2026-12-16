@@ -455,6 +455,34 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 }
 
 mod copy_stream;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod copy_frontier;
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+#[path = "staging/frontier_test.rs"]
+mod staging_frontier_test;
+
+/// A lower bound on submissions whose copy-only upload sources are idle.
+/// Never a completion signal for any public resource or for graphics work.
+pub(crate) fn copied() -> u64 {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    return STAGING_COPIED.load(Ordering::Acquire);
+    #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+    0
+}
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+static STAGING_COPIED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+fn copy_reclaim() -> Option<&'static Mutex<copy_frontier::Tracker>> {
+    static TRACK: OnceLock<Option<Mutex<copy_frontier::Tracker>>> = OnceLock::new();
+    TRACK.get_or_init(|| {
+        (std::env::var_os("LARP_STAGING_COPY_FENCE").is_some_and(|s| s == "1")
+            && !on_wine() && !heap_scatter_on()
+            && !crate::heapfeed::direct_wanted() && !crate::bufobj::direct_wanted())
+            .then(|| Mutex::new(copy_frontier::Tracker::new()))
+    }).as_ref()
+}
 
 /// Only the last two independent upload batches of one submission. The
 /// fed buffer has its own heap (Shadow::fed_copy); owned destinations use
@@ -539,6 +567,15 @@ mod copy_span_tests {
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    #[cfg(feature = "replay")]
+    if close_timings() && copied() > 0 {
+        tracing::info!(
+            copied = copied(),
+            finished = finished(),
+            early_rewinds = crate::staging::take_early_rewinds(),
+            "copy-only staging arena reuse (LARP_STAGING_COPY_FENCE)"
+        );
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -11704,6 +11741,20 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Sample the copy queue once under submit serialization, never under
+        // a producer lock. No producer can see this submission as reusable
+        // while its first or second upload drain is still being gathered.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(track) = copy_reclaim() {
+            // SAFETY: this device owns both the queue and the fence.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            if let Ok(mut tracker) = track.lock() {
+                let frontier = tracker.poll(done, finished());
+                if frontier < this_submission {
+                    STAGING_COPIED.store(frontier, Ordering::Release);
+                }
+            }
+        }
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -12099,6 +12150,14 @@ impl Host {
         // tile mapping and the rest of submission preparation.
         zones.to(crate::submitzones::Place::CopySignal);
         self.signal_copies();
+        // The earlier signal cannot cover late heap, packed or paired work.
+        // Record only this final cut. Ordinary retirement is untouched.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(track) = copy_reclaim() && let Ok(mut tracker) = track.lock() {
+            let fence = self.copy_sent.load(Ordering::Acquire);
+            let signal = (!COPIES_UNSIGNALLED.load(Ordering::Relaxed)).then_some(fence);
+            let _ = tracker.record(this_submission, signal);
+        }
         zones.to(crate::submitzones::Place::TileMappings);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the

@@ -1764,7 +1764,7 @@ fn flush_sharded_batch(
             debug_assert_eq!(displacement, run.bytes);
         }
         remaining = &remaining[run.map_or(1, |r| r.count)..];
-        staging.taken(arena, number);
+        staging.taken_copy(arena, number, 1);
         // A packet head only exposes the first block. No padding or tail
         // may be consumed by subsequent in-place staging.
         let room = if arena.is_some() { len_u64.next_multiple_of(16) } else { len_u64 };
@@ -3867,7 +3867,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, n| guard.staging.taken_many(arena, number, n));
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena, n| guard.staging.taken_copy(arena, number, n));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {

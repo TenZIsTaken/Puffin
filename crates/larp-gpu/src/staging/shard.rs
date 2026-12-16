@@ -32,6 +32,12 @@ struct Mapping {
 
 static STORE: Mutex<Store<Mapping>> = Mutex::new(Store::new());
 
+// Every shared region is a source of a fed-heap upload. The host only
+// publishes a nonzero copy frontier with scatter and direct writes off.
+fn complete(finished: u64) -> u64 {
+    finished.max(crate::host::copied())
+}
+
 pub(crate) struct ShardStaging {
     ordinary: Staging,
     local: Option<Box<Local<Mapping>>>,
@@ -150,7 +156,7 @@ impl Request {
         let choice = STORE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .request(len, crate::host::finished());
+            .request(len, complete(crate::host::finished()));
         let mut result = Refill {
             shared: None,
             ordinary: None,
@@ -171,7 +177,7 @@ impl Request {
                 };
                 let supplied = STORE.lock().unwrap_or_else(|e| e.into_inner()).supply(
                     len,
-                    crate::host::finished(),
+                    complete(crate::host::finished()),
                     mapping,
                 );
                 match supplied {
@@ -271,13 +277,13 @@ impl ShardStaging {
                 .expect("region owner")
                 .take(slot, number, pieces);
         } else {
-            self.ordinary.taken_many(arena, number, pieces);
+            self.ordinary.taken_copy(arena, number, pieces);
         }
     }
 
     pub(crate) fn expire(&mut self, finished: u64, now: u64) -> &mut Staging {
         if let Some(local) = &mut self.local {
-            local.expire(finished, now);
+            local.expire(complete(finished), now);
         }
         self.ordinary.expire_shard_current(finished, now);
         &mut self.ordinary
@@ -290,7 +296,7 @@ pub(crate) fn trim(finished: u64, now: u64) -> usize {
         return 0;
     }
     let released = match STORE.try_lock() {
-        Ok(mut store) => store.trim(finished, now),
+        Ok(mut store) => store.trim(complete(finished), now),
         Err(_) => return 0,
     };
     released.len()
@@ -322,7 +328,7 @@ impl Totals {
             let (backings, busy_bytes) = STORE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .occupancy(crate::host::finished());
+                .occupancy(complete(crate::host::finished()));
             tracing::info!(
                 frames = frames as u64,
                 cuts = self.cuts,

@@ -43,6 +43,14 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 
+#[cfg(feature = "replay")]
+static EARLY_REWINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "replay")]
+pub(crate) fn take_early_rewinds() -> u64 {
+    EARLY_REWINDS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
@@ -79,15 +87,21 @@ impl<B> Arena<B> {
 struct Usage {
     /// Pieces cut and not yet taken by a submission.
     waiting: u32,
-    /// The highest submission that took a piece of it: it can rewind
-    /// once that one has finished and nothing waits in it.
+    /// Latest submission with a graphics or otherwise unclassified reader.
     sent_in: u64,
+    /// Latest submission using staging only as a copy queue source. A
+    /// mixed arena must satisfy both debts, even when the latest is a copy.
+    copy_in: u64,
     idle_since: Option<u64>,
 }
 
 impl Usage {
+    fn ready(&self, finished: u64, copied: u64) -> bool {
+        self.waiting == 0 && self.sent_in <= finished && self.copy_in <= finished.max(copied)
+    }
+
     fn reusable(&self, finished: u64) -> bool {
-        self.waiting == 0 && self.sent_in <= finished
+        self.ready(finished, crate::host::copied())
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
@@ -136,7 +150,12 @@ impl<B> Staging<B> {
             return Some(i);
         }
         let i = free?;
-        self.arenas[i].as_mut().unwrap().used = 0;
+        let arena = self.arenas[i].as_mut().unwrap();
+        #[cfg(feature = "replay")]
+        if arena.usage.copy_in > finished {
+            EARLY_REWINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        arena.used = 0;
         Some(i)
     }
 
@@ -181,11 +200,27 @@ impl<B> Staging<B> {
 
     /// All cuts in a coalesced copy belong to the same arena and fence.
     pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        self.handoff(arena, number, pieces, false);
+    }
+
+    /// Only the two fed-heap drains and non-readback owned sends may use
+    /// this path. Scatter and direct modes disable the entire fast frontier.
+    pub(crate) fn taken_copy(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
+        self.handoff(arena, number, pieces, true);
+    }
+
+    fn handoff(&mut self, arena: Option<usize>, number: u64, pieces: u32, copy: bool) {
         if let Some(i) = arena {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            debug_assert!(pieces > 0 && pieces <= usage.waiting);
-            usage.waiting = usage.waiting.saturating_sub(pieces);
-            usage.sent_in = usage.sent_in.max(number);
+            if pieces == 0 || pieces > usage.waiting {
+                // Quarantine inconsistent ownership, including in release.
+                usage.sent_in = u64::MAX;
+                debug_assert!(false, "invalid upload piece handoff");
+                return;
+            }
+            usage.waiting -= pieces;
+            let debt = if copy { &mut usage.copy_in } else { &mut usage.sent_in };
+            *debt = (*debt).max(number);
         }
     }
 
@@ -380,8 +415,36 @@ mod tests {
             buffer: id,
             data: std::ptr::null_mut(),
             used: ARENA - left,
-            usage: Usage { waiting, sent_in, idle_since: None },
+            usage: Usage { waiting, sent_in, copy_in: 0, idle_since: None },
         })
+    }
+
+    #[test]
+    fn mixed_owners_require_all_consumers_and_every_unsubmitted_piece() {
+        for order in [false, true] {
+            let mut s = Staging {
+                arenas: vec![arena(0, 0, 5, 0)],
+                current: None,
+                name: "mixed",
+                made: |_, _| {},
+            };
+            if order {
+                s.taken(Some(0), 12);
+                s.taken_copy(Some(0), 24, 3);
+            } else {
+                s.taken_copy(Some(0), 24, 3);
+                s.taken(Some(0), 12);
+            }
+            assert!(!s.arenas[0].as_ref().unwrap().usage.ready(99,99));
+            s.taken_copy(Some(0), 17, 1);
+            let usage = &s.arenas[0].as_ref().unwrap().usage;
+            for finished in 0..=26 {
+                for copied in 0..=26 {
+                    assert_eq!(usage.ready(finished, copied),
+                        finished >= 12 && (finished >= 24 || copied >= 24));
+                }
+            }
+        }
     }
 
     #[test]
@@ -549,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
-        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+        let mut usage = Usage { waiting: 1, sent_in: 12, copy_in: 0, idle_since: None };
         assert!(!usage.expired(12, 0));
         usage.waiting = 0;
         assert!(!usage.expired(11, 0));
@@ -563,7 +626,7 @@ mod tests {
             buffer: id,
             data: std::ptr::null_mut(),
             used: ARENA,
-            usage: Usage { waiting, sent_in, idle_since },
+            usage: Usage { waiting, sent_in, copy_in: 0, idle_since },
         })
     }
 

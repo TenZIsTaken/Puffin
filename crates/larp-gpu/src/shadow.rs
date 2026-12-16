@@ -4901,7 +4901,11 @@ fn detach_owned_batch(number: u64, _defer: bool) -> OwnedBatch {
     #[cfg(feature = "replay")]
     let versions = s.versions.take();
     for send in &sends {
-        s.staging.taken(send.arena, number);
+        if _defer && send.copy.readback().is_none() {
+            s.staging.taken_copy(send.arena, number, 1);
+        } else {
+            s.staging.taken(send.arena, number);
+        }
         objdirect::taken(&send.copy, number);
     }
     #[cfg(feature = "replay")]
