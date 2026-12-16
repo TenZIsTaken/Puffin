@@ -194,6 +194,20 @@ fn profiled_graphics_pairs() {
 }
 
 fn check_graphics_pairs() {
+    let combined = std::env::var_os("LARP_TEST_GRAPHICS_STACK").is_some();
+    if combined {
+        for key in [
+            "LARP_MESH_SCHEDULE",
+            "LARP_MESH_EARLY_COUNTS",
+            "LARP_MESH_FINAL_INDICES",
+            "LARP_DENSE_USER_DATA",
+        ] {
+            assert_eq!(std::env::var(key).as_deref(), Ok("1"), "{key}");
+        }
+        for key in ["LARP_INDEXED_SRVS", "LARP_TEST_GRAPHICS_MODE"] {
+            assert_eq!(std::env::var(key).as_deref(), Ok("adaptive"), "{key}");
+        }
+    }
     let sdk = Validator::default_path().unwrap();
     let mut check = Validator::load(Some(&sdk)).unwrap();
     emit::set_host_nvidia(true);
@@ -237,7 +251,9 @@ fn check_graphics_pairs() {
         for masked in [false, true] {
             eprintln!("pair={first}+{pixel} masked={masked}");
             if std::env::var_os("LARP_TEST_REQUIRE_LINK").is_some() {
-                mixed_links(&data[first], &data[pixel], masked, &mut check);
+                crate::with_translation_setting(&EARLY_DISABLED, !combined, || {
+                    mixed_links(&data[first], &data[pixel], masked, &mut check)
+                });
                 continue;
             }
             let base = lower_pair(&data[first], &data[pixel], masked, false, &mut check);
@@ -264,6 +280,36 @@ fn check_graphics_pairs() {
                 mesh_variants(&data[first], &base.0, &mut check);
             }
             let candidate = lower_pair(&data[first], &data[pixel], masked, true, &mut check);
+            if combined {
+                // Exercise production selection with no test overrides. The
+                // mesh passes must leave the adaptive ABI intact and must
+                // not perturb non-mesh shader code.
+                crate::with_translation_setting(&EARLY_DISABLED, false, || {
+                    FOLDS.set(0);
+                    let geometry = emit::translate(&data[first]).unwrap();
+                    let ps = if masked {
+                        emit::translate_quad_masked(&data[pixel])
+                    } else {
+                        emit::translate(&data[pixel])
+                    }
+                    .unwrap();
+                    verify(&mut check, &geometry);
+                    verify(&mut check, &ps);
+                    assert_eq!(metadata(&geometry), metadata(&candidate.0));
+                    assert_eq!(ps, candidate.1);
+                    if geometry.stage != HwStage::Ms {
+                        assert!(geometry.dxil == candidate.0.dxil);
+                    }
+                    eprintln!(
+                        "integrated stage={:?} merges={} bytes={}->{} root={}",
+                        geometry.stage,
+                        FOLDS.get(),
+                        candidate.0.dxil.len(),
+                        geometry.dxil.len(),
+                        geometry.root_dwords() + ps.root_dwords()
+                    );
+                });
+            }
             assert_eq!((base.2, base.3), (candidate.2, candidate.3));
             for (a, b) in [(&base.0, &candidate.0), (&base.1, &candidate.1)] {
                 compare(a, b);

@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(windows)]
+mod hardware;
+
 const MIB: u64 = 1 << 20;
 
 fn reserve(store: &mut Store<usize>, bytes: u64, finished: u64) -> Option<Region<usize>> {

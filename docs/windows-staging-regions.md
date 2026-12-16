@@ -46,7 +46,16 @@ rustc --edition=2024 -D unused_must_use --test crates\larp-gpu\src\staging\regio
 
 Nine [tests](../crates/larp-gpu/src/staging/regions/tests.rs) passed in `regions-03.log`. They cover the latest fence, partial and out-of-order handoffs, abandoned cuts, concurrent claims, stale and busy neighbors, out-of-budget fallback, surplus creation, idle trimming and byte survival over 128 rotating epochs.
 
-The new [adapter cases](../crates/larp-gpu/src/staging/shard/tests.rs) cover ordinary and dedicated requests, a competing refill, outstanding slots during rollover, dormant expiry and eight producers filling two delayed generations in reverse order. The integrated replay selection passed all five adapter and nine allocator cases plus the existing `staging::` and `heapfeed::` checks (`plan-integration-07.log`). Hardware verification must still check the real parent mapping offsets, resource and fence lifetime, and emitted payloads.
+The new [adapter cases](../crates/larp-gpu/src/staging/shard/tests.rs) cover ordinary and dedicated requests, a competing refill, outstanding slots during rollover, dormant expiry and eight producers filling two delayed generations in reverse order. The integrated replay selection passed all five adapter and nine allocator cases plus the existing `staging::` and `heapfeed::` checks (`plan-integration-07.log`).
+
+The [offscreen copy check](../crates/larp-gpu/src/staging/shard/tests/hardware.rs) passed on 16 December (`stage-device-01.log`). Across eight shard owners one mapped 16 MiB buffer supplied 16 regions per pass. Every byte of both 16,776,896-byte GPU payloads matched the independent address pattern. The regions were unavailable until the submission finished. The second pass used the same backing with reversed owners and different contents. The test covers real GPU copies, handoffs and completion in sequence. It does not race live CPU producers against gameplay or measure memory savings.
+
+Run alone in an isolated SDK shell with a fresh process and no other switches.
+
+```powershell
+$env:LARP_STAGING_REGIONS = '1'
+cargo test --locked -p larp-gpu --lib --features replay staging::shard::tests::hardware::shared_shards_copy_exact_bytes_and_reuse_after_completion -- --ignored --exact --test-threads=1 --nocapture
+```
 
 An independent ordinary-arena model uses first reusable backing after current exhaustion, no optional tail search and no trim. Both policies received the same constructed 64 frames, 16 submission steps per frame and 48 outstanding steps. Each step gives eight producers one 128 KiB cut apiece, another producer 32 cuts of 32 KiB each and the last five cuts of 300 KiB each. This is 58,130,432 bytes per synthetic frame. The test checks every pair of adjacent sorted live ranges after every step. Counts below are backing resources, each 16 MiB. Neither the sizes nor the retirement lag came from a gameplay trace. The ten-producer model applies the experimental policy to all ten. The integration covers only the eight shards.
 

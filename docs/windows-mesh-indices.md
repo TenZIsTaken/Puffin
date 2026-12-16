@@ -50,3 +50,7 @@ $env:LARP_DENSE_USER_DATA = '1'
 $env:LARP_INDEXED_SRVS = 'adaptive'
 cargo test --locked -p larp-shader --features host --lib -- profiled_graphics_pairs --ignored --nocapture --test-threads=1
 ```
+
+### Combined compiler run
+
+For `mesh-stack-01.log`, add `LARP_TEST_GRAPHICS_STACK=1`, `LARP_TEST_GRAPHICS_MODE=adaptive` and `LARP_MESH_EARLY_COUNTS=1` to the mandatory relink environment. First use the five leading pairs from the first command block with `LARP_TEST_REQUIRE_LINK` absent. Then use the four relink pairs with `LARP_TEST_REQUIRE_LINK=1`. Use a separate process for each. Both passed on 16 December. The combined geometry programs kept the same host metadata as adaptive indexing. All non-mesh programs in the five pairs retained their exact adaptive bytes. The three mesh modules changed from 46,707 → 46,667, 12,768 → 12,736 and 81,356 → 81,320 bytes. The mixed-stage checks additionally required a real link, both for ordinary and unpromoted interfaces.
