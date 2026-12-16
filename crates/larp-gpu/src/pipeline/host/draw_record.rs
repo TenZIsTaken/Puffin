@@ -107,6 +107,17 @@ pub(super) fn enabled(hash: &str, pixel: &str) -> bool {
     select(spec(), hash, pixel).is_some()
 }
 
+pub(crate) fn pages_requested() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let Some(filter) = spec().strip_prefix("pages:") else { return false };
+        let Some((ms, ps)) = filter.split(',').next().and_then(|p| p.split_once('+')) else {
+            return false;
+        };
+        select(spec(), ms, ps) == Some(Mode::Pages)
+    })
+}
+
 // Share work across PSOs with identical shader inputs, including cold
 // startup workers that reach the same pair concurrently. A mandatory link
 // can change instructions without affecting any binding metadata.
@@ -296,6 +307,10 @@ pub(crate) struct Write<'a> {
 }
 
 impl Pair {
+    pub(crate) fn indirect_pages(&self) -> bool {
+        self.mode == Mode::Pages && self.raw.is_some() && self.pipeline.table_sibling.is_none()
+    }
+
     pub(crate) fn reserve<'a>(
         &self,
         list: &'a HostList,

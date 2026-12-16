@@ -2942,6 +2942,35 @@ pub(crate) fn take_frame() -> Vec<String> {
     traces
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum MeshBind {
+    Ordinary,
+    Direct,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    IndirectPages,
+}
+
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+fn indirect_mesh_bind(
+    original: (u32, u32, u32),
+    executed: (u32, u32),
+    signature: (u32, u32),
+    counted: bool,
+    rewritten: bool,
+) -> MeshBind {
+    // The cached signature contains exactly one dispatch and no root
+    // arguments. Keep its original GPU payload opaque to the CPU.
+    let mesh = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32;
+    let stride = std::mem::size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>() as u32;
+    if original == (mesh, stride, 1) && executed == (mesh, stride)
+        && signature == executed && !counted && !rewritten
+    {
+        MeshBind::IndirectPages
+    } else {
+        MeshBind::Ordinary
+    }
+}
+
 /// Count at the failed step, since a missing pipeline can finish before
 /// note_drop checks it. These observations overlap the detailed reasons.
 /// Skip/builder exits and list-level indirect rejections are not observed.
@@ -5088,7 +5117,7 @@ impl State {
             list,
             p,
             false,
-            mesh,
+            if mesh { MeshBind::Direct } else { MeshBind::Ordinary },
             #[cfg(feature = "diagnostics")]
             PrepPath::Direct,
         )
@@ -5101,7 +5130,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         indexed: bool,
-        direct_mesh: bool,
+        mesh_bind: MeshBind,
         #[cfg(feature = "diagnostics")] path: PrepPath,
     ) -> bool {
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
@@ -5109,7 +5138,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind_impl(list, p, false, direct_mesh) {
+        if !self.bind_impl(list, p, false, mesh_bind) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
@@ -5286,17 +5315,18 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_impl(list, p, compute, false)
+        self.bind_impl(list, p, compute, MeshBind::Ordinary)
     }
 
-    fn bind_impl(&mut self, list: &HostList, p: &HostPipeline, compute: bool, _direct_mesh: bool) -> bool {
+    fn bind_impl(&mut self, list: &HostList, p: &HostPipeline, compute: bool, _mesh_bind: MeshBind) -> bool {
         // Reserve the entire shared record before any bind effects. On
         // allocation failure select the original PSO with no replay.
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         let mut local_record = std::mem::MaybeUninit::uninit();
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-        let (p, mut record, mut raw) = if _direct_mesh && p.mesh && !compute
+        let (p, mut record, mut raw) = if _mesh_bind != MeshBind::Ordinary && p.mesh && !compute
             && let Some(pair) = p.record.as_deref()
+            && (_mesh_bind == MeshBind::Direct || pair.indirect_pages())
             && let Some(write) = pair.reserve(list, &mut local_record)
         {
             (&pair.pipeline, Some(write), pair.raw.as_deref().map(|v| v.pending()))
@@ -5363,7 +5393,7 @@ impl State {
         let root_changed = self.host_roots[usize::from(compute)] != root;
         let pipeline_changed = self.host_pipeline != pipeline;
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-        let deferred = raw.is_some() || (_direct_mesh && p.mesh && !compute && p.table_sibling.is_some());
+        let deferred = raw.is_some() || (_mesh_bind == MeshBind::Direct && p.mesh && !compute && p.table_sibling.is_some());
         #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
         let deferred = false;
         let list_id = list.id();
@@ -8107,6 +8137,10 @@ impl State {
                 return Ok(zeros());
             }
         };
+        // Only cache-producing branches may opt into retaining a proof for
+        // a later page selector. Uncached direct reads stay selection-only.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut spare = None;
         // Fast path 1: fed graphics heap (`carried_bytes`, zero locks, zero staging).
         if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
             if len == 0 || !at.is_multiple_of(4) {
@@ -8153,7 +8187,7 @@ impl State {
                         self.fed_srv_pad_cache.insert(pad_key, sg);
                         inc_promoted_srv(1);
                         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                        if let Some(out) = page {
+                        if let Some(out) = self.srv_pages.for_fill(Epoch::Live(self.srv_cache_key), max_bytes, page, &mut spare) {
                             *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
                             self.srv_pages.put(Epoch::Live(self.srv_cache_key), Key::Fed(pad_key), (sg, 0), *out);
                         }
@@ -8172,6 +8206,8 @@ impl State {
                 if let Some(copy) = crate::heapfeed::copy_holding(at, copy_len) {
                     hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
                     inc_promoted_srv(11);
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let mut page = self.srv_pages.for_fill(Epoch::Snapshot(self.srv_pad_gpu_key), max_bytes, page, &mut spare);
                     let va = list
                         .card_srv_padded(
                             copy, at, copy_len, need,
@@ -8225,7 +8261,7 @@ impl State {
                 self.srv_gpu_cache.insert(cache_key, ans);
                 inc_promoted_srv(3);
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                if let Some(out) = page {
+                if let Some(out) = self.srv_pages.for_fill(Epoch::Live(self.srv_cache_key), max_bytes, page, &mut spare) {
                     *out = block.copy.as_ref().and_then(|(buffer, _, _)| {
                         root_pages::resolve(buffer, offset, need, ans.0, bias, max_bytes)
                     });
@@ -8279,7 +8315,7 @@ impl State {
                 list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
                 inc_promoted_srv(10);
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                if let Some(out) = page {
+                if let Some(out) = self.srv_pages.for_fill(Epoch::Snapshot(self.srv_pad_gpu_key), max_bytes, page, &mut spare) {
                     *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
                     self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Staged(cache_key), (sg, 0), *out);
                 }
@@ -8295,7 +8331,7 @@ impl State {
                 if let Some(binding) = self.pad_unwritten_piece(cache_key, from, copy_len as usize, sg, scratch) {
                     inc_promoted_srv(10);
                     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                    if let Some(out) = page {
+                    if let Some(out) = self.srv_pages.for_fill(Epoch::Snapshot(self.srv_pad_gpu_key), max_bytes, page, &mut spare) {
                         *out = root_pages::resolve(&_buffer, _at, need, sg, 0, max_bytes);
                         self.srv_pages.put(Epoch::Snapshot(self.srv_pad_gpu_key), Key::Staged(cache_key), binding, *out);
                     }
@@ -8312,7 +8348,7 @@ impl State {
                 self.srv_gpu_cache.insert(cache_key, ans);
                 inc_promoted_srv(5);
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-                if let Some(out) = page {
+                if let Some(out) = self.srv_pages.for_fill(Epoch::Live(self.srv_cache_key), max_bytes, page, &mut spare) {
                     *out = root_pages::resolve(&shadow.buffer, offset, need, ans.0, bias, max_bytes);
                     self.srv_pages.put(Epoch::Live(self.srv_cache_key), Key::Staged(cache_key), ans, *out);
                 }
@@ -8324,6 +8360,8 @@ impl State {
                 return Ok(ans);
             }
             inc_promoted_srv(6);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let mut page = self.srv_pages.for_fill(Epoch::Snapshot(self.srv_pad_gpu_key), max_bytes, page, &mut spare);
             let va = list
                 .card_srv_padded(
                     &shadow, address, copy_len, need,
@@ -10879,7 +10917,7 @@ impl State {
                     list,
                     pipeline,
                     !expand_rects,
-                    false,
+                    MeshBind::Ordinary,
                     #[cfg(feature = "diagnostics")]
                     PrepPath::Direct,
                 )
@@ -11066,7 +11104,7 @@ impl State {
         };
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
         let exempt = hash.and_then(crate::indirect::bounded)
-            .filter(|_| !water.is_some_and(|r| r.needs_split));
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
@@ -11179,12 +11217,19 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mesh_bind = indirect_mesh_bind(
+            (kind, stride, max), (exec_kind, exec_stride), (sig_kind, sig_stride),
+            counter.is_some(), clamped.is_some() || at != offset || parts.is_some() || water.is_some(),
+        );
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+        let mesh_bind = MeshBind::Ordinary;
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
                 p,
                 exec_kind == INDEXED,
-                false,
+                mesh_bind,
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
@@ -12047,6 +12092,26 @@ fn skip_masked_draw(class: Quad, first_stage_stores: impl FnOnce() -> bool) -> b
 /// Leave fully masked draws to replay: only it knows about stage stores.
 pub(crate) fn hint_quad_variant(mask: u64, samples: u32, sample_mask: u32) -> bool {
     matches!(State::quad_class_of(mask, samples, sample_mask), Quad::Pixels(bits, _) if bits != 0)
+}
+
+#[test]
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+fn indirect_records_require_one_unmodified_dispatch_mesh_without_count() {
+    for kind in [0, 1, 2, 10, 11] {
+        for stride in [8, 12, 16] {
+            for max in [0, 1, 2] {
+                for variant in 0..16 {
+                    let run = if variant & 1 == 0 { (kind, stride) } else { (2, 12) };
+                    let sig = if variant & 2 == 0 { run } else { (kind, 24) };
+                    let mode = indirect_mesh_bind(
+                        (kind, stride, max), run, sig, variant & 4 != 0, variant & 8 != 0,
+                    );
+                    assert_eq!(mode == MeshBind::IndirectPages, (kind, stride, max, variant) == (10, 12, 1, 0));
+                    assert_ne!(mode, MeshBind::Direct);
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -64,6 +64,10 @@ struct Bank {
 pub(super) struct Cache(Option<Box<[Bank; 2]>>);
 
 const LIMIT: usize = 256;
+// Ordinary misses can make a later selected lookup a permanent cache hit.
+// Record their proof too, but reserve the last quarter for selected misses.
+// Each bank has its own budget and is replenished by its ordinary epoch.
+const SEED_LIMIT: usize = LIMIT * 3 / 4;
 
 impl Cache {
     pub(super) fn clear(&mut self) {
@@ -79,6 +83,42 @@ impl Cache {
         (binding == actual).then_some(page)
     }
 
+    /// Only call on an ordinary cache fill, while its real owner is in hand.
+    /// The ordinary keys have no stage or selector, so even an unrelated
+    /// first use of a descriptor can supply a later selected lookup. Never
+    /// seed on an ordinary hit or an uncached direct resolution.
+    #[inline]
+    pub(super) fn for_fill<'a>(
+        &self,
+        epoch: Epoch,
+        max_bytes: u32,
+        selected: Option<&'a mut Option<Page>>,
+        spare: &'a mut Option<Page>,
+    ) -> Option<&'a mut Option<Page>> {
+        selected.or_else(|| self.seed(epoch, max_bytes, crate::pipeline::host::draw_record::pages_requested(), spare))
+    }
+
+    fn seed<'a>(
+        &self,
+        epoch: Epoch,
+        max_bytes: u32,
+        enabled: bool,
+        spare: &'a mut Option<Page>,
+    ) -> Option<&'a mut Option<Page>> {
+        if !enabled || !(4..=MAX_READ).contains(&max_bytes) || !max_bytes.is_multiple_of(4) {
+            return None;
+        }
+        if let Some(banks) = &self.0 {
+            let bank = &banks[epoch.bank()];
+            if bank.epoch == Some(epoch) && bank.pages.len() >= SEED_LIMIT {
+                return None;
+            }
+        }
+        // A failed card allocation can return without producing any proof.
+        *spare = None;
+        Some(spare)
+    }
+
     pub(super) fn put(&mut self, epoch: Epoch, key: Key, binding: (u64, u32), proof: Option<Page>) {
         let Some(page) = proof else {
             if let Some(banks) = &mut self.0 {
@@ -87,11 +127,16 @@ impl Cache {
             return;
         };
         let bank = &mut self.0.get_or_insert_with(Default::default)[epoch.bank()];
-        if bank.epoch != Some(epoch) || bank.pages.len() >= LIMIT {
+        if bank.epoch != Some(epoch) {
             bank.pages.clear();
             bank.epoch = Some(epoch);
         }
-        bank.pages.insert(key, (binding, page));
+        // The corresponding ordinary entries cannot be resolved again until
+        // invalidation. Overflow must not evict their only receipts. A selected
+        // miss still uses its current proof even if we cannot retain it.
+        if bank.pages.len() < LIMIT || bank.pages.contains_key(&key) {
+            bank.pages.insert(key, (binding, page));
+        }
     }
 }
 
@@ -239,20 +284,81 @@ mod tests {
     }
 
     #[test]
-    fn receipt_pressure_only_loses_optional_hits() {
+    fn unselected_first_fill_can_serve_a_later_selector_but_not_a_different_snapshot() {
+        let mut cache = Cache::default();
+        let live = Epoch::Live((2, 3, 5, 7));
+        let pad = Epoch::Snapshot((2, 3, 11, 5, 7));
+        let next = Epoch::Snapshot((2, 3, 12, 5, 7));
+        let mut spare = None;
+        assert!(cache.seed(live, 16, false, &mut spare).is_none());
+        for bad in [0, 2, 7, 15, MAX_READ + 4] {
+            assert!(cache.seed(live, bad, true, &mut spare).is_none());
+        }
+        assert!(cache.0.is_none());
+
+        for (epoch, key, bias) in [
+            (live, Key::Staged((17, 2, 32)), 12),
+            (live, Key::Fed((91, 4, 32)), 0),
+            (pad, Key::Staged((18, 2, 32)), 0),
+            (pad, Key::Fed((92, 4, 32)), 0),
+        ] {
+            let gpu = OWNER + 16;
+            let binding = (gpu, bias);
+            let out = cache.seed(epoch, 32, true, &mut spare).unwrap();
+            assert!(out.is_none());
+            *out = checked(OWNER, 64, 16 + u64::from(bias), 32, gpu, bias, 32);
+            let proof = (*out).unwrap();
+            cache.put(epoch, key, binding, *out);
+            // No stage, slot or entry is part of the ordinary descriptor key.
+            assert_eq!(cache.get(epoch, key, binding), Some(proof));
+            assert_eq!(cache.get(next, key, binding), None);
+            assert_eq!(cache.get(epoch, key, (gpu + 16, bias)), None);
+        }
+        // The next ordinary card fill can fail. Its local slot must not
+        // inherit any previous receipt, even for an identical GPU address.
+        let refused = cache.seed(next, 32, true, &mut spare).unwrap();
+        assert!(refused.is_none());
+        let key = Key::Fed((92, 4, 32));
+        cache.put(next, key, (OWNER + 16, 0), *refused);
+        assert_eq!(cache.get(next, key, (OWNER + 16, 0)), None);
+    }
+
+    #[test]
+    fn receipt_pressure_preserves_hits_and_reserves_space_for_selected_misses() {
         let mut cache = Cache::default();
         let epoch = Epoch::Live((2, 3, 5, 7));
         let key = |i| Key::Staged((i, 12, 16));
         let binding = (OWNER, 4);
         let proof = checked(OWNER, 64, 4, 16, OWNER, 4, 16);
         assert!(proof.is_some());
-        for i in 0..=LIMIT as u32 {
-            cache.put(epoch, key(i), binding, proof);
+        let mut spare = None;
+        for i in 0..SEED_LIMIT as u32 {
+            let out = cache.seed(epoch, 16, true, &mut spare).unwrap();
+            *out = proof;
+            cache.put(epoch, key(i), binding, *out);
+        }
+        assert!(cache.seed(epoch, 16, true, &mut spare).is_none());
+        // Selected misses retain current output even when the cache is full.
+        for i in SEED_LIMIT as u32..=LIMIT as u32 {
+            let mut selected = None;
+            let out = cache.for_fill(epoch, 16, Some(&mut selected), &mut spare).unwrap();
+            *out = proof;
+            cache.put(epoch, key(i), binding, *out);
+            assert_eq!(selected, proof);
+        }
+        assert_eq!(cache.get(epoch, key(LIMIT as u32), binding), None);
+        for i in 0..LIMIT as u32 {
             assert_eq!(cache.get(epoch, key(i), binding), proof);
         }
+        // The other bank and the next ordinary epoch have independent budgets.
+        let pad = Epoch::Snapshot((2, 3, 11, 5, 7));
+        assert!(cache.seed(pad, 16, true, &mut spare).is_some());
+        let next = Epoch::Live((2, 4, 5, 7));
+        assert!(cache.seed(next, 16, true, &mut spare).is_some());
+        cache.put(next, key(1), binding, proof);
         assert_eq!(cache.get(epoch, key(0), binding), None);
-        assert_eq!(cache.get(epoch, key(1), binding), None);
-        assert_eq!(cache.get(epoch, key(LIMIT as u32), binding), proof);
+        assert_eq!(cache.get(next, key(0), binding), None);
+        assert_eq!(cache.get(next, key(1), binding), proof);
     }
 
     #[test]
