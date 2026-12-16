@@ -1,5 +1,6 @@
 """Offline same-command-list comparison and refusal cases."""
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import sys
@@ -74,6 +75,131 @@ class TwinChecks(unittest.TestCase):
         for key in inventory.PACKED_FIELDS:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 inventory.twin({k: v for k, v in compact.items() if k != key}, self.hashes, True)
+
+    def bundle(self, first=606784, slots=None, shifts=(4, 8, 12)):
+        if slots is None:
+            slots = list(range(737855, 737878))
+        indices = json.dumps([*slots, 0])
+        return dict(self.fields, twin_blake3=inventory.BUNDLE, submission_receipt="launcher",
+                    table_words=json.dumps([*self.words[:3], *slots]),
+                    twin_indices=indices, twin_gpu_indices=indices, raw_shift_slots=json.dumps(slots[:3]),
+                    raw_shift_bytes=json.dumps(shifts), twin_bundle_first=str(first), twin_bundle_count="23",
+                    twin_bundle_bias=str(int.from_bytes(bytes(shifts), "little")))
+
+    def test_bundle_uses_only_dynamic_singles_and_original_shift_order(self):
+        for first in (606784, 737832):
+            for shifts in itertools.product((0, 4, 8, 12), repeat=3):
+                fields = self.bundle(first, shifts=shifts)
+                result = inventory.twin(fields, self.hashes, True)
+                self.assertTrue(result["exact"])
+                self.assertEqual(result["shader_blake3"], inventory.BUNDLE)
+                self.assertEqual(result["packed_indices"], 23)
+                self.assertEqual(result["bundle_first"], first)
+                self.assertEqual(result["bundle_count"], 23)
+                self.assertEqual(result["bundle_bias"], int(fields["twin_bundle_bias"]))
+                self.assertEqual(result["raw_shift_bytes"], list(shifts))
+        self.assertFalse(inventory.twin(fields, dict(self.hashes, trial="2"), True)["exact"])
+        with self.assertRaises(ValueError):
+            inventory.twin(fields, self.hashes, False)
+        for bad in (0, 606782, 606783, 737833, 737855, 999999, 2**32 - 1):
+            with self.subTest(first=bad), self.assertRaises(ValueError):
+                inventory.twin(self.bundle(bad), self.hashes, True)
+
+    def test_bundle_source_region_disjointness_and_valid_repetition(self):
+        first = 610000
+        slots = list(range(737855, 737878))
+        for lane in range(23):
+            for bad in (0, 606782, 606783, 999999, 1000000, 2**32 - 1, first + lane):
+                altered = slots.copy()
+                altered[lane] = bad
+                with self.subTest(lane=lane, slot=bad), self.assertRaises(ValueError):
+                    inventory.twin(self.bundle(first, altered), self.hashes, True)
+        # Both boundaries immediately outside the leased range and both
+        # legal source extremes. Repeated equivalent descriptors may bind.
+        slots[:6] = [first - 1, first + 23, 606784, 999998, 999998, 999998]
+        self.assertTrue(inventory.twin(self.bundle(first, slots), self.hashes, True)["exact"])
+        slots[1] = slots[0]
+        fields = self.bundle(first, slots, (4, 4, 8))
+        self.assertTrue(inventory.twin(fields, self.hashes, True)["exact"])
+        with self.assertRaisesRegex(ValueError, "reused descriptor"):
+            inventory.twin(self.bundle(first, slots), self.hashes, True)
+        slots[6] = slots[3]  # Texture2DArray vs Texture2D
+        with self.assertRaisesRegex(ValueError, "reused descriptor"):
+            inventory.twin(self.bundle(first, slots, (4, 4, 8)), self.hashes, True)
+
+    def test_bundle_membership_and_decimal_fields_are_strict(self):
+        fields = self.bundle()
+        compact = {k: v for k, v in fields.items() if k not in inventory.BUNDLE_FIELDS}
+        compact["twin_blake3"] = inventory.COMPACT
+        self.assertTrue(inventory.twin(compact, self.hashes, True)["exact"])
+        for field in inventory.BUNDLE_FIELDS | inventory.PACKED_FIELDS:
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                inventory.twin({k: v for k, v in fields.items() if k != field}, self.hashes, True)
+        for field in inventory.BUNDLE_FIELDS:
+            value = fields[field]
+            for bad in ("0" + value, "+" + value, " " + value, value + " ", value + "\n",
+                        value + ".0", str(2**32), "-1", int(value), True, "２３"):
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    inventory.twin({**fields, field: bad}, self.hashes, True)
+            for other in (compact, self.fields):
+                with self.subTest(variant=other["twin_blake3"], field=field), self.assertRaises(ValueError):
+                    inventory.twin({**other, field: value}, self.hashes, True)
+        with self.assertRaises(ValueError):
+            inventory.twin(dict(fields, twin_bundle_extra="1"), self.hashes, True)
+        with self.assertRaisesRegex(ValueError, "unexpected fixed-table"):
+            inventory.parse("FS_PROBE_3\ntwin_bundle_count=23\n")
+
+    def test_bundle_rechecks_each_mirror_lane_and_raw_read(self):
+        fields = self.bundle()
+        for key in ("twin_indices", "twin_gpu_indices", "table_words", "raw_shift_bytes", "raw_shift_slots"):
+            original = json.loads(fields[key])
+            for i in range(len(original)):
+                changed = original.copy()
+                changed[i] ^= 4
+                with self.subTest(key=key, i=i), self.assertRaises(ValueError):
+                    inventory.twin({**fields, key: json.dumps(changed)}, self.hashes, True)
+        for key, bad in (
+            ("twin_bundle_count", "22"), ("twin_bundle_count", "24"),
+            ("twin_bundle_bias", str(0x04080C)), ("twin_bundle_bias", str(0x010C0804)),
+            ("submission_receipt", "absent"), ("shift_buffer_bound", "false"),
+            ("twin_blake3", inventory.COMPACT), ("twin_blake3", inventory.TRIAL),
+        ):
+            with self.subTest(key=key, value=bad), self.assertRaises(ValueError):
+                inventory.twin({**fields, key: bad}, self.hashes, True)
+        for shift in (1, 3, 7, 16, 255):
+            with self.assertRaises(ValueError):
+                inventory.twin(self.bundle(shifts=(0, shift, 4)), self.hashes, True)
+
+    def test_bundle_end_to_end_requires_receipt_and_cannot_authorize_replay(self):
+        try:
+            from blake3 import blake3
+        except ImportError:
+            self.skipTest("blake3 unavailable")
+        layout = inventory.ref.reference(inventory.ref.SHADER.read_text(encoding="utf-8"))[1]
+        fields = dict(self.bundle(), list="132", topology="Some(4)", title_topology="4",
+                      expanded="false", draw_kind="direct", vertex_capacity="3")
+        fields["table_indices"] = json.dumps([v["offset"] // 32 + (1024 if v["table"] == "B" else 512)
+                                              for v in layout])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grade.fsprobe"
+            path.mkdir()
+            for name in ("before", "after", "repeat", "trial"):
+                data = b"original" if name == "before" else b"rendered"
+                (path / f"{name}.bin").write_bytes(data)
+                fields[name + "_blake3"] = blake3(data).hexdigest()
+            payload = ("FS_PROBE_3\n" + "".join(f"{k}={v}\n" for k, v in fields.items())).encode()
+            report = path / "inventory.txt"
+            report.write_bytes(payload)
+            log = path.parent / "launcher.log"
+            log.write_text(f"fullscreen recording closed once list=132 inventory={blake3(payload).hexdigest()}\n",
+                           encoding="utf-8")
+            result = inventory.inspect(path)
+            self.assertTrue(result["twin"]["exact"])
+            self.assertEqual(result["twin"]["bundle_bias"], 0x0C0804)
+            self.assertFalse(result["replay_allowed"] or result["complete"])
+            report.write_bytes(payload.replace(b"twin_bundle_first=606784", b"twin_bundle_first=606785"))
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                inventory.inspect(path)
 
     def test_inventory_requires_final_recording_receipt_after_first_fence(self):
         try:
