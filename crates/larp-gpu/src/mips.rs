@@ -862,7 +862,15 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+        (Some(_), Some(name)) => {
+            if store.suffixes.is_some()
+                && let Some(hosted) = weak_suffix::restore(store, name, &r.key, new.0 == new.1)
+            {
+                Some((hosted, None))
+            } else {
+                store.find(name, &r.key, r.range.texinfo)
+            }
+        }
         _ => None,
     };
     let (hosted, found, found_hashes) = match found {
@@ -2373,6 +2381,11 @@ fn complete(
         add(CARD_BYTES, subresources.iter().filter_map(|&(_, to)| footprint(&shape, hosted.desc(), to).map(|f| f.3)).sum());
         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
     }
+    // Examine the actual copy before handing its ownership to the queue.
+    // Nothing becomes eligible unless the whole replacement was indexed
+    // and the old image survived normal release and pressure trimming.
+    let suffix = whole && weak_suffix::enabled()
+        && weak_suffix::proven(r, c.name, c.first, c.new, &shape, &hosted, &ops);
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -2381,6 +2394,9 @@ fn complete(
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
+        if suffix && let Some(new_name) = indexed {
+            weak_suffix::offer(store, handle, old_name, old, new_name, &hosted);
+        }
     }
     store.sources.replaced(handle);
     r.shown = Some((c.first, shape, hosted));
@@ -2458,6 +2474,8 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     sources: maintenance::Sources,
+    /// Optional weak references to redundant copies, never store users.
+    suffixes: Option<Box<weak_suffix::Tracker>>,
     by_name: HashMap<Name, Stored>,
     insertions: u64,
     /// The kept side, least recently kept first: by when, the name.
@@ -2519,6 +2537,9 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
+        }
+        if let Some(suffixes) = &mut self.suffixes {
+            suffixes.superseded(name);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         self.insertions = self.insertions.wrapping_add(1);
@@ -2670,6 +2691,7 @@ pub(crate) fn submission() {
 }
 
 mod maintenance;
+mod weak_suffix;
 
 /// Never queue the submission behind a storage worker just to trim the
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
@@ -4052,6 +4074,7 @@ pub(crate) fn remade(n: u64) {
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
     maintenance::report();
+    weak_suffix::report();
     let before_reads = LATE_READ.swap(0, Relaxed);
     let before_last_detile = LATE_DETILE.swap(0, Relaxed);
     let before_publication = LATE_PUBLISH.swap(0, Relaxed);

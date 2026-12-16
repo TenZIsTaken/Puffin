@@ -113,6 +113,9 @@ pub(super) fn submit(frame: u64) {
                 } else if LAST_TRIM.swap(frame, Relaxed) == frame {
                     return;
                 }
+                // No handles, registry or submission lock while releasing
+                // a cache hold. A missed wake leaves the original cache.
+                weak_suffix::maintain(frame);
                 prepare(Caller::Worker);
             })
         });
