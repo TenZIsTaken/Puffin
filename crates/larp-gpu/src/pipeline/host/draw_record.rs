@@ -14,10 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
+pub(crate) mod raw;
 
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 pub(crate) fn report() {
+    raw::report();
     let counts = STATS.each_ref().map(|c| c.swap(0, Relaxed));
     if counts != [0; 5] {
         tracing::info!(
@@ -32,6 +34,9 @@ enum Mode {
     Cbv,
     Inline,
     Fixed,
+    Fed,
+    SlotZero,
+    Common,
 }
 
 fn select(spec: &str, hash: &str) -> Option<Mode> {
@@ -39,6 +44,9 @@ fn select(spec: &str, hash: &str) -> Option<Mode> {
     let (mode, filter) = match head {
         "inline" => (Mode::Inline, filter),
         "fixed" => (Mode::Fixed, filter),
+        "fed" => (Mode::Fed, filter),
+        "fed0" => (Mode::SlotZero, filter),
+        "common" => (Mode::Common, filter),
         _ if !spec.contains(':') => (Mode::Cbv, spec),
         _ => return None,
     };
@@ -78,6 +86,7 @@ struct Key {
     linked: bool,
     fixed: bool,
     offset: u32,
+    raw: Option<raw::Selection>,
 }
 
 #[derive(Clone)]
@@ -112,6 +121,7 @@ fn compile(
     offset: u32,
     link: Option<&(Dxil, Dxil)>,
     fixed: bool,
+    raw: Option<raw::Selection>,
 ) -> Option<Product> {
     let source = &stage.shader.container;
     let t = stage.translated();
@@ -125,6 +135,7 @@ fn compile(
         linked: link.is_some(),
         fixed,
         offset,
+        raw,
     };
     let make = || {
         t.mode.scoped(|| {
@@ -149,6 +160,17 @@ fn compile(
             };
             if t.matching_dxil(ordinary)? != selected {
                 return None;
+            }
+            if let Some(selection) = raw {
+                let bytes = emit::project_fed_pixel(
+                    source,
+                    &t.host,
+                    offset,
+                    link.is_some(),
+                    &selection.registers(),
+                    selection.heap,
+                )?;
+                return (bytes != selected).then(|| Product::Code(bytes.into()));
             }
             let bytes = if link.is_some() {
                 emit::relocate_linked_pixel(source, &t.host, offset)
@@ -213,6 +235,7 @@ fn compile(
 
 pub(crate) struct Pair {
     pub(crate) pipeline: HostPipeline,
+    pub(crate) raw: Option<Box<raw::Alternate>>,
     widths: [u32; 2],
     mode: Mode,
 }
@@ -522,7 +545,7 @@ pub(super) fn build(
     }
     STATS[0].fetch_add(1, Relaxed);
     let fixed = mode == Mode::Fixed;
-    let geometry = compile(m, code_bytes(&ms), 0, link, fixed)?;
+    let geometry = compile(m, code_bytes(&ms), 0, link, fixed, None)?;
     let ms = match &geometry {
         Product::Verified if !fixed => ms,
         Product::Code(bytes) if fixed => D3D12_SHADER_BYTECODE {
@@ -531,7 +554,8 @@ pub(super) fn build(
         },
         _ => return None,
     };
-    let Product::Code(data) = compile(p, code_bytes(&ps), layout.widths[0], link, fixed)? else {
+    let Product::Code(data) = compile(p, code_bytes(&ps), layout.widths[0], link, fixed, None)?
+    else {
         return None;
     };
     let args = layout.params(params, mode)?;
@@ -551,8 +575,37 @@ pub(super) fn build(
     let pso_unk = Some(pso.cast().ok()?);
     let root_unk = Some(root.cast().ok()?);
     crate::host::name(&pso, || format!("draw record {}", base.name));
+    let raw = raw::Selection::new(mode, &stages[1], flags, layout.widths).and_then(|selection| {
+        let Product::Code(program) = compile(
+            p,
+            code_bytes(&ps),
+            layout.widths[0],
+            link,
+            false,
+            Some(selection),
+        )?
+        else {
+            return None;
+        };
+        if program.as_ref() == data.as_ref() || !selection.current() {
+            return None;
+        }
+        let label = blobs::name("mesh triangles", &key, &[code_bytes(&ms), &program], state);
+        let pixel = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: program.as_ptr().cast(),
+            BytecodeLength: program.len(),
+        };
+        let extra = blobs::supplemental_mesh(|| {
+            mesh_pipeline(device, &root, ms, pixel, g, mask, depth, &label)
+        })
+        .inspect_err(|e| tracing::warn!(?e, "raw draw record PSO refused"))
+        .ok()?;
+        crate::host::name(&extra, || format!("raw draw record {}", base.name));
+        raw::Alternate::new(selection, extra).map(Box::new)
+    });
     STATS[1].fetch_add(1, Relaxed);
     Some(Box::new(Pair {
+        raw,
         widths: layout.widths,
         mode,
         pipeline: HostPipeline {

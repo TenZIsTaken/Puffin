@@ -665,6 +665,10 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    // Actual view heap passed to SetDescriptorHeaps. A recycled guest
+    // address alone cannot authorize the shared raw descriptor.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    record_view_heap: usize,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -3665,6 +3669,12 @@ struct RootArgs {
 }
 
 impl RootArgs {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    fn known_srv(&self, param: u32) -> Option<u64> {
+        let held = self.params.get(param as usize)?;
+        (held.generation == self.generation && held.kind == Arg::Srv as u8).then_some(held.value)
+    }
+
     fn begin(&mut self) {
         self.words.clear();
         self.generation = self.generation.wrapping_add(1);
@@ -3843,6 +3853,24 @@ impl Sent {
 #[cfg(test)]
 mod root_argument_tests {
     use super::{Arg, Had, Sent};
+
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    #[test]
+    fn deferred_raw_writes_preserve_the_last_actual_binding() {
+        let mut s = Sent::default();
+        assert_eq!(s.args[0].known_srv(5), None);
+        assert!(s.args[0].change(5, Arg::Srv, 256));
+        assert_eq!(s.args[0].known_srv(5), Some(256));
+        // A projected draw could skip setting 512. The next fallback
+        // must still perform that setter.
+        assert!(s.args[0].change(5, Arg::Srv, 512));
+        s.begin(true);
+        assert_eq!(s.args[0].known_srv(5), Some(512));
+        s.begin(false);
+        assert_eq!(s.args[0].known_srv(5), None);
+        assert!(s.args[0].change(5, Arg::Cbv, 512));
+        assert_eq!(s.args[0].known_srv(5), None);
+    }
 
     #[test]
     fn signature_changes_only_invalidate_their_bind_point() {
@@ -4099,6 +4127,8 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            record_view_heap,
             heap_tables,
             dynamic,
             held,
@@ -4194,6 +4224,8 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        { *record_view_heap = 0; }
         *heap_tables = [(0, 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -4800,6 +4832,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        { self.record_view_heap = 0; }
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
@@ -5226,13 +5260,13 @@ impl State {
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         let mut local_record = std::mem::MaybeUninit::uninit();
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-        let (p, mut record) = if _direct_mesh && p.mesh && !compute
+        let (p, mut record, mut raw) = if _direct_mesh && p.mesh && !compute
             && let Some(pair) = p.record.as_deref()
             && let Some(write) = pair.reserve(list, &mut local_record)
         {
-            (&pair.pipeline, Some(write))
+            (&pair.pipeline, Some(write), pair.raw.as_deref().map(|v| v.pending()))
         } else {
-            (p, None)
+            (p, None, None)
         };
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
         let combining = record.is_some();
@@ -5266,6 +5300,8 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            { self.record_view_heap = 0; }
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut count = 0;
             for heap in self
@@ -5275,6 +5311,10 @@ impl State {
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
             {
                 list.keep(&heap.heap);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if !heap.is_sampler() {
+                    self.record_view_heap = heap.heap.as_raw() as usize;
+                }
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
             }
@@ -5288,7 +5328,7 @@ impl State {
         let root_changed = self.host_roots[usize::from(compute)] != root;
         let pipeline_changed = self.host_pipeline != pipeline;
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-        let deferred = _direct_mesh && p.mesh && !compute && p.table_sibling.is_some();
+        let deferred = raw.is_some() || (_direct_mesh && p.mesh && !compute && p.table_sibling.is_some());
         #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
         let deferred = false;
         let list_id = list.id();
@@ -5488,11 +5528,31 @@ impl State {
                 self.seen.objects_now();
                 self.prepare_srv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
                 for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
-                    let Ok((gpu, bias)) = self.promoted_srv_gpu(list, compute, table_slot, entry, max_bytes) else {
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let selected = raw.as_mut().filter(|r|
+                        std::ptr::eq(stage, &p.stages[1]) && r.wants(srv_idx));
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let mut offset = None;
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    let witness = selected.as_ref().and_then(|_| {
+                        let (_, view, _, _, _, _) = list_ctx?;
+                        (view.heap.as_raw() as usize == self.record_view_heap
+                            && self.host_heaps == self.heaps).then_some((view, &mut offset))
+                    });
+                    let Ok((gpu, bias)) = self.promoted_srv_gpu(
+                        list, compute, table_slot, entry, max_bytes,
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        witness,
+                    ) else {
                         self.scratch.made = made;
                         return false;
                     };
                     promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(pending) = selected {
+                        pending.resolve(srv_idx, param, gpu, offset);
+                        continue;
+                    }
                     // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
                     // with at least `max_bytes` valid bytes (or zero-padded tail).
                     unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
@@ -5892,8 +5952,41 @@ impl State {
             }
         }
         #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-        if let Some(packet) = record {
+        if let Some(mut packet) = record {
             use crate::pipeline::host::draw_record::Publication;
+            if let Some(pending) = raw {
+                // Every original resolve, hold, shift and transition has
+                // already run. Publish only after the whole subset is known.
+                let ready = pending.publish(&mut packet);
+                let mut omitted = 0;
+                for &(param, gpu) in &pending.views {
+                    // Initialize each parameter on first use for this root.
+                    // The alternate program has no declaration for these
+                    // slots. Never claim an omitted write in the root cache.
+                    if ready && let Some(old) = self.sent.args[0].known_srv(param) {
+                        omitted += u64::from(old != gpu);
+                        continue;
+                    }
+                    // SAFETY: ordinary root address retained by this list.
+                    unsafe { self.sent.set(list, false, param, Arg::Srv, gpu) };
+                }
+                let (chosen, keep) = if ready {
+                    (&pending.alternate.pso, Some(&pending.alternate.unknown))
+                } else {
+                    (&p.pso, p.pso_unk.as_ref())
+                };
+                let id = chosen.as_raw() as usize;
+                pending.record(omitted, self.host_pipeline != id);
+                if self.host_pipeline != id {
+                    // SAFETY: both PSOs share the already bound root.
+                    unsafe { l.SetPipelineState(chosen) };
+                    self.host_pipeline = id;
+                    if self.noted_pipelines.insert(id) {
+                        list.used_pipeline(&p.name);
+                        self.keep_unk(list, id, keep);
+                    }
+                }
+            }
             // SAFETY: the selected root describes both checked b0 spans.
             // The list holds CBV bytes through its last use. Inline values
             // are consumed immediately and cover the entire parameter.
@@ -7872,6 +7965,8 @@ impl State {
         table_slot: u8,
         entry: u32,
         max_bytes: u32,
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        witness: Option<(&crate::descriptor::host::HostHeap, &mut Option<u32>)>,
     ) -> Result<(u64, u32), UploadUnavailable> {
         let zeros = || {
             inc_promoted_srv(9);
@@ -7927,6 +8022,10 @@ impl State {
                 if offset >= u64::from(bias) && gpu >= u64::from(bias) && copy.left(at) >= need {
                     hold_fed_once(&mut self.fed_held, list, copy, at, need, Who::TableSrv);
                     inc_promoted_srv(0);
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some((heap, out)) = witness {
+                        *out = heap.fed_raw_offset(copy, at, len, need);
+                    }
                     return Ok((gpu - u64::from(bias), bias));
                 }
             }
@@ -12016,7 +12115,10 @@ mod tests {
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
-        assert_eq!(state.promoted_srv_gpu(&list, false, 0, 0, 16).unwrap(), (first, 0));
+        assert_eq!(state.promoted_srv_gpu(&list, false, 0, 0, 16,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            None,
+        ).unwrap(), (first, 0));
         // A loose window starting in the null page is declined. No memory
         // at this synthetic address is read or submitted.
         assert!(crate::shadow::find(0x10004, 16).is_none());

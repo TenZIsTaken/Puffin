@@ -41,6 +41,8 @@ fn archived_graphics_driver() {
     let mut projected = 0;
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     let mut records_built = 0;
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let mut raw_built = 0;
     for record in &records {
         if record.shaders.len() != 2 {
             continue;
@@ -115,6 +117,15 @@ fn archived_graphics_driver() {
                 assert!(std::ptr::eq(src.translated(), dst.translated()));
             }
             records_built += 1;
+            if let Some(view) = pair.raw.as_ref() {
+                assert_ne!(view.pso, alt.pso);
+                assert_ne!(view.pso, pso.pso);
+                assert!(
+                    view.count() >= 2 && view.count() as usize <= alt.stages[1].promoted_srvs.len()
+                );
+                raw_built += 1;
+                eprintln!("raw record {first}+{ps} views={}", view.count());
+            }
             eprintln!("draw record {first}+{ps} words={words}");
         }
         twins += usize::from(pso.grade.is_some());
@@ -135,6 +146,10 @@ fn archived_graphics_driver() {
     assert_eq!(accepted, expected);
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     if let Ok(n) = env::var("LARP_TEST_RECORD_COUNT") {
+        if let Ok(count) = env::var("LARP_TEST_RAW_COUNT") {
+            eprintln!("driver raw records={raw_built}");
+            assert_eq!(raw_built, count.parse::<usize>().unwrap());
+        }
         eprintln!("driver records={records_built}");
         assert_eq!(records_built, n.parse::<usize>().unwrap());
     }

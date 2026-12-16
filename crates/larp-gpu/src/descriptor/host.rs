@@ -17,6 +17,9 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::UploadUnavailable;
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod fed_raw;
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -41,6 +44,10 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// Nonzero only after explicit success and publication of the fixed
+    /// raw view. Its buffer is held by the process-lifetime fed heap.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    fed_raw_owner: std::sync::atomic::AtomicUsize,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
@@ -659,6 +666,8 @@ impl HostHeap {
             sampler,
             amd: larp_shader::emit::host_is_amd(),
             heap_view: Default::default(),
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            fed_raw_owner: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             mirror: (!sampler).then(|| {
@@ -1446,7 +1455,7 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let _confirmed = self.raw_at(self.dynamic_base, &buffer, 0, len);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1454,6 +1463,14 @@ impl HostHeap {
         );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
+        // The ordinary range also exists on devices with only the void
+        // descriptor API. Only the optional draw-record proof needs this
+        // additional receipt. Publish last, once, under the creation lock.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if _confirmed {
+            use windows::core::Interface;
+            self.fed_raw_owner.store(buffer.as_raw() as usize, Release);
+        }
         within(from, from + len)
     }
 
