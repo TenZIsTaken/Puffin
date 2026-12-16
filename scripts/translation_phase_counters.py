@@ -233,7 +233,7 @@ def fields(line, header, names):
 def window(lines, arm, proof):
     """Intersect two endpoint-based QPC estimates and trim uncertainty at both ends."""
     hz, gpu = proof["qpc_hz"], proof["gpu_hz"]
-    check(arm in ("A", "B", "C") and 8 <= len(lines) <= 32772 and min(hz, gpu) > 0,
+    check(arm in ("A", "B", "C") and 8 <= len(lines) <= 131076 and min(hz, gpu) > 0,
           "missing or oversized phase or clock")
     check(lines[0] == f"phase_begin arm={arm} domain=1 slots=4 dispatches_per_list=32 "
           "groups=256 target_ms=2200", "different phase")

@@ -63,6 +63,36 @@ Each invocation repeats full CPU preflight. Every device mode next runs all 32 c
 
 * `--verify` stops after correctness. Use a separate process for each authorized hardware decision.
 * `--measure` executes 12 blocks. Alternate sparse and dense precedence. Pair every permutation of ABC with AAA using the same three physical labels twice per domain, reversing control precedence. Each interval includes root and PSO selection, four dispatches with distinct results, and a transition to copy source. Copy each interval's results outside the timestamps. One list submission and wait per three intervals. Check every job's output again. GPU timing uses the direct queue's timestamp frequency. QPC triples bracket recording, issue after close, and observation of the completed fence. They include recording of queries, barriers and transfers. Separate CPU and GPU timings. The [independent reader](../../translation_mask_timing.py) checks the schedule, receipts, order, exposure and position controls. Keep all observations, including losses and unstable controls.
-* `--phase A`, `--phase B` or `--phase C` runs **one** dense arm for counter sampling. Four preclosed direct lists own separate outputs, timestamps and readback slots. Retire the slot's fence before submitting that list again. Each list issues 32 direct dispatches to disjoint spans and an output UAV barrier. Resolve the two timestamps outside that interval. Stop feeding new work after 2,200 ms of completed GPU intervals, then drain the ring. Bound submission count to 32,768 and feed time to 20 seconds. A failed phase supplies no result. Every slot's final output is read back and compared after draining. Intermediate repetitions overwrite their preceding results, so only the final images and preflight are compared.
+* `--phase A`, `--phase B` or `--phase C` runs **one** dense arm for counter sampling. Four preclosed direct lists own separate outputs, timestamps and readback slots. Retire the slot's fence before submitting that list again. Each list issues 32 direct dispatches to disjoint spans and an output UAV barrier. Resolve the two timestamps outside that interval. Stop feeding new work after 2,200 ms of completed GPU intervals, then drain the ring. Bound submission count to 131,072 and feed time to 20 seconds. A failed phase supplies no result. Every slot's final output is read back and compared after draining. Intermediate repetitions overwrite their preceding results, so only the final images and preflight are compared.
 
 Phase logs contain raw queue timestamps, QPC before submission and after observing each fence, and queue calibration pairs bracketing the entire phase. The final GPU busy field is the **sum of measured intervals**, including barriers. The first-to-last GPU span can also include gaps. The host bracket starts immediately before the first submission and ends after the last fence is observed. Keep bracket uncertainty, CPU waits and any gaps visible. Exclude preflight, setup, final readback and log emission from a steady counter window. Phase lengths and dispatch counts adapt to the arm. Use them for isolated counter diagnostics, separate from the counterbalanced timing experiment.
+
+## Results on 16 December
+
+The independently reconstructed CPU receipt and all six generated shaders matched. Three fresh --measure processes on the RTX 5070 Ti, driver 621.24, completed all 32 preflight cases in each arm, 4,989,696 preflight words and 18,878,976 timed words per process, zero cross-clock warnings. Timing uses 1 GHz direct queue queries. Each interval includes four dispatches and the output transition. Values below are per-dispatch medians in microseconds, including that amortized transition. The C/A column divides total interval ticks within one process. The last column is the largest divided by smallest of the three all-A position medians.
+
+| Domain | Process | A indexed | B fixed raw | C cooperative | C/A | A/A positions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse | 1 | 1.696 | 1.524 | 1.432 | 0.8350 | 1.328 |
+| Sparse | 2 | 1.652 | 1.536 | 1.384 | 0.8271 | 1.228 |
+| Sparse | 3 | 1.816 | 1.740 | 1.384 | 0.8224 | 1.272 |
+| Dense | 1 | 13.180 | 11.928 | 2.820 | 0.2151 | 1.061 |
+| Dense | 2 | 13.156 | 12.004 | 2.888 | 0.2153 | 1.070 |
+| Dense | 3 | 13.220 | 11.976 | 2.712 | 0.2028 | 1.068 |
+
+Dense C took less time than either A or B in all 36 treatment blocks. The six order-specific median C/A ratios span 0.198–0.233. Retain the all-A excursions, including 1.71 and 3.78 for C/A labels on dense block 4 in the first two processes. The matched-treatment ratio divided by its all-A ratio has per-process medians 0.214, 0.220 and 0.200. B beat dense A in 35 of 36 blocks. Its 9–11% aggregate reduction is smaller than the pooled all-A absolute B/A p95 of 11.8%. On sparse inputs C beat A in 31 of 36 and B in 23 of 36. Position effects are large compared with those differences. Keep these smaller results exploratory.
+
+The first counter series under mask-native-02 reached the original 32,768-list limit in C after two successful phases. Keep the independent timing logs. Exclude that interrupted counter series. Raise only the number of preallocated receipt rows and the matching parser limit to 131,072 lists. Rebuild to mask-native-03. Require identical CPU receipt, DXIL binaries, list width, duration, guard and readback conditions. The following independent ABCCBA series passed.
+
+| Arm | Dispatches | Whole samples | Timed GPU fraction | Graphics active | SM occupancy | DRAM use | Power getter W | Energy delta / time W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 310,688 | 17 | 96.5% | 98.6% | 28.8% | 1.16% | 166.3 | 191.0 |
+| B | 337,344 | 17 | 96.7% | 98.4% | 28.9% | 1.07% | 161.5 | 180.2 |
+| C | 1,635,936 | 19 | 85.9% | 97.8% | 27.4% | 1.62% | 150.6 | 162.2 |
+| C | 1,635,648 | 19 | 85.8% | 96.7% | 27.0% | 1.62% | 151.5 | 169.5 |
+| B | 336,576 | 17 | 96.5% | 99.3% | 29.1% | 1.23% | 162.1 | 190.3 |
+| A | 309,920 | 17 | 96.5% | 98.1% | 28.7% | 1.19% | 172.7 | 194.4 |
+
+[Counter collection and replay](../../translation_phase_counters.py) use the conservative intersection of both QPC calibrations. Whole intervals cover 93.5–94.3% of each trimmed window. The first A clocks ranged from 1,710 to 2,880 MHz. All later phases stayed between 2,880 and 2,910 MHz. Keep the ramp. The timed fraction divides the sum of measured list spans by the first-to-last GPU span. Faster C spends a larger fraction between measured spans. Power and energy samples are device-wide and have different acquisition behavior. Both series show lower values during C. The magnitude disagrees, so neither is a precise shader-energy measurement. Do not substitute a wattage ratio for performance.
+
+The result supports parallel processing of suitably dense, independent work. C also changes descriptor layout and widens bounded reads. It does not isolate a single instruction optimization. A single integer token suffices for this synthetic consumer. The original consumer requires more data, intervening wave choices and side effects. There is no full-shader, gameplay or native-port result from this experiment.

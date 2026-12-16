@@ -35,3 +35,15 @@ foreach ($arm in 'loop','all','reduce') {
 ~~~
 
 The [cooperative mask traversal](../scripts/native/mask_walk/README.md) measures a separate synthetic workload. Its reference distributes selected indices over the available wave lanes. It cannot certify the ordered floating-point work above or the original shader's memory side effects.
+
+## Device check, 16 December
+
+The [synthetic control and reduction](../crates/larp-shader/src/emit/bitcode/opt/record_reuse_gpu.rs) passed the SDK validator. Both used 32-thread groups, 136-byte and 512-byte records, remap inputs and two consumers of an ordered matrix product. The independent CPU calculation uses exactly representable inputs and covers all 16 pairs of address biases, zero or short views, bypasses, mixed branch choices and an isolated final lane. An explicit test invocation selects the reduction directly. Use separate processes for the two tests.
+
+~~~powershell
+$env:LARP_SHADER_OPT = '512'
+cargo test --locked -p larp-shader --lib --features host -- record_reuse_device_preflight --ignored --nocapture --test-threads=1
+cargo test --locked -p larp-shader --lib --features host -- record_reuse_device_readback --ignored --nocapture --test-threads=1
+~~~
+
+On the RTX 5070 Ti the two synthetic programs had 19 and 9 static raw sites. The pass moved three complete reductions. All 328,960 expected words matched across 40 dispatches including the guard regions. Readback log SHA-256 16c0fa16e8104b95046f163bf337d31f3edeefd287230e86f1a419dedc7b9510. This is an untimed test. The full shader uses additional material conditions, floating-point operations and communication absent from the fixture.

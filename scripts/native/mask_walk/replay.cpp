@@ -377,7 +377,9 @@ void Device::phase(const Traces& answers, U arm) {
         ok(slot.cmd->Close(), "close ring list");
     }
     const char name = char('A' + arm);
-    std::vector<Interval> samples(32768);
+    // The cooperative arm can retire more than 32,768 lists in 2.2 s.
+    // Keep the same ring, work per list, duration and retirement checks.
+    std::vector<Interval> samples(131072);
     const T target = (hz * 2200 + 999) / 1000;
     U issued = 0, retired = 0;
     T busy = 0;
