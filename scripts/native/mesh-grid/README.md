@@ -48,3 +48,32 @@ if ($LASTEXITCODE) { throw 'Device comparison failed' }
 The device path requires native Windows, a high-performance NVIDIA adapter reporting fixed wave32, Shader Model 6.6, binding tier 3, mesh shader support, a blendable R32_FLOAT target, and mesh statistics that include culled primitives. It alternates which arm goes first. Each list uploads both textures and retains all buffers, descriptors, signatures, state and readbacks until its fence completes. Per case the two query slots and two target footprints are disjoint. Both arms must generate the expected counts, produce pixel invocations and match every CPU pixel bit including the clear background.
 
 The test can reveal differences in primitive count, coverage, overlap and vertex position under these inputs. Other vertex attributes are checked in the CPU interpreter. The unmodified mesh modules are paired with a simple counting pixel shader, so the driver's compiler can remove unused exports. The check does not establish full draw fidelity, gameplay performance or parity with a native workload.
+
+## Hardware comparison of retained interpolants
+
+For the [column linker](../../../docs/windows-mesh-columns.md), build with `GRID_ATTRIBUTES`. The original MS in this comparison is the exact earlier packed shared-prefix candidate. Its new sibling writes two fewer scalars. The test PS captures all 19 retained values and the four SV_Position components for every fragment on a fixed 16 × 16 lattice at pixel coordinate 8 modulo 16 in both axes. It still counts coverage over the full surface. The [comparator](fragments.hpp) checks each pixel against independently predicted overlap, sorts complete bit records to allow different atomic insertion order, checks sentinels and tails and compares every component. It tests deliberate sign corruption, a tail overwrite, a missing sentinel and an impossible count. Up to 512 records per sampled pixel are reserved. The admitted fixtures have at most 416.
+
+DXC put TEXCOORD9 in 1.w after COLOR1 shrank, while the production linker preserves 2.z. The [assembler](assemble.cpp) accepts only the exact compact test shader listing, changes just that metadata location and checks the complete resulting module and signed container with the SDK. The original listing, wrong layout and existing outputs must never be silently overwritten. A source or SDK change requires reviewing that pin.
+
+From a fresh x64 SDK directory with the original `$src` and `$lab` variables, use the verified mesh pack and matching column archive.
+
+~~~powershell
+$inputs = "$lab\tests\mesh-grid-03\inputs.bin"
+$mesh = "$lab\tests\columns-archive-02\b7a81f5b96f4ca93.plain.ms"
+dxc.exe -T ps_6_6 -E main -Ges -O3 -WX -D LINKED=0 -Fc attribute0.txt -Fo attribute0.dxil -Fh attribute0.hpp -Vn attribute0 "$src\attributes.hlsl"
+if ($LASTEXITCODE) { throw 'Control shader' }
+dxc.exe -T ps_6_6 -E main -Ges -O3 -WX -D LINKED=1 -Fc attribute1.txt -Fo raw1.dxil "$src\attributes.hlsl"
+if ($LASTEXITCODE) { throw 'Compact shader' }
+cl.exe /nologo /W4 /WX /std:c++20 /EHsc /O2 /utf-8 /Foassemble.obj /Feassemble.exe "$src\assemble.cpp" /link dxcompiler.lib bcrypt.lib
+if ($LASTEXITCODE) { throw 'Assembler build' }
+& .\assemble.exe attribute1.txt
+if ($LASTEXITCODE) { throw 'ABI check' }
+cl.exe /nologo /W4 /WX /std:c++20 /EHsc /O2 /utf-8 /I. /DGRID_ATTRIBUTES /Fogrid.obj /Fegrid.exe "$src\mesh_grid.cpp" /link d3d12.lib dxgi.lib bcrypt.lib
+if ($LASTEXITCODE) { throw 'Test build' }
+& .\grid.exe --cpu $inputs "$mesh.before.dxil" "$mesh.after.dxil"
+if ($LASTEXITCODE) { throw 'CPU validation' }
+& .\grid.exe --gpu $inputs "$mesh.before.dxil" "$mesh.after.dxil"
+if ($LASTEXITCODE) { throw 'Hardware comparison' }
+~~~
+
+The RTX 5070 Ti matched all 1,048,576 coverage checks and all 2,571,802 retained values from 135,358 fragment records per arm across eight cases on 16 December. Results in `tests/attribute-grid-02`. This is a synthetic consumer and one linked mesh program. It does not render the original material, exercise the other linked source, validate gameplay or establish performance.

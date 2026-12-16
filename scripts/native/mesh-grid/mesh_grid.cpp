@@ -16,17 +16,38 @@
 #include <sstream>
 #include <string_view>
 #include "oracle.hpp"
+#include "fragments.hpp"
+#ifdef GRID_ATTRIBUTES
+#include "attribute0.hpp"
+#include "attribute1.hpp"
+#else
 #include "count.hpp"
+#endif
 
 using namespace grid;
 using Microsoft::WRL::ComPtr;
 using Resource = ComPtr<ID3D12Resource>;
 using Stats = D3D12_QUERY_DATA_PIPELINE_STATISTICS1;
 constexpr U statsBase = arms * bytes;
+#ifdef GRID_ATTRIBUTES
+constexpr bool attributes = true;
+constexpr const char* digests[] = {
+    "176c29840a7188561c76231f355597cee6d210bf811eb98175a196de4e9afd8c",
+    "8a9aecc4d5747577fffd9bf0594308863de033c190e5e653724b0e6ad2c78b6e"
+};
+static const D3D12_SHADER_BYTECODE probes[] = {
+    {attribute0, sizeof(attribute0)}, {attribute1, sizeof(attribute1)}
+};
+#else
+constexpr bool attributes = false;
 constexpr const char* digests[] = {
     "a8c7ee53a30bfda6b5b0d163c225360e743418b1c46d3e22ecc921eafddf562e",
     "176c29840a7188561c76231f355597cee6d210bf811eb98175a196de4e9afd8c"
 };
+static const D3D12_SHADER_BYTECODE probes[] = {
+    {count_pixel, sizeof(count_pixel)}, {count_pixel, sizeof(count_pixel)}
+};
+#endif
 constexpr const char* packDigest = "9a36eee03458daaf94108b4cd50de8c69be9245b533aad2fba4d3fd22cd20aea";
 // Separate rational scanline implementation in scanline.py. Require the
 // edge-function images to match before any device work.
@@ -114,6 +135,7 @@ class Device {
     ComPtr<ID3D12QueryHeap> queries;
     std::array<ComPtr<ID3D12PipelineState>, arms> variants;
     Resource target, readback;
+    Resource fragments, zero, captured;
     UINT64 signal = 0;
     UINT step = 0;
 
@@ -170,16 +192,19 @@ class Device {
                 D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS |
                 D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE, i};
         }
-        D3D12_ROOT_PARAMETER1 params[2]{};
+        D3D12_ROOT_PARAMETER1 params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
         params[0].Constants = {0, 0, 8};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
         params[1].DescriptorTable = {3, ranges};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[2].Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
         desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        desc.Desc_1_1 = {2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+        desc.Desc_1_1 = {attributes ? 3u : 2u, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
         ComPtr<ID3DBlob> blob, errors;
         const HRESULT status = D3D12SerializeVersionedRootSignature(&desc, &blob, &errors);
         if (FAILED(status) && errors) std::cerr << static_cast<const char*>(errors->GetBufferPointer());
@@ -211,7 +236,7 @@ class Device {
         Pipeline stream{
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get()},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, {ms.data(), ms.size()}},
-            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, {count_pixel, sizeof(count_pixel)}},
+            {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, probes[arm]},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT_MAX},
             {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster},
@@ -317,9 +342,19 @@ class Device {
         list->ClearRenderTargetView(rtv, clear, 0, nullptr);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         list->SetPipelineState(variants[arm].Get());
+        if constexpr (attributes) {
+            list->CopyBufferRegion(fragments.Get(), 0, zero.Get(), 0, captureBytes);
+            transition(fragments.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->SetGraphicsRootUnorderedAccessView(2, fragments->GetGPUVirtualAddress());
+        }
         list->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, arm);
         list->DispatchMesh(groups, 1, 1);
         list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, arm);
+        if constexpr (attributes) {
+            transition(fragments.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(captured.Get(), UINT64(arm) * captureBytes, fragments.Get(), 0, captureBytes);
+            transition(fragments.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         transition(target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
         src.pResource = target.Get();
@@ -415,6 +450,19 @@ public:
         device->CreateRenderTargetView(target.Get(), nullptr, rtvs->GetCPUDescriptorHandleForHeapStart());
         readback = create(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DIMENSION_BUFFER,
             statsBase + arms * sizeof(Stats), 1, DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_STATE_COPY_DEST);
+        if constexpr (attributes) {
+            constexpr auto buffer = D3D12_RESOURCE_DIMENSION_BUFFER;
+            zero = create(D3D12_HEAP_TYPE_UPLOAD, buffer, captureBytes, 1, DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_STATE_GENERIC_READ);
+            fragments = create(D3D12_HEAP_TYPE_DEFAULT, buffer, captureBytes, 1, DXGI_FORMAT_UNKNOWN,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            captured = create(D3D12_HEAP_TYPE_READBACK, buffer, arms * captureBytes, 1, DXGI_FORMAT_UNKNOWN,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+            const D3D12_RANGE empty{};
+            void* ptr{};
+            ok(zero->Map(0, &empty, &ptr), "fragment clear map");
+            std::memset(ptr, 0, captureBytes);
+            zero->Unmap(0, nullptr);
+        }
     }
 
     void run(const Sample& sample) {
@@ -439,6 +487,15 @@ public:
         ok(list->Close(), "close");
         submitAndWait();
         check(sample);
+        if constexpr (attributes) {
+            Words data(arms * sites * slab);
+            const D3D12_RANGE span{0, arms * captureBytes}, empty{};
+            void* ptr{};
+            ok(captured->Map(0, &span, &ptr), "fragment result map");
+            std::memcpy(data.data(), ptr, span.End);
+            captured->Unmap(0, &empty);
+            checkFragments(sample, data);
+        }
     }
 };
 
@@ -457,7 +514,10 @@ int wmain(int argc, wchar_t** argv) try {
         active += sample.nondegenerate;
     }
     require(total == 1802 && active == 1798, "geometry totals");
-    std::cout << "pixel_sha256=" << sha(count_pixel, ULONG(sizeof(count_pixel))) << "\n";
+    if constexpr (attributes) testFragments();
+    for (const auto& probe : probes)
+        std::cout << "pixel_sha256=" << sha(static_cast<const unsigned char*>(probe.pShaderBytecode),
+            ULONG(probe.BytecodeLength)) << "\n";
     if (gpu) {
         Device runner(modules);
         for (const auto& sample : samples) runner.run(sample);
