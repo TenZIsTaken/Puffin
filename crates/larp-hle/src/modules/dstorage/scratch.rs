@@ -64,6 +64,19 @@ impl Scratch {
     pub(super) fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
     }
+
+    /// A synchronous mip consumer may keep this allocation past release
+    /// of the scheduler's source charge only if Drop would already leave
+    /// exactly this allocation in the worker's bounded idle slots.
+    pub(super) fn retained_on_drop(&self) -> bool {
+        let cap = self.bytes.capacity();
+        (1..=RETAIN_CAP).contains(&cap)
+            && IDLE.try_with(|cell| {
+                let Ok(idle) = cell.try_borrow() else { return false };
+                let slot = self.slot as usize;
+                idle[slot].capacity() == 0 && cap + idle[1 - slot].capacity() <= RETAIN_CAP
+            }).unwrap_or(false)
+    }
 }
 
 impl Deref for Scratch {
@@ -101,6 +114,22 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_storage_never_extends_outliers_or_displaces_an_idle_slot() {
+        let first = Scratch::read(8192).unwrap();
+        assert!(first.retained_on_drop());
+        let address = first.as_ptr();
+        drop(first);
+        let current = Scratch::read(4096).unwrap();
+        assert_eq!(current.as_ptr(), address);
+        assert!(current.retained_on_drop());
+        drop(Scratch::read(512).unwrap());
+        assert!(!current.retained_on_drop());
+        drop(current);
+        assert!(!Scratch::read(RETAIN_CAP + 1).unwrap().retained_on_drop());
+        assert!(!Scratch::read(0).unwrap().retained_on_drop());
+    }
 
     #[test]
     fn simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes() {

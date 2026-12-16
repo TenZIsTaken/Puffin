@@ -688,12 +688,38 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = if let Some(into @ Destination::Buffer(_)) = job.into.as_ref()
+            && storage_direct() && job.request.options & MEMORY_SOURCE == 0
+        {
+            let request = &job.request;
+            let staging = &mut job.staging;
+            let mut completed = false;
+            let result = execute_with(request, Some(into), Some(|bytes: &[u8]| {
+                // The owner of the verified image stays on this worker's
+                // stack. A refusal has no effects and falls through to the
+                // original write, release, landing and status publication.
+                completed = larp_gpu::mips::landed_verified(into, request.destination as usize, bytes, || {
+                    if *staging != 0 {
+                        let mut lanes = scheduler.lock();
+                        lanes.release_staging(staging);
+                        scheduler.wake_staging(&mut lanes);
+                    }
+                });
+                completed
+            }));
+            if completed {
+                // The landing event has already run, including all detiling.
+                drop(job.into.take());
+            }
+            result
+        } else {
+            execute(&job.request, job.into.as_ref())
+        };
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
+            lanes.release_staging(&mut job.staging);
             scheduler.wake_staging(&mut lanes);
         }
         // A read into a mip handle's transient buffer: its bytes are in
@@ -842,8 +868,8 @@ impl Lanes {
         })
     }
 
-    fn release_staging(&mut self, job: &mut Job) {
-        self.staged -= std::mem::take(&mut job.staging);
+    fn release_staging(&mut self, charge: &mut u64) {
+        self.staged -= std::mem::take(charge);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1320,6 +1346,30 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    execute_with(request, into, None::<fn(&[u8]) -> bool>)
+}
+
+fn storage_direct() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(all(windows, not(feature = "diagnostics")))
+            && std::env::var_os("LARP_STORAGE_DIRECT").is_some_and(|v| v == "1")
+            && !larp_core::host::on_wine()
+    })
+}
+
+fn complete_image(request: &Request, image: &[u8], publish: impl FnOnce(&[u8]) -> bool) -> bool {
+    !image.is_empty() && image.len() == request.destination_size as usize && publish(image)
+}
+
+/// Offer only private, fully checked bytes. The callback must consume them
+/// synchronously or decline without publishing. In particular no speculative
+/// store read touches the destination before its CRC and full identity pass.
+fn execute_with(
+    request: &Request,
+    into: Option<&Destination>,
+    handoff: Option<impl FnOnce(&[u8]) -> bool>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1344,6 +1394,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    let handoff = handoff.filter(|_| {
+        options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_)))
+    });
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -1365,6 +1418,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         } else {
             None
         };
+        if let Some(handoff) = handoff
+            && let Some(data) = &bytes
+            && data.retained_on_drop()
+            && complete_image(request, data, handoff)
+        {
+            return Ok(Served::Plain);
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes {
@@ -1379,6 +1439,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     if let Some(result) = inflate_cache::serve(request) {
         let entry = result?;
+        if let Some(handoff) = handoff {
+            // Decoder recovery has different short-output and error
+            // semantics. Only successfully decoded images are eligible.
+            let image: Option<&[u8]> = match &entry {
+                // Decline unshared images. An admitted image can still be
+                // evicted while borrowed, bounded by MAX_RECORD_BYTES on
+                // this worker until the synchronous handoff returns.
+                inflate_cache::Entry::Decoded(data) if std::sync::Arc::strong_count(data) > 1 => Some(data),
+                inflate_cache::Entry::Uncached(data) if data.retained_on_drop() => Some(data),
+                _ => None,
+            };
+            if image.is_some_and(|bytes| complete_image(request, bytes, handoff)) {
+                return Ok(Served::Decoded);
+            }
+        }
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| entry.fill(request, out))
         })?;
@@ -1397,6 +1472,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+        } else if let Some(handoff) = handoff
+            && stored.retained_on_drop()
+            && complete_image(request, bytes, handoff)
+        {
+            return Ok(Served::Stored);
         }
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
@@ -1999,6 +2079,27 @@ mod queue_tests {
         }
     }
 
+    #[test]
+    fn verified_storage_offers_only_the_exact_immutable_image() {
+        let request = test_req(4096, ZLIB);
+        let bytes: Vec<u8> = (0..4098u32).map(|x| (x ^ (x >> 7)) as u8).collect();
+        for bad in [&bytes[1..1], &bytes[1..4096], &bytes[1..]] {
+            assert!(!complete_image(&request, bad, |_| panic!("accepted short or oversized output")));
+        }
+        assert!(!complete_image(&test_req(0, 0), &[], |_| panic!("empty destination")));
+        let image = &bytes[1..4097];
+        let mut called = 0;
+        for decision in [false, true] {
+            assert_eq!(complete_image(&request, image, |got| {
+                called += 1;
+                assert_eq!(got.as_ptr(), image.as_ptr());
+                assert_eq!(got, image);
+                decision
+            }), decision);
+        }
+        assert_eq!(called, 2);
+    }
+
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
             .lanes
@@ -2029,7 +2130,7 @@ mod queue_tests {
         let mut second = lanes.start().unwrap();
         assert_eq!(second.seq, 1);
         assert!(lanes.start().is_none());
-        lanes.release_staging(&mut second);
+        lanes.release_staging(&mut second.staging);
         let compressed = lanes.start().unwrap();
         assert_eq!(compressed.staging, 6 << 20);
         lanes.finish(&second, Ok(()));
@@ -2075,7 +2176,7 @@ mod queue_tests {
         let mut large = lanes.start().expect("first large request allowed");
         assert_eq!(large.lane, 1);
         assert_eq!(lanes.staged, 20 << 20);
-        lanes.release_staging(&mut large);
+        lanes.release_staging(&mut large.staging);
         assert_eq!(lanes.staged, 0);
         assert_eq!(large.staging, 0);
         lanes.finish(&large, Ok(()));
@@ -2652,6 +2753,20 @@ mod queue_tests {
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, ..overflow };
         assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert_eq!(&out, b"ello");
+        // A title-visible destination cannot use the private-buffer path,
+        // even on a fully verified file read. A short read cannot publish.
+        out.fill(0x64);
+        let decline = |_: &[u8]| -> bool { panic!("title destination reached handoff") };
+        assert!(matches!(
+            execute_with(&overflow, Some(&Destination::Title), Some(decline)),
+            Err(END_OF_FILE)
+        ));
+        assert_eq!(out, [0x64; 4]);
+        assert!(matches!(
+            execute_with(&in_range, Some(&Destination::Title), Some(decline)),
+            Ok(Served::Plain)
+        ));
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();

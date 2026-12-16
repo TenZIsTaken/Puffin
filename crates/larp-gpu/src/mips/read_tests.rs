@@ -109,3 +109,124 @@ fn dropping_a_split_read_without_landing_it_leaves_the_change_pending() {
     landed(destination(at, HALF), false);
     release(handle);
 }
+
+#[test]
+fn verified_storage_requires_a_single_complete_current_owner() {
+    let handle = open_volume();
+    let n = 2 * HALF;
+    let at = read_into(handle, 0, n as u64) as usize;
+    let all = destination(at, n);
+    let bytes = vec![0xa7; n];
+    let no = || -> () { panic!("rejected read released staging") };
+    assert!(!landed_verified(&Destination::Title, at, &bytes, no));
+    assert!(!landed_verified(&Destination::Refused, at, &bytes, no));
+    assert!(!landed_verified(&all, at + 1, &bytes, no));
+    assert!(!landed_verified(&all, at, &bytes[1..], no));
+    assert!(!landed_verified(&all, at, &[], no));
+    let other = destination(at, n);
+    assert!(!landed_verified(&all, at, &bytes, no));
+    drop(other);
+    let weak = with_mips(|m| Arc::downgrade(&m.buffers[&at].memory));
+    assert!(!landed_verified(&all, at, &bytes, no));
+    drop(weak);
+    with_mips(|m| {
+        let b = m.buffers.get_mut(&at).unwrap();
+        assert!(b.landed.is_empty() && !b.failed && b.covered == 0);
+        b.change = Some(1);
+    });
+    assert!(!landed_verified(&all, at, &bytes, no));
+    with_mips(|m| {
+        m.buffers.get_mut(&at).unwrap().change = Some(0);
+        mip_record_ref(m, handle).unwrap().changes[0].hosted.as_ref().unwrap().failed_for_test();
+    });
+    assert!(!landed_verified(&all, at, &bytes, no));
+    issued(handle);
+    landed(all, false);
+    assert!(!reads_pending(handle));
+    release(handle);
+}
+
+#[test]
+fn verified_storage_never_claims_split_or_previously_failed_buffers() {
+    let handle = open_volume();
+    let n = 2 * HALF;
+    let at = read_into(handle, 0, n as u64) as usize;
+    let bytes = vec![0x19; n];
+    let no = || -> () { panic!("split read released staging") };
+    let high = destination(at + HALF, HALF);
+    assert!(!landed_verified(&high, at + HALF, &bytes[..HALF], no));
+    let all = destination(at, n);
+    assert!(!landed_verified(&all, at, &bytes, no));
+    issued(handle);
+    landed(high, false);
+    assert_half_pending(handle, at);
+    assert!(!landed_verified(&all, at, &bytes, no));
+    drop(all);
+    assert_half_pending(handle, at);
+    let low = destination(at, HALF);
+    assert!(!landed_verified(&low, at, &bytes[..HALF], no));
+    landed(low, false);
+    assert!(!reads_pending(handle));
+    release(handle);
+}
+
+#[test]
+fn verified_storage_consumes_one_landing_without_writing_the_pool() {
+    let handle = open_volume();
+    let n = 2 * HALF;
+    let at = read_into(handle, 0, n as u64) as usize;
+    let all = destination(at, n);
+    // This is a complete buffer but only part of a volume. Its normal
+    // detile rejects the partial volume before any device access.
+    with_mips(|m| {
+        let shape = mip_record_ref(m, handle).unwrap().changes[0].shape.as_ref().unwrap();
+        assert!(shape.layout().size > n as u64);
+        assert!(shape.layout().desc.dimension == larp_formats::texture::Dimension::Tex3d);
+    });
+    // SAFETY: initialized, exclusively held test allocation, no other writer.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 0x3c, n) };
+    issued(handle);
+    let bytes = vec![0xd2; n + 1];
+    let mut releases = 0;
+    assert!(landed_verified(&all, at, &bytes[1..], || {
+        releases += 1;
+        with_mips(|m| {
+            assert!(!m.buffers.contains_key(&at));
+            assert_eq!(mip_record_ref(m, handle).unwrap().changes[0].open, 1);
+        });
+    }));
+    assert_eq!(releases, 1);
+    assert!(!landed_verified(&all, at, &bytes[1..], || panic!("second landing")));
+    // SAFETY: all still owns the private allocation until it drops below.
+    assert!(unsafe { std::slice::from_raw_parts(at as *const u8, n) }.iter().all(|&v| v == 0x3c));
+    drop(all);
+    assert!(!reads_pending(handle));
+    release(handle);
+}
+
+#[test]
+fn verified_storage_detiles_the_verified_unaligned_body_instead_of_stale_pool_bytes() {
+    let key = [4, 0, 0, 0, 64, 0, 64, 32, 28, 1, 0, 0x109, 0, 0];
+    let shape = crate::texevents::handle_shape(&key, 0).unwrap();
+    let layout = shape.layout();
+    let n = layout.size as usize;
+    let memory = Memory::zeroed(n);
+    let mip = layout.mips[0];
+    let row = (mip.width * layout.desc.element_bytes) as usize;
+    let plane = row * mip.height as usize;
+    let expected: Vec<u8> = (0..plane * mip.depth as usize)
+        .map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8)
+        .collect();
+    let mut record = vec![0x51; n + 2];
+    layout.tile(&mut record[1..=n], 0, 0, &expected, row, plane).unwrap();
+    let mut image = vec![0x66; expected.len()];
+    // SAFETY: independent, initialized and unshared private fixtures.
+    let ordinary = unsafe { memory.bytes(None) };
+    let body = unsafe { memory.bytes(Some(&record[1..=n])) };
+    assert_eq!(body.as_ptr(), record[1..].as_ptr());
+    layout.detile(body, 0, 0, &mut image, row, plane).unwrap();
+    assert_eq!(image, expected);
+    layout.detile(ordinary, 0, 0, &mut image, row, plane).unwrap();
+    assert!(image.iter().all(|v| *v == 0));
+    assert_eq!((record[0], record[n + 1]), (0x51, 0x51));
+}

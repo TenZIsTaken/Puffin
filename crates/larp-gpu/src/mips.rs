@@ -614,6 +614,10 @@ static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| {
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
 
+// Cumulative full-image offers and accepted copies avoided. Independent
+// atomic samples can straddle an event. No addresses or payloads retained.
+static VERIFIED_READS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64, u64)> {
     let pool = POOL.try_lock().ok()?;
     let usage = (pool.bytes, POOL_HITS.load(Relaxed), POOL_MISSES.load(Relaxed), pool.released);
@@ -621,6 +625,10 @@ pub(crate) fn read_pool_usage() -> Option<(usize, u64, u64, u64)> {
     drop(pool);
     if let Some((ticks, (trimmed_bytes, protected_classes))) = stats {
         tracing::info!(ticks, trimmed_bytes, protected_classes, "mip read pool idle trimming");
+    }
+    let [offers, offered_bytes, accepted, accepted_bytes] = VERIFIED_READS.each_ref().map(|n| n.load(Relaxed));
+    if offers != 0 {
+        tracing::info!(offers, offered_bytes, accepted, accepted_bytes, "mip verified storage handoffs");
     }
     Some(usage)
 }
@@ -698,12 +706,15 @@ impl Memory {
         Arc::new(Memory { at, len, cap: len.max(1), pooled: false })
     }
 
-    /// The bytes, to read.
+    /// The complete image. A verified handoff never filled the pooled
+    /// memory, so its stale contents must not be used, even for hashing.
     ///
     /// # Safety
-    /// Every byte has landed: no request writes them but one that brings
-    /// bytes already landed again (said, [`OUTSIDE`]).
-    unsafe fn bytes(&self) -> &[u8] {
+    /// Without a handoff every byte has landed and no request writes it.
+    unsafe fn bytes<'a>(&'a self, verified: Option<&'a [u8]>) -> &'a [u8] {
+        if let Some(bytes) = verified {
+            return bytes;
+        }
         // SAFETY: the allocation lives as long as self. The caller guarantees completion.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
@@ -1422,6 +1433,56 @@ pub fn landed(into: Destination, ok: bool) {
     if hold.len == 0 {
         return;
     }
+    finish_read(&hold, ok, None, || {});
+}
+
+/// A verified, complete private read may use the worker's immutable image
+/// for synchronous detiling. The title was given a real writable allocation
+/// as usual. Only the storage queue writes it and only this module reads it.
+/// A successful handoff consumes the landing event. Drop the hold without
+/// calling `landed` again. False leaves the hold and all coverage untouched.
+/// `ready` relinquishes the source staging charge, exactly once on success,
+/// outside the handles lock and before any upload allocation or detiling.
+pub fn landed_verified(into: &Destination, at: usize, bytes: &[u8], ready: impl FnOnce()) -> bool {
+    let Destination::Buffer(hold) = into else { return false };
+    if bytes.is_empty() || at != hold.memory.at as usize || hold.from != 0
+        || bytes.len() != hold.len || hold.len != hold.memory.len || kept_check()
+    {
+        return false;
+    }
+    VERIFIED_READS[0].fetch_add(1, Relaxed);
+    VERIFIED_READS[1].fetch_add(bytes.len() as u64, Relaxed);
+    let accepted = finish_read(hold, true, Some(bytes), ready);
+    if accepted {
+        VERIFIED_READS[2].fetch_add(1, Relaxed);
+        VERIFIED_READS[3].fetch_add(bytes.len() as u64, Relaxed);
+    }
+    accepted
+}
+
+// Called under the same write lock that removes the completed Buffer.
+// destination() can clone a new hold only via the locked map. With only
+// the map and this request left, no third request can be writing, queued
+// or racing through its own landed(). An earlier split or failed request
+// can have left the map's Arc as the last owner, so check that separately.
+fn exclusive_read(m: &Mips, hold: &Hold) -> bool {
+    let Some(b) = m.buffers.get(&(hold.memory.at as usize)) else { return false };
+    if !Arc::ptr_eq(&b.memory, &hold.memory) || Arc::strong_count(&b.memory) != 2
+        || Arc::weak_count(&b.memory) != 0 || b.failed || b.covered != 0
+        || !b.landed.is_empty() || b.check.is_some()
+    {
+        return false;
+    }
+    let Some(id) = b.change else { return false };
+    let Ok(r) = mip_record_ref(m, b.handle) else { return false };
+    let Some(c) = r.changes.iter().find(|c| c.id == id) else { return false };
+    // Leave late adoption and incomplete or failed creation on the
+    // ordinary path. An accepted change must proceed straight to detile.
+    c.open != 0 && !c.found && c.shape.is_some() && c.hosted.as_ref().is_some_and(|h| !h.unmade())
+        && !(c.issued && c.open == 1 && c.late_hit(&m.store, &r.key))
+}
+
+fn finish_read(hold: &Hold, ok: bool, verified: Option<&[u8]>, ready: impl FnOnce()) -> bool {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
@@ -1430,7 +1491,14 @@ pub fn landed(into: Destination, ok: bool) {
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
     let mut pending = None;
+    let mut accepted = verified.is_none();
     let complete = with_mips(|m| {
+        if verified.is_some() {
+            if !exclusive_read(m, hold) {
+                return None;
+            }
+            accepted = true;
+        }
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
         // byte of it had landed before, all this request's among them.
@@ -1507,8 +1575,12 @@ pub fn landed(into: Destination, ok: bool) {
         pending = advance_ready(&mut m.store, handle, r);
         None
     });
+    if !accepted {
+        return false;
+    }
+    ready();
     confirm_allocations(pending);
-    let Some((b, work)) = complete else { return };
+    let Some((b, work)) = complete else { return true };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
@@ -1523,15 +1595,16 @@ pub fn landed(into: Destination, ok: bool) {
         }
         None => None,
     };
-    // SAFETY: every byte of it has landed.
-    let bytes = unsafe { b.memory.bytes() };
+    // SAFETY: a complete, immutable handoff or every ordinary byte landed.
+    // Both detile paths consume their source synchronously.
+    let bytes = unsafe { b.memory.bytes(verified) };
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
-            return;
+            return true;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
@@ -1585,6 +1658,7 @@ pub fn landed(into: Destination, ok: bool) {
         pending = advance_ready(&mut m.store, handle, r);
     });
     confirm_allocations(pending);
+    true
 }
 
 /// Help the drain resolve large bursts without waiting for a single

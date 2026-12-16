@@ -755,6 +755,10 @@ impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.record[self.start..]
     }
+
+    pub(super) fn retained_on_drop(&self) -> bool {
+        self.record.retained_on_drop()
+    }
 }
 
 /// Why a stored result was not served: this thread lacks a data file handle
@@ -1227,6 +1231,30 @@ mod tests {
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn verified_storage_offers_crc_checked_payload_only_and_no_record_padding() {
+        let dir = TempDir::new("verified");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("a.rpf");
+        let image: Vec<u8> = (0..65536u32).map(|x| (x ^ (x >> 9)) as u8).collect();
+        let entry = make_entry(&file, 0x4520, &image);
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        let wanted = Wanted { key: entry.key, file: &file };
+        let loc = store.index.read().unwrap()[&entry.key];
+        let offered = wanted.get_from(&store).expect("verified hit");
+        assert!(offered.retained_on_drop());
+        assert_eq!(offered.bytes(), &image);
+        let last = loc.offset + loc.record_len() - 1;
+        let changed = image[image.len() - 1] ^ 1;
+        write_all_at(&files.data, &[changed], last).unwrap();
+        // Changing the backing after verification cannot alter the owner.
+        assert_eq!(offered.bytes(), &image);
+        drop(offered);
+        assert!(wanted.get_from(&store).is_none());
+        assert!(!store.index.read().unwrap().contains_key(&entry.key));
     }
 
     #[test]
