@@ -101,6 +101,8 @@ pub(crate) mod prefix;
 mod trace;
 mod work;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod terminal;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod work_trace;
 use trace::RecordingTrace;
 pub(crate) use trace::gaps;
@@ -2655,13 +2657,17 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool, retired: &mut wo
     let mut packets = crate::draw::packets::chunk();
     #[cfg(feature = "replay")]
     let mut mesh_runs = crate::draw::mesh_runs::chunk();
+    // Observers bracket individual calls, including the draw following a
+    // setter span. Never consume a second step inside their first guard.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let direct = packets.is_none() && mesh_runs.is_none() && terminal::enabled();
     while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
-        // state_run and templates consume only state_bind successors.
-        // Their whole span remains inside this one CPU-only setter step.
+        // An observed span contains setters only. Direct issue of a final
+        // draw or dispatch is restricted to unobserved chunks above.
         #[cfg(feature = "replay")]
         let _observation = packets.as_mut().and_then(|c| packet_steps::observe(c, op, w, abandoned));
         #[cfg(feature = "replay")]
@@ -2682,16 +2688,22 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool, retired: &mut wo
             continue;
         }
         if state_bind(op) {
-            with_state(list, |_, s| {
+            with_state(list, |_host, s| {
                 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
                 if let Some(templates) = templates.as_mut() {
                     // Include the header just consumed. The first setter
                     // already counted against the next abandonment poll.
                     let start = words.len() - stream.0.len() - w.len() - 1;
                     templates.run(s, &words[start..], (op, w), &mut stream, &mut calls);
-                    return;
+                } else {
+                    state_run((op, w), &mut stream, &mut calls, |op, w| bind_state(s, op, w));
                 }
+                #[cfg(any(not(feature = "replay"), feature = "diagnostics"))]
                 state_run((op, w), &mut stream, &mut calls, |op, w| bind_state(s, op, w));
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if direct && let Some(command) = terminal::take(&mut stream, &mut calls, retired) {
+                    command.issue(_host, s);
+                }
             });
             continue;
         }
