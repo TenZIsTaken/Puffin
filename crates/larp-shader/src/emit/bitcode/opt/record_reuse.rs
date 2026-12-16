@@ -6,6 +6,10 @@
 use super::{Bin, Effect, FxHashMap, Key, Module, Op, Tree, V};
 use std::sync::OnceLock;
 
+#[cfg(all(test, windows, feature = "host"))]
+#[path = "record_reuse_gpu.rs"]
+mod gpu;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Loop,
