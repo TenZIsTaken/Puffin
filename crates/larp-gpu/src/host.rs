@@ -27,6 +27,8 @@ pub(crate) use larp_core::host::on_wine;
 mod cardwait;
 mod dependency_plan;
 mod framecost;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod record_arena;
 mod stream_close;
 mod sweepfree;
 mod twin_cost;
@@ -2603,6 +2605,8 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
 const DIRTY_GPU_WRITES: u16 = 1 << 14;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+const DIRTY_RECORDS: u16 = 1 << 15;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -2638,6 +2642,9 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Optional direct mesh CBVs, with no scratch or descriptor allocations.
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    records: Mutex<record_arena::Arena>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -8367,6 +8374,8 @@ impl Host {
                 used_lately_copy: Default::default(),
                 used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                records: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
@@ -13156,6 +13165,10 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(&mut scratch.chunks);
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if dirty & DIRTY_RECORDS != 0 {
+            self.records.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -16148,6 +16161,8 @@ impl Meter {
             crate::submitzones::report(times.len());
             dependency_plan::report();
             TitleCloses::report(times.len());
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            record_arena::report();
             if crate::cardzones::draws_by_pipeline() {
                 crate::draw::promoted_srv_report(times.len() as f64);
             }
