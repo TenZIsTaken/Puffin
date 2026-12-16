@@ -5,25 +5,43 @@
 use super::{Bin, Module, Op, Term, V, for_each_operand, pred, successors};
 use std::sync::OnceLock;
 
+mod routes;
 #[cfg(test)]
 mod tests;
+mod wave;
 
 const SIZE: usize = 32;
 const NAME: &str = "puffin.select.0";
 
 pub(in crate::emit) fn run(m: &mut Module) {
-    static ACTIVE: OnceLock<bool> = OnceLock::new();
-    if !*ACTIVE.get_or_init(|| std::env::var("LARP_SCALAR_SELECTOR").as_deref() == Ok("1"))
+    static ACTIVE: OnceLock<(bool, bool, bool)> = OnceLock::new();
+    let &(scalar, voted, routes) = ACTIVE.get_or_init(|| {
+        let setting = std::env::var("LARP_SCALAR_SELECTOR");
+        let routes = setting.as_deref() == Ok("routes");
+        (
+            routes || setting.as_deref() == Ok("1"),
+            std::env::var("LARP_WAVE_SELECTOR").as_deref() == Ok("1"),
+            routes,
+        )
+    });
+    if !(scalar || voted)
         || !cfg!(windows)
         || larp_core::host::on_wine()
         || !crate::emit::lower::host_nvidia()
         || crate::emit::lower::host_max_wave() != 32
-        || !crate::emit::lower::host_uses_wave32()
     {
         return;
     }
     let hash = crate::emit::by_hash::current_hash();
-    if !matches!(hash, 0x5cf00dc39042edaf | 0x940c2635dc1312f4) {
+    // Lane pairs lower a logical wave64 before packing it onto a physical
+    // wave32. host_uses_wave32() deliberately reports false in that scope.
+    if voted && hash == 0xbe6ce5d849d51127 && crate::emit::lower::in_lane_pairs() {
+        return wave::run(m);
+    }
+    if !scalar
+        || !crate::emit::lower::host_uses_wave32()
+        || !matches!(hash, 0x5cf00dc39042edaf | 0x940c2635dc1312f4)
+    {
         return;
     }
     if let Some(plan) = plan(m) {
@@ -32,7 +50,7 @@ pub(in crate::emit) fn run(m: &mut Module) {
             "scalar selector {hash:016x} branches={} keys={SIZE}",
             plan.cases
         );
-        plan.apply(m);
+        plan.apply(m, routes);
     }
 }
 
@@ -242,8 +260,9 @@ fn region(m: &Module, head: usize, key: V, live: &[bool], incoming: &[u32]) -> O
 }
 
 impl Plan {
-    fn apply(self, m: &mut Module) {
+    fn apply(self, m: &mut Module, classify: bool) {
         debug_assert!((16..SIZE).contains(&self.cases));
+        let route = classify.then(|| routes::plan(m, &self)).flatten();
         let init: Vec<_> = self.table.into_iter().map(|n| m.i32(n)).collect();
         let ty = m.array(SIZE as u32, m.type_of(self.key));
         let aggregate = m.aggregate(ty, &init);
@@ -252,8 +271,15 @@ impl Plan {
         let ptr = m.element(self.head, global, self.key);
         let value = m.load(self.head, ptr);
         m.blocks[self.head].term = Some(Term::Br(self.join));
+        let mut extra = Vec::new();
+        if let Some(route) = route {
+            route.apply(m, self.key, value, &mut extra);
+        }
         let mut replacements = vec![None; m.insts.len()];
         replacements[self.phi as usize] = Some(value);
+        for (id, value) in extra {
+            replacements[id as usize] = Some(value);
+        }
         m.rewrite_values(&replacements);
         m.drop_dead();
     }

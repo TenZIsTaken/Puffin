@@ -54,7 +54,7 @@ fn exact_for_all_masked_keys_even_with_negative_words_and_reordered_phi() {
             assert_eq!(p.table[i], expected);
         }
         let key = p.key;
-        p.apply(&mut m);
+        p.apply(&mut m, false);
         assert!(plan(&m).is_none());
         assert_eq!(m.reached().into_iter().filter(|b| *b).count(), 2);
         assert!(m.blocks[1].phis.is_empty());
