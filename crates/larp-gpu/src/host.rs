@@ -26,6 +26,8 @@ pub(crate) use larp_core::host::on_wine;
 
 mod cardwait;
 mod dependency_plan;
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+mod early_copy_test;
 mod framecost;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod record_arena;

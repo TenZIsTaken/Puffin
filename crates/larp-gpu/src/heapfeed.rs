@@ -3866,6 +3866,44 @@ impl<W: FnOnce()> Drop for WriterJoin<W> {
     }
 }
 
+/// Device fixture only. Exercise the same record/join guard and final
+/// writer handoff without announcing a title heap or advancing its epochs.
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) fn test_record_before_writer<T>(record: impl FnOnce() -> T, write: impl FnOnce() + Send) -> T {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    let writing = AtomicUsize::new(1);
+    let waiters = WriterWaiters(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        let (release, start) = std::sync::mpsc::channel();
+        let (pending, barrier) = (&writing, &waiters);
+        let worker = scope.spawn(move || {
+            // Even a test assertion or a disconnected producer must wake
+            // the waiter. Propagate the panic after the scoped join.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                assert_eq!(start.recv_timeout(std::time::Duration::from_secs(3)), Ok(true));
+                write();
+            }));
+            barrier.finish(pending, crate::fence::wake_address);
+            result
+        });
+        let closed = std::cell::Cell::new(false);
+        let gate = WriterJoin::new(true, || {
+            let _ = release.send(closed.get());
+            waiters.wait(&writing);
+        });
+        let prepared = gate.prepare(|| {
+            let commands = record();
+            closed.set(true);
+            Some(commands)
+        });
+        assert_eq!(writing.load(Ordering::Acquire), 0);
+        if let Err(error) = worker.join().unwrap() {
+            resume_unwind(error);
+        }
+        prepared.expect("early recording was bypassed")
+    })
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue. Only the
 /// metadata-only COPY list recorder may run ahead of the writer join. It
