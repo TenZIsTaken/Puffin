@@ -232,6 +232,82 @@ fn recordings(keys: &str) -> (Vec<(&str, &str)>, HashMap<String, Vec<u8>>) {
 }
 
 #[test]
+#[ignore = "trusted mesh/pixel sources, SDK validation and a new private dump directory"]
+fn archived_column_pairs() {
+    let mut check = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let keys = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let (pairs, data) = recordings(&keys);
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_COLUMN_DIR").unwrap());
+    assert!(dir.is_absolute());
+    std::fs::create_dir(&dir).unwrap();
+    let mut seen = HashSet::new();
+    for (first, pixel) in pairs {
+        assert!(seen.insert(first));
+        let geometry = emit::translate(&data[first]).unwrap();
+        verify(&mut check, &geometry);
+        assert_eq!(geometry.stage, HwStage::Ms);
+        eprintln!(
+            "layout {first} root={} width={} indexed={}",
+            geometry.root_dwords(),
+            geometry.user_data_dwords(),
+            geometry.indexed_srv_inputs().unwrap().len()
+        );
+        for row in &geometry.user_data {
+            eprintln!(
+                "row {first} index={} slot={} root={:?} dword={}",
+                row.index, row.slot, row.root, row.dword
+            );
+        }
+        for (quad, label) in [(false, "plain"), (true, "quad")] {
+            let ps = if quad {
+                emit::translate_quad_masked(&data[pixel])
+            } else {
+                emit::translate(&data[pixel])
+            }
+            .unwrap();
+            verify(&mut check, &ps);
+            let save = |stage: &str, arm: &str, shader: &HostShader| {
+                std::fs::write(
+                    dir.join(format!("{first}.{label}.{stage}.{arm}.dxil")),
+                    &shader.dxil,
+                )
+                .unwrap();
+            };
+            save("ms", "before", &geometry);
+            save("ps", "before", &ps);
+            let estimate = emit::mesh_column_savings(&geometry.dxil, &ps.dxil).unwrap();
+            let result =
+                emit::link_mesh_columns(&data[first], &data[pixel], &geometry.dxil, &ps.dxil, quad)
+                    .unwrap();
+            eprintln!("component link {first}+{pixel} {label} declared reduction {estimate}");
+            assert_eq!(
+                estimate,
+                match &first[..4] {
+                    "4d13" => 0,
+                    "adc5" => 2048,
+                    "b7a8" => 1024,
+                    _ => panic!("unexpected pair"),
+                }
+            );
+            if let Some((ms, consumer, bytes)) = result {
+                assert_ne!(bytes, 0);
+                assert_eq!(bytes, estimate);
+                for (stage, before, after) in [("ms", &geometry, &ms), ("ps", &ps, &consumer)] {
+                    verify(&mut check, after);
+                    assert_eq!(metadata(before), metadata(after));
+                    save(stage, "after", after);
+                }
+            } else {
+                assert_eq!(estimate, 0);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3);
+}
+
+#[test]
 #[ignore = "selected trusted stage records and fresh private directory for SDK inspection"]
 fn archived_packed_records() {
     let sdk = Validator::default_path().unwrap();

@@ -5128,7 +5128,7 @@ impl<'a> Lower<'a> {
                 .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
                 .count()
                 >= 2;
-        if larp_core::host::on_macos() {
+        if larp_core::host::on_macos() || super::mesh_link::columns_active() {
             super::mesh_link::apply(&mut self.s).map_err(|w| unsupported(0, w))?;
         }
         self.s.samplers = self.samplers.len() as u32;

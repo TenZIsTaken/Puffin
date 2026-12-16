@@ -13,6 +13,10 @@ use super::{
 use crate::dxbc::u32_at;
 use crate::{Container, FourCC, ShaderError};
 
+mod columns;
+pub use columns::{link_mesh_columns, mesh_column_savings};
+pub(super) use columns::active as columns_active;
+
 /// Opt-in declared-signature pruning for mesh+pixel pipelines.
 pub fn mesh_declared_prune_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -399,6 +403,10 @@ fn unread_columns(
     {
         return Vec::new();
     }
+    partial_reads(shader, inputs)
+}
+
+fn partial_reads(shader: &Shader, inputs: &[SigElement]) -> Vec<(usize, u8)> {
     let unread = |(at, o): (usize, &SigElement)| {
         if o.kind != 0 || o.half || o.row.is_none() || o.cols == 0 {
             return None;
@@ -425,12 +433,14 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'stat
     } else {
         Vec::new()
     };
-    let packed = if further {
+    let packed = if columns_active() {
+        partial_reads(shader, inputs)
+    } else if further {
         unread_columns(shader, inputs, &narrowed)
     } else {
         Vec::new()
     };
-    if further {
+    if further || columns_active() {
         let name = |&(at, mask): &(usize, u8)| Packed {
             name: shader.outputs[at].name.clone(),
             index: shader.outputs[at].index,
