@@ -1075,6 +1075,11 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            if self.threads.is_some() && !self.pixel && self.mesh.is_none()
+                && self.geometry.is_none() && passes & super::bitcode::opt::DEAD != 0
+            {
+                super::bitcode::opt::selector::run(&mut self.m);
+            }
             if self.pixel
                 && self.flags & flags::BARYCENTRICS != 0
                 && larp_core::host::on_macos()

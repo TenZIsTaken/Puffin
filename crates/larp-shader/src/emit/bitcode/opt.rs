@@ -71,6 +71,7 @@ pub(in crate::emit) mod mesh_schedule;
 pub(in crate::emit) mod mesh_shared_prefix;
 pub(in crate::emit) mod repeat_fuse;
 pub(in crate::emit) mod select_raw;
+pub(in crate::emit) mod selector;
 mod metal_interpolation;
 mod packed;
 mod predicate;
