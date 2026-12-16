@@ -33,3 +33,5 @@ Build defensible independent native workloads where a direct comparison is unava
 Use the 4K display for all visible testing. Leave the 1440p display off. The established comparison renders at 2560×1440 on the 4K display. Preserve settings and avoid quality reductions, frame generation, driver changes, hardware tuning and skipped work. The operator has undervolted both processors. Reported full loads are around 220 W on the GPU, up to 250 W under unusually heavy load, and around 100 W on the CPU. Preserve those profiles. Power is a diagnostic signal, never a target by itself.
 
 Protect the game installation, user saves, caches and known-good builds. Use isolated copies. Keep game-derived data, traces and captures private. Experiments remain opt-in until validated.
+
+The operator reported on 16 December that they were away from the office and following the project from their phone. Handle unattended tests autonomously while this applies. Keep focus, display and input validation automatic. There is no need to ask the operator to leave the mouse alone. Retain the evidence standards and batch testing cadence.
