@@ -27,6 +27,7 @@ pub(crate) use larp_core::host::on_wine;
 mod cardwait;
 mod dependency_plan;
 mod framecost;
+mod stream_close;
 mod sweepfree;
 mod twin_cost;
 pub(crate) mod sendprep;
@@ -2806,6 +2807,38 @@ fn parallel_close() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_PARALLEL_CLOSE").is_some_and(|v| v == "1"))
 }
 
+fn streaming_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_STREAM_CLOSE").is_some_and(|v| v == "1"))
+}
+
+type CloseStream<'a> =
+    stream_close::Stream<'static, &'a HostList, ID3D12GraphicsCommandList, windows::core::Error>;
+static STREAM_CLOSE_TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn close_stream<'a>(timed: bool) -> Option<CloseStream<'a>> {
+    static WORKER: OnceLock<Option<stream_close::Worker<ID3D12GraphicsCommandList, windows::core::Error>>> =
+        OnceLock::new();
+    let worker = WORKER
+        .get_or_init(|| {
+            let worker = stream_close::Worker::start(frame_thread, |list| close_title_native(&list));
+            if worker.is_none() {
+                tracing::warn!("LARP_STREAM_CLOSE worker unavailable, closing on the submitter");
+            }
+            worker
+        })
+        .as_ref()?;
+    Some(CloseStream::new(
+        worker,
+        |title| {
+            title.closed_side(LEASE_LIST);
+            title.unpark_closed();
+        },
+        title_close_failed,
+        timed,
+    ))
+}
+
 fn close_timings() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_SUBMIT_TIMINGS").is_some_and(|v| v == "1"))
@@ -2848,19 +2881,25 @@ struct TitleCloses<'a> {
     parallel: bool,
     timed: bool,
     pending: smallvec::SmallVec<[&'a HostList; 16]>,
+    stream: Option<CloseStream<'a>>,
 }
 
 impl<'a> TitleCloses<'a> {
     fn new(unique_late_titles: bool, runs: usize) -> Self {
         // One title must follow the last eligible recording. The final
         // title and value-write boundaries retain their usual inline path.
-        let parallel = unique_late_titles && runs > MIN_PARALLEL_CLOSES && parallel_close()
-            && !cfg!(feature = "diagnostics") && !larp_tracy::connected();
-        Self { parallel, timed: close_timings(), pending: smallvec::SmallVec::new() }
+        let eligible = unique_late_titles && runs > MIN_PARALLEL_CLOSES && !cfg!(feature = "diagnostics");
+        let parallel_requested = eligible && parallel_close();
+        let stream_requested = eligible && !parallel_requested && streaming_close();
+        let allowed = (parallel_requested || stream_requested) && !larp_tracy::connected();
+        let parallel = parallel_requested && allowed;
+        let timed = close_timings();
+        let stream = if stream_requested && allowed { close_stream(timed) } else { None };
+        Self { parallel, timed, pending: smallvec::SmallVec::new(), stream }
     }
 
     fn finished_recording(&mut self, title: &'a HostList, appended: bool) {
-        if !self.parallel && !self.timed {
+        if !self.parallel && !self.timed && self.stream.is_none() {
             title.finish_pending_close();
             return;
         }
@@ -2872,7 +2911,15 @@ impl<'a> TitleCloses<'a> {
             }
         }
         title.finish_native_recording();
-        if self.parallel {
+        if let Some(stream) = &mut self.stream {
+            // Following maintenance and timestamp resolves are final. Send
+            // only the native Close, keeping this recording leased here.
+            let start = self.timed.then(std::time::Instant::now);
+            stream.push(title, title.list.clone());
+            if let Some(start) = start {
+                CLOSE_TOTALS[2].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        } else if self.parallel {
             debug_assert!(self.pending.len() < MOST_PENDING_CLOSES);
             debug_assert!(!self.pending.iter().any(|p| std::ptr::eq(*p, title)));
             self.pending.push(title);
@@ -2892,6 +2939,20 @@ impl<'a> TitleCloses<'a> {
     }
 
     fn join(self) {
+        if let Some(stream) = self.stream {
+            let start = self.timed.then(std::time::Instant::now);
+            let stats = stream.join();
+            if let Some(start) = start {
+                // Preserve the submitter wall-time accounting, including
+                // the dispatch and join costs of the streamed path.
+                CLOSE_TOTALS[2].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let totals = [stats.worker, stats.worker_ns, stats.declined, stats.reclaimed, stats.wait_ns, stats.inline_ns];
+                for (count, n) in STREAM_CLOSE_TOTALS.iter().zip(totals) {
+                    count.fetch_add(n, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         if self.pending.len() < MIN_PARALLEL_CLOSES {
             for &title in &self.pending {
                 self.close_one(title);
@@ -2928,6 +2989,15 @@ impl<'a> TitleCloses<'a> {
             late_heap_pairs = LATE_HEAP_PAIRS.swap(0, Ordering::Relaxed),
             "submission title close totals"
         );
+        if streaming_close() {
+            let [worker, worker_ns, declined, reclaimed, wait_ns, synchronous_ns] =
+                STREAM_CLOSE_TOTALS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+            tracing::info!(
+                frames, worker, declined, reclaimed,
+                worker_us = worker_ns / 1000, wait_us = wait_ns / 1000, synchronous_us = synchronous_ns / 1000,
+                "submission streamed title closes"
+            );
+        }
     }
 }
 
@@ -18893,6 +18963,8 @@ mod group_plan_tests {
     fn parallel_close_rejects_repeats_and_small_submissions() {
         assert!(!TitleCloses::new(false, MOST_PENDING_CLOSES).parallel);
         assert!(!TitleCloses::new(true, MIN_PARALLEL_CLOSES).parallel);
+        assert!(TitleCloses::new(false, MOST_PENDING_CLOSES).stream.is_none());
+        assert!(TitleCloses::new(true, MIN_PARALLEL_CLOSES).stream.is_none());
     }
 
     #[test]
@@ -18940,12 +19012,25 @@ mod group_plan_tests {
     #[test]
     #[ignore = "fresh D3D12 process with parked title lists, run alone"]
     fn hardware_parallel_close_keeps_final_tail_and_reuses_closed_lists() {
+        exercise_parked_closes(false);
+    }
+
+    #[test]
+    #[ignore = "fresh D3D12 process with parked title lists, run alone"]
+    fn hardware_stream_close_keeps_final_tail_and_reuses_closed_lists() {
+        exercise_parked_closes(true);
+    }
+
+    fn exercise_parked_closes(streaming: bool) {
         let device = offline_host().expect("hardware device");
         assert!(late() && !dred_on());
         let lists: Vec<_> = (0..24).map(|_| device.new_closed_list_for(false).unwrap()).collect();
         let initial = PENDING_CLOSES.load(Ordering::Relaxed);
         for count in [2, MIN_PARALLEL_CLOSES, MIN_PARALLEL_CLOSES + 1, 24, 24] {
-            let mut closes = TitleCloses { parallel: true, timed: false, pending: smallvec::SmallVec::new() };
+            let stream = streaming.then(|| close_stream(false).expect("native close worker"));
+            let mut closes = TitleCloses {
+                parallel: !streaming, timed: false, pending: smallvec::SmallVec::new(), stream,
+            };
             for list in &lists[..count] {
                 list.reset();
                 list.note_gpu_barrier_work();
@@ -18958,7 +19043,12 @@ mod group_plan_tests {
                 crate::barriers::sync_on(&list.list7);
                 closes.finished_recording(list, true);
             }
-            assert_eq!(PENDING_CLOSES.load(Ordering::Relaxed), initial + count);
+            if streaming {
+                // The final list and at most one streamed close remain.
+                assert!((initial + 1..=initial + 2).contains(&PENDING_CLOSES.load(Ordering::Relaxed)));
+            } else {
+                assert_eq!(PENDING_CLOSES.load(Ordering::Relaxed), initial + count);
+            }
             closes.join();
             assert!(earlier.iter().all(|l| !l.pending_close()));
             assert!(tail.pending_close());

@@ -224,6 +224,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where recorded command lists close and when they reach the queue.
     // Keep these exact so new submission switches are hashed by default.
     "LARP_PARALLEL_CLOSE",
+    "LARP_STREAM_CLOSE",
     "LARP_COALESCE_SENDS",
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_BACKLOG",
@@ -934,6 +935,7 @@ mod tests {
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_LISTS_TOGETHER", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_SUBMIT_AHEAD", "LARP_SUBMIT_TIMINGS", "LARP_PARALLEL_CLOSE", "LARP_COALESCE_SENDS",
+            "LARP_STREAM_CLOSE",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_BACKLOG", "LARP_RR_PREWARM_SR_SMALL",
             "LARP_RECYCLE_SPARE_HOSTS",
