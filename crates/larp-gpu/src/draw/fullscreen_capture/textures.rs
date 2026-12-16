@@ -6,9 +6,10 @@
 //! Never transition a source. A predecessor recording can still be
 //! unsubmitted, and another queue may concurrently read the same SRV.
 //! A locally guessed before/after layout would not preserve those reads.
-//! If a layout cannot yet be established, an untouched non-aliased input
-//! may instead be checked and copied at the head of this exact recording
-//! at submission. Only an actual read-only layout can take this path.
+//! Only an explicit local barrier for each selected title subresource
+//! can prove the inline layout. Untouched non-aliased inputs must instead
+//! be checked and copied at the head of this recording at submission.
+//! Only an actual read-only layout can take this path.
 
 mod inherited;
 pub(crate) use inherited::note_split;
@@ -239,6 +240,49 @@ enum Path {
     Inherited,
 }
 
+// A submitted snapshot at recording time is neither a positive nor a
+// negative layout witness. Use the last local LayoutAfter for each slice.
+// Only a backing with *no* local barriers may use the submission helper.
+fn title_path(
+    r: &Region,
+    entries: &[([u32; 6], u32)],
+) -> Result<Path, (u32, Option<u32>)> {
+    let [mips, slices, planes] = r.shape;
+    let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
+    let Some(count) = count.filter(|&n| n > 0 && r.slices > 0) else {
+        return Err((r.first, None));
+    };
+    for &(range, _) in entries {
+        let fits = |at: u32, n: u32, limit: u32| {
+            n != 0 && at.checked_add(n).is_some_and(|end| end <= limit)
+        };
+        let valid = if range[1] == 0 {
+            range[0] == u32::MAX || range[0] < count
+        } else {
+            fits(range[0], range[1], mips)
+                && fits(range[2], range[3], slices)
+                && fits(range[4], range[5], planes)
+        };
+        if !valid {
+            return Err((r.first, None));
+        }
+    }
+    for sub in r.indices() {
+        if sub >= count {
+            return Err((sub, None));
+        }
+        if !entries.is_empty() {
+            let last = entries.iter().rev().find_map(|&(range, layout)| {
+                barriers::subresource_in_range(r.shape, range, sub).then_some(layout)
+            });
+            if !last.is_some_and(readable_layout) {
+                return Err((sub, last));
+            }
+        }
+    }
+    Ok(if entries.is_empty() { Path::Inherited } else { Path::Inline })
+}
+
 fn check(list: &HostList, owner: &Lease, r: &Region, input: Option<usize>) -> Result<Path, &'static str> {
     if list.compute || list.queries().open() {
         return Err("texture requires graphics outside queries");
@@ -256,30 +300,25 @@ fn check(list: &HostList, owner: &Lease, r: &Region, input: Option<usize>) -> Re
                 // exact combined state when used via its current SRV.
                 Some(READ) => Ok(Path::Inline),
                 Some(_) => Err("texture legacy rest cannot prove copy source"),
-                // barriers::side maps the title's shader-resource layout to
-                // generic read. layout_of_now alone can be stale across
-                // unsubmitted lists. Use it only as an additional veto,
-                // together with this draw's actual, already-bound SRV.
                 None => {
-                    for sub in r.indices() {
-                        let layout = list.layout_of_now(t, sub);
-                        if layout.is_some_and(readable_layout) {
-                            continue;
-                        }
+                    let entries = list.capture_local_layouts(t).ok_or("texture barrier identity")?;
+                    let path = title_path(r, &entries).map_err(|(sub, layout)| {
+                        tracing::warn!(list = list.id(), ?input, sub, ?layout, format = r.format,
+                            "fullscreen local texture layout refused");
+                        "texture layout cannot prove simultaneous copy read"
+                    })?;
+                    if path == Path::Inherited {
                         let isolated = crate::poolheap::outside_pool(&t.texture);
-                        let inherited = list.capture_inherited_read(t);
-                        if layout.is_some() && isolated && inherited {
-                            // Never issue an inline command under this proof.
-                            // Recheck *every* selected subresource at submit.
-                            tracing::info!(list = list.id(), ?input, sub, ?layout,
-                                "fullscreen texture awaiting submitted layout");
-                            return Ok(Path::Inherited);
+                        let untouched = list.capture_inherited_read(t);
+                        if !isolated || !untouched || r.indices().any(|sub| t.layout_of(sub).is_none()) {
+                            tracing::warn!(list = list.id(), ?input, isolated, untouched, format = r.format,
+                                "fullscreen inherited texture prefix refused");
+                            return Err("texture prefix cannot prove unchanged read");
                         }
-                        tracing::warn!(list = list.id(), ?input, sub, ?layout, isolated, inherited,
-                            format = r.format, "fullscreen texture layout refused");
-                        return Err("texture layout cannot prove simultaneous copy read");
+                        tracing::info!(list = list.id(), ?input, slices = r.slices,
+                            "fullscreen texture awaiting submitted layout");
                     }
-                    Ok(Path::Inline)
+                    Ok(path)
                 }
             }
         }
@@ -429,9 +468,10 @@ impl Plan {
         let Ok(current) = check(list, &self.owner, &self.region, self.input) else {
             return Vec::new();
         };
-        // An earlier recording can reach submission between the two
-        // checks. Never turn a deferred check into an inline transfer.
-        if self.path == Path::Inherited || current == Path::Inherited {
+        if current != self.path {
+            return Vec::new();
+        }
+        if current == Path::Inherited {
             return prelude.retain(list, self);
         }
         let Some(texture) = self.owner.resource().cloned() else {
@@ -543,6 +583,63 @@ mod tests {
                 Depth: z,
                 RowPitch: pitch,
             },
+        }
+    }
+
+    fn array_read() -> Region {
+        let mut d = source(28);
+        d.MipLevels = 3;
+        d.DepthOrArraySize = 5;
+        let mut v = view(28, 5);
+        v[4..8].copy_from_slice(&[1, 1, 1, 3]);
+        let r = region(&d, &v, Area::View).unwrap();
+        assert_eq!(r.indices().collect::<Vec<_>>(), [4, 7, 10]);
+        r
+    }
+
+    #[test]
+    fn only_an_untouched_backing_can_defer_and_partial_local_coverage_refuses() {
+        let r = array_read();
+        // There is deliberately no submitted layout argument to this
+        // proof. Even a currently readable snapshot must be revalidated.
+        assert_eq!(title_path(&r, &[]), Ok(Path::Inherited));
+        let unrelated = ([5, 0, 0, 0, 0, 0], 1);
+        let first_two = ([1, 1, 1, 2, 0, 1], 19);
+        let last = ([10, 0, 0, 0, 0, 0], 1);
+        assert_eq!(title_path(&r, &[unrelated]), Err((4, None)));
+        assert_eq!(title_path(&r, &[first_two]), Err((10, None)));
+        assert_eq!(title_path(&r, &[first_two, last, unrelated]), Ok(Path::Inline));
+    }
+
+    #[test]
+    fn last_local_layout_must_support_both_reads_for_every_slice() {
+        let r = array_read();
+        let whole = ([u32::MAX, 0, 0, 0, 0, 0], 1);
+        let selected = ([1, 1, 1, 3, 0, 1], 19);
+        for sub in r.indices() {
+            for bad in [2, 4, 6, 8, 21, 24, 25, u32::MAX] {
+                let blocked = ([sub, 0, 0, 0, 0, 0], bad);
+                assert_eq!(title_path(&r, &[whole, blocked]), Err((sub, Some(bad))));
+                assert_eq!(title_path(&r, &[whole, blocked, selected]), Ok(Path::Inline));
+            }
+        }
+        for layout in [0, 1, 18, 19] {
+            assert_eq!(title_path(&r, &[(whole.0, layout)]), Ok(Path::Inline));
+        }
+    }
+
+    #[test]
+    fn malformed_local_ranges_never_certify_the_texture() {
+        let r = array_read();
+        let whole = ([0, 3, 0, 5, 0, 1], 1);
+        for bad in [
+            [15, 0, 0, 0, 0, 0],
+            [1, 3, 1, 3, 0, 1],
+            [1, 1, 1, u32::MAX, 0, 1],
+            [1, 1, 1, 0, 0, 1],
+            [1, 1, 1, 3, 1, 1],
+        ] {
+            assert!(title_path(&r, &[(bad, 1), whole]).is_err());
         }
     }
 

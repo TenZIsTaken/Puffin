@@ -13532,6 +13532,28 @@ impl HostList {
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
     }
 
+    /// Physical probe only. Copy the title barrier statements for this
+    /// exact backing, in recording order. A submitted layout is never
+    /// substituted for a missing local statement. A second owner of the
+    /// same resource would make the local witness ambiguous.
+    #[cfg(feature = "replay")]
+    pub(crate) fn capture_local_layouts(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<Vec<([u32; 6], u32)>> {
+        let entries = self.entries.lock().ok()?;
+        let mut local = Vec::new();
+        for (held, range, layout) in entries.iter() {
+            if held.texture.as_raw() == copy.texture.as_raw() {
+                if !std::sync::Arc::ptr_eq(held, copy) {
+                    return None;
+                }
+                local.push((*range, *layout));
+            }
+        }
+        Some(local)
+    }
+
     /// Called only at the physical probe's draw edge. A move to just
     /// before the list additionally requires a read-only inherited layout
     /// at actual submission and a resource outside the alias pool.
