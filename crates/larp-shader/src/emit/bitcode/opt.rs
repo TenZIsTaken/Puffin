@@ -74,6 +74,7 @@ pub(in crate::emit) mod select_raw;
 mod metal_interpolation;
 mod packed;
 mod predicate;
+mod record_reuse;
 mod stride;
 pub(in crate::emit) mod table_forward;
 pub(in crate::emit) mod table_projection;
@@ -2351,6 +2352,7 @@ impl Module {
                 select_raw::run(self);
                 guarded_stride::run(self);
                 twin_filter::run(self);
+                record_reuse::run(self);
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
