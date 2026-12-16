@@ -1794,10 +1794,14 @@ impl HostPipeline {
             let base_ms = code(0);
             let base_ps = code(1);
             let metal = larp_core::host::on_macos();
+            let variant = super::mesh_prune::Variant { quad, fallback, lean };
             let linked = if metal {
-                let variant = super::mesh_prune::Variant { quad, fallback, lean };
                 super::mesh_prune::pruned_mesh(
                     ms, find("pixel").map(Arc::as_ref), variant, code_bytes(&base_ms), code_bytes(&base_ps), &shaders,
+                )
+            } else if super::mesh_prune::columns::enabled() {
+                super::mesh_prune::columns::compile(
+                    ms, find("pixel").map(Arc::as_ref), variant, code_bytes(&base_ms), code_bytes(&base_ps),
                 )
             } else {
                 None
@@ -1812,16 +1816,25 @@ impl HostPipeline {
                 return if can_fallback { Self::build(shaders, Some(g), quad, true, lean) } else { None };
             }
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[code_bytes(&ms_code), code_bytes(&ps_code)],
-                &state,
-            );
+            let name_of = |a: &D3D12_SHADER_BYTECODE, b: &D3D12_SHADER_BYTECODE| {
+                super::blobs::name("mesh triangles", &root_blob, &[code_bytes(a), code_bytes(b)], &state)
+            };
+            let mut name = name_of(&ms_code, &ps_code);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
+            let mut result = mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name);
+            if !metal && let Some(pair) = &linked {
+                super::mesh_prune::columns::report(ms, pair, result.is_ok());
+                // A refused optimization must never become a dropped draw.
+                // Retry with the selected original ABI, bytecode and blob name.
+                if let Err(error) = &result {
+                    tracing::warn!(?error, ?shaders, "mesh column link refused, retrying original pair");
+                    name = name_of(&base_ms, &base_ps);
+                    result = mesh_pipeline(&host.device, &root, base_ms, base_ps, g, sample_mask, depth_bounds, &name);
+                }
+            }
+            let pso = match result {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };

@@ -14,6 +14,8 @@ use larp_shader::emit::{self, HostShader};
 use super::{Shader, host::translation};
 use crate::shader_cache::TranslationMode;
 
+pub(super) mod columns;
+
 /// Both translated source and final DXIL matter. A lean retry must never
 /// inherit an earlier pair's promoted root ABI, even with identical DXIL.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -247,9 +249,12 @@ static LINKED: Mutex<Option<LinkCache>> = Mutex::new(None);
 /// Empties [`pruned_mesh`]'s cache; the bytes of linked code it held. Pairs
 /// asked for again are linked again.
 pub(crate) fn clear_link_cache() -> u64 {
-    let Some(cache) = LINKED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return 0 };
+    let mut guard = LINKED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = guard.take() else { return 0 };
+    let stored = LINK_STORED.swap(0, Ordering::Relaxed);
+    drop(guard);
     drop(cache);
-    LINK_STORED.swap(0, Ordering::Relaxed)
+    stored
 }
 
 // How well [`pruned_mesh`]'s cache pays: lookups that found a pair, links

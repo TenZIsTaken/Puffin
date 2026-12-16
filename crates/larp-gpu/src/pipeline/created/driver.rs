@@ -98,6 +98,12 @@ fn archived_graphics_driver() {
         "missing pairs {counts:?}"
     );
     assert_eq!(accepted, expected);
+    if crate::pipeline::mesh_prune::columns::enabled() {
+        let (linked, refused) = crate::pipeline::mesh_prune::columns::counts();
+        eprintln!("driver linked={linked} refused={refused}");
+        assert_eq!(refused, 0, "column link required a fallback");
+        assert!(linked > 0, "no linked mesh PSO exercised");
+    }
     if env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
         assert!(twins > 0, "no compatible grading PSO");
     }
