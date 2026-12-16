@@ -10,6 +10,10 @@ mod gpu;
 #[path = "joint_record_tests.rs"]
 mod joint;
 
+#[cfg(windows)]
+#[path = "inline_archive_tests.rs"]
+mod inline;
+
 fn word(index: u32, root: RootType) -> UserData {
     UserData {
         index,

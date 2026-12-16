@@ -137,11 +137,11 @@ pub(in crate::emit) fn apply(s: &mut Shader) {
     REQUEST.set(Some(req));
 }
 
-fn literal(m: &Module, v: V) -> Option<u32> {
+pub(super) fn literal(m: &Module, v: V) -> Option<u32> {
     u32::try_from(m.int_value(v)?).ok()
 }
 
-fn handle(s: &Shader, uses: &[u32]) -> Option<u32> {
+pub(super) fn handle(s: &Shader, uses: &[u32]) -> Option<u32> {
     let m = &s.m;
     let mut raw = None;
     let mut cb = None;

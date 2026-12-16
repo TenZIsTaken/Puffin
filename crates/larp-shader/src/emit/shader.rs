@@ -320,6 +320,7 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
+#[derive(Clone)]
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -381,6 +382,7 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone)]
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -1106,6 +1108,17 @@ impl Shader {
         if super::bitcode::opt::table_projection::fed::apply(&mut self) {
             ud_size = self.user_data.next_multiple_of(4) * 4;
         }
+        if super::bitcode::packet_inline::active() {
+            // Compare the ordinary serialized attempt before specializing.
+            // Keep optimizer retries and every selection on ordinary bytes.
+            let original = self.clone().finish_resources(ud_size);
+            super::bitcode::packet_inline::observe(self, &original);
+            return original;
+        }
+        self.finish_resources(ud_size)
+    }
+
+    pub(super) fn finish_resources(mut self, ud_size: u32) -> Vec<u8> {
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
