@@ -25,6 +25,9 @@ use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod history;
+
 static CACHE: ShaderCache = ShaderCache::new();
 
 struct ShaderCache {
@@ -312,6 +315,13 @@ fn hash_host_settings_for(hash: &mut blake3::Hasher, indexed_disabled: bool) {
     // NVIDIA graphics stages read user data at rows the driver cannot
     // know (`larp_shader::emit::USER_ZERO`).
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // The opt-in mesh preamble applies only to the native Windows driver.
+    // Never let a Wine run populate that switch's native translation key.
+    if std::env::var_os("LARP_MESH_SHARED_PREFIX").is_some_and(|v| v == "1")
+        && (!cfg!(windows) || larp_core::host::on_wine())
+    {
+        hash.update(b"non-native-mesh-prefix\0");
+    }
     // D3DMetal needs different DXIL forms even when the reported
     // adapter features match another driver (vodka-macos f1fa732).
     if larp_core::host::on_macos() {
@@ -696,6 +706,10 @@ impl ShaderCache {
                 );
             });
         } else {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if std::ptr::eq(self, &CACHE) {
+                history::stored(&key, &bytes);
+            }
             tracing::trace!(path = %path.display(), "shader cache: translated and cached");
         }
         Ok(shader)

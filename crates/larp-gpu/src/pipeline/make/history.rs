@@ -465,6 +465,7 @@ pub fn prepare_history(cache: &Path, warm: bool, jobs: usize, limit: Option<usiz
         return Ok(());
     }
     room()?;
+    let shader_writes = shader_cache::history::begin()?;
     blobs::use_pipeline_cache(dir.clone());
     shader_cache::use_shader_cache(cache.join("shaders"));
     ensure!(
@@ -523,6 +524,7 @@ pub fn prepare_history(cache: &Path, warm: bool, jobs: usize, limit: Option<usiz
         "missing persisted pipeline blob"
     );
     fresh(&blobs_dir)?;
+    shader_writes.report(shader_cache::counts().1)?;
     totals.receipt(limit.is_some_and(|n| n <= 32));
     if limit.is_some() {
         println!("history smoke complete manifest_entries=0");
