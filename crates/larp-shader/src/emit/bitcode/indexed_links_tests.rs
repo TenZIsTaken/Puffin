@@ -2,6 +2,7 @@
 //! and SDK validity only. Does not time, execute or infer image equivalence.
 use crate::HwStage;
 use crate::emit::bitcode::mesh_indices::{FOLDS, TEST_FINAL};
+use crate::emit::bitcode::opt::mesh_early_counts::TEST_DISABLED as EARLY_DISABLED;
 use crate::emit::bitcode::opt::mesh_schedule::TEST_DISABLED;
 use crate::emit::{self, HostShader, validator::Validator};
 use std::collections::{HashMap, HashSet};
@@ -189,6 +190,10 @@ fn mixed_links(first: &[u8], pixel: &[u8], masked: bool, check: &mut Validator) 
 #[test]
 #[ignore = "frozen shader records and comma-separated first+pixel hashes, run alone"]
 fn profiled_graphics_pairs() {
+    crate::with_translation_setting(&EARLY_DISABLED, true, check_graphics_pairs);
+}
+
+fn check_graphics_pairs() {
     let sdk = Validator::default_path().unwrap();
     let mut check = Validator::load(Some(&sdk)).unwrap();
     emit::set_host_nvidia(true);
@@ -236,6 +241,25 @@ fn profiled_graphics_pairs() {
                 continue;
             }
             let base = lower_pair(&data[first], &data[pixel], masked, false, &mut check);
+            if std::env::var("LARP_MESH_EARLY_COUNTS").as_deref() == Ok("report") {
+                // Isolate call placement from all other mesh passes and ABI changes.
+                let early = crate::with_translation_setting(&EARLY_DISABLED, false, || {
+                    lower_pair(&data[first], &data[pixel], masked, false, &mut check)
+                });
+                assert_eq!((base.2, base.3), (early.2, early.3));
+                assert_eq!(metadata(&base.0), metadata(&early.0));
+                assert_eq!(base.1, early.1);
+                if base.0.stage != HwStage::Ms {
+                    assert!(base.0.dxil == early.0.dxil);
+                }
+                eprintln!(
+                    "early counts isolated stage={:?} changed={} bytes={}->{}",
+                    base.0.stage,
+                    base.0.dxil != early.0.dxil,
+                    base.0.dxil.len(),
+                    early.0.dxil.len()
+                );
+            }
             if !masked && std::env::var_os("LARP_TEST_MESH_PASSES").is_some() {
                 mesh_variants(&data[first], &base.0, &mut check);
             }
