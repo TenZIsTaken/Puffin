@@ -99,6 +99,9 @@ mod adapt;
 mod plans;
 pub(crate) mod prefix;
 mod trace;
+mod work;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+mod work_trace;
 use trace::RecordingTrace;
 pub(crate) use trace::gaps;
 
@@ -116,6 +119,8 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    work_trace::frame();
     #[cfg(feature = "replay")]
     crate::draw::mesh_runs::frame();
     #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
@@ -267,6 +272,7 @@ pub(super) struct Front {
     /// only lets a future bind take another reference.
     recent_refs: [usize; 4],
     hint: DrawHint,
+    work: work::Meter,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -304,6 +310,7 @@ impl Front {
     /// any further (its calls are passed over).
     fn leave(&mut self) {
         self.hint = DrawHint::default();
+        self.work = work::Meter::default();
         if let Some(recording) = self.recording.take()
             && !self.submitted
         {
@@ -332,6 +339,7 @@ impl Front {
             self.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
+        self.work = recording.work.meter();
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.closed = false;
@@ -355,7 +363,8 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        // Charge even the last op of an ordinary, full-size chunk.
+        if self.work.early(op, self.words.len()) || self.words.len() >= chunk() {
             self.hand_over();
         }
     }
@@ -403,8 +412,11 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
+            recording.work.publish(&mut self.work);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            work_trace::publish(recording, external, self.closed);
             if !self.refs.is_empty() {
                 // Move the first allocation, then reuse the front's scratch
                 // storage across chunks. The recording owns every pin.
@@ -1024,6 +1036,10 @@ pub(crate) struct Recording {
     /// Command words handed over, and translated (finer-grained LPT estimate).
     handed_words: AtomicU64,
     translated_words: AtomicU64,
+    // Scheduling only. Neither progress nor prefix proofs use this estimate.
+    work: work::Pending,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    work_trace: work_trace::Record,
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none). Epoch zero reserves unstarted work.
     /// Only active, odd epochs can inherit a blocked caller's priority.
@@ -1137,17 +1153,20 @@ impl Recording {
             translated: AtomicU64::new(0),
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
+            work: work::Pending::new(work::enabled()),
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            work_trace: work_trace::Record::new(kind),
             owner: AtomicU64::new(0),
         }
     }
 
     /// Remaining untranslated work for LPT (`largest_first`) scheduling:
-    /// prefers exact command word count when populated, falling back to chunk count.
+    /// exact command words plus any opt-in work estimate, else chunk count.
     #[inline]
     fn remaining_work(&self) -> u64 {
         let words = self.handed_words.load(Relaxed).saturating_sub(self.translated_words.load(Relaxed));
         if words != 0 {
-            words
+            self.work.estimate(words)
         } else {
             self.handed.load(Relaxed).saturating_sub(self.translated.load(Relaxed))
         }
@@ -1294,6 +1313,7 @@ impl Recording {
         let by_size = largest_first();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
+        let mut retired = self.work.meter();
         let mut tracing = false;
         let mut timing = None;
         let mut back: This = std::ptr::null();
@@ -1306,6 +1326,7 @@ impl Recording {
                     }
                     let done_words = done_chunk.len() as u64;
                     inner.finish_chunk(done_chunk);
+                    self.work.retire(&mut retired);
                     inner.advance_by(&self.translated_words, done_words);
                     inner.advance(&self.translated);
                     // Waking a submitter for each chunk makes it rescan a
@@ -1411,10 +1432,14 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let work_sample = work_trace::start(self, slot);
+            let (calls, closed) = translate(back, &chunk, &self.abandoned, &mut retired);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            work_trace::finish(work_sample, &chunk, calls, closed);
             prev = Some((chunk, closed));
         }
     }
@@ -1541,6 +1566,9 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    if work::enabled() {
+        tracing::info!(words = CHUNK, minimum = work::MIN, bonus = work::BONUS, "weighted deferred list scheduling");
+    }
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -1647,6 +1675,8 @@ pub(crate) fn for_external(this: This) -> This {
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
     };
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    work_trace::external(&recording);
     recording.wait(false);
     recording.back()
 }
@@ -1784,6 +1814,8 @@ fn submitted_impl<const TIMED: bool>(lists: &[This], mut sample: Option<&mut pre
         }
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            work_trace::submit(&recording);
             if !recording.done() {
                 pending.push(recording.clone());
             }
@@ -2077,9 +2109,11 @@ macro_rules! plain {
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]
-        fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+        fn run_plain(op: u64, list: This, w: &[u64], retired: &mut work::Meter) -> bool {
             match op {
                 $(n if n == Plain::$op as u64 => {
+                    // The opcode is constant here. Nothing to count for setters.
+                    retired.note(Plain::$op as u64);
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -2611,7 +2645,7 @@ fn bind_state(s: &mut crate::draw::State, op: u64, w: &[u64]) {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, words: &[u64], abandoned: &AtomicBool, retired: &mut work::Meter) -> (u64, bool) {
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     let mut stream = Commands(words);
@@ -2644,6 +2678,7 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            retired.note(op);
             continue;
         }
         if state_bind(op) {
@@ -2660,7 +2695,7 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
             });
             continue;
         }
-        if run_plain(op, list, w) {
+        if run_plain(op, list, w, retired) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
