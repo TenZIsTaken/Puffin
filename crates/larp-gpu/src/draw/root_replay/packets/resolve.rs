@@ -29,7 +29,7 @@ pub(in crate::draw::root_replay) struct Attempts {
 }
 
 impl Attempts {
-    pub(super) fn new(recording: u64) -> Self {
+    pub(in crate::draw::root_replay) fn new(recording: u64) -> Self {
         Self {
             recording,
             total: 0,
@@ -37,6 +37,21 @@ impl Attempts {
             slots: [None; LIMIT],
             invalid: false,
         }
+    }
+
+    // The mesh census has its own signature and values, but observes
+    // exactly the same attempted setters. Never accept a cached Had alone.
+    pub(in crate::draw::root_replay) fn complete(
+        &self,
+        recording: u64,
+        count: usize,
+    ) -> Option<(&[Option<(Arg, u64)>], u16, u16)> {
+        let slots = self.slots.get(..count)?;
+        (!self.invalid
+            && self.recording == recording
+            && usize::from(self.total) == count
+            && slots.iter().all(Option::is_some))
+        .then_some((slots, self.total, self.setters))
     }
 
     pub(in crate::draw::root_replay) fn note(

@@ -228,6 +228,7 @@ impl Drop for Step<'_> {
 
 #[inline]
 pub(crate) fn host_work() {
+    super::super::mesh_runs::work();
     if ACTIVE.load(Relaxed) {
         COMMAND.with_borrow_mut(|cell| {
             if let Some(p) = cell {

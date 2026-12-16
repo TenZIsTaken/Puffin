@@ -63,6 +63,9 @@ fn check_batch_root(pso: &HostPipeline) {
     let widened = ordinary + batch.width * (batch.capacity - 1);
     assert!(widened <= 64 && (batch.capacity == 4 || widened + batch.width > 64));
     eprintln!("batch root ordinary={ordinary} widened={widened} parameters={}", batch.parameters);
+    if env::var("LARP_TEST_BATCH_CENSUS").as_deref() == Ok("1") {
+        crate::draw::check_batch_census(pso);
+    }
 }
 
 #[test]

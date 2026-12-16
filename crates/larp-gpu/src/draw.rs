@@ -3729,6 +3729,10 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
 #[cfg(feature = "replay")]
 mod root_replay;
 #[cfg(feature = "replay")]
+pub(crate) mod mesh_runs;
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) use root_replay::mesh::check_batch_census;
+#[cfg(feature = "replay")]
 pub(crate) use root_replay::packets;
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -7706,6 +7710,8 @@ impl State {
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "replay")]
+            mesh_runs::drawn(self, list, x);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

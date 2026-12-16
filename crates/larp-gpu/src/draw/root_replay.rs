@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 #[cfg(test)]
 mod offline;
 pub(crate) mod packets;
+pub(super) mod mesh;
 
 const MAGIC: &[u8; 8] = b"PFRBIND1";
 const DRAWS: usize = 32;
@@ -84,6 +85,7 @@ pub(super) struct Probe {
     // Mutually exclusive with .vkb. Piggyback the existing opt-in
     // branch at Sent so ordinary play pays no new per-setter checks.
     packet: Option<Box<packets::Attempts>>,
+    mesh: Option<Box<mesh::Attempt>>,
     list: u64,
     first: u64,
     open: bool,
@@ -101,6 +103,7 @@ impl Probe {
     fn new(list: u64, first: u64) -> Self {
         Self {
             packet: None,
+            mesh: None,
             list,
             first,
             open: true,
@@ -156,6 +159,10 @@ impl Probe {
             packet.note(param, kind, value, changed);
             return;
         }
+        if let Some(mesh) = &mut self.mesh {
+            mesh.view(param, kind, value, changed);
+            return;
+        }
         if self.slot(param, kind, 1, [0, u8::from(changed)]) {
             let next = self.ids.len() as u32 + 1;
             let id = self.ids.entry((kind as u8, value)).or_insert(next);
@@ -166,6 +173,10 @@ impl Probe {
     pub(super) fn words(&mut self, param: u32, words: &[u32], range: Option<&Range<usize>>) {
         if let Some(packet) = &mut self.packet {
             packet.note(param, Arg::Constants, words.len() as u64, range.is_some());
+            return;
+        }
+        if let Some(mesh) = &mut self.mesh {
+            mesh.words(param, words, range.is_some());
             return;
         }
         let span = range.map_or([0; 2], |r| [r.start as u8, (r.end - r.start) as u8]);
@@ -209,6 +220,11 @@ pub(super) fn start(probe: &mut Option<Box<Probe>>, list: u64, compute: bool, fr
     let Some(r) = request() else {
         if let Some(attempts) = packets::binding(list, compute) {
             *probe = Some(Box::new(Probe { packet: Some(attempts), ..Probe::new(list, 0) }));
+        } else if !compute && super::mesh_runs::recording() {
+            *probe = Some(Box::new(Probe {
+                mesh: Some(Box::new(mesh::Attempt::new(list))),
+                ..Probe::new(list, 0)
+            }));
         } else if probe.is_some() {
             *probe = None;
         }
@@ -251,6 +267,12 @@ pub(super) fn finish(
     if let Some(attempts) = p.packet.take() {
         *probe = None;
         packets::bound(state, list, pipeline, heap, *attempts);
+        return;
+    }
+    if let Some(attempt) = p.mesh.take() {
+        *probe = None;
+        let roots = attempt.finish(state, list, pipeline);
+        super::mesh_runs::bound(state, list, pipeline, roots);
         return;
     }
     if !p.complete() {

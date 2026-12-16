@@ -116,6 +116,8 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    #[cfg(feature = "replay")]
+    crate::draw::mesh_runs::frame();
     #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
     plans::frame();
     if !AUTO.get().copied().unwrap_or(false) {
@@ -2617,6 +2619,8 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let mut templates = plans::acquire();
     #[cfg(feature = "replay")]
     let mut packets = crate::draw::packets::chunk();
+    #[cfg(feature = "replay")]
+    let mut mesh_runs = crate::draw::mesh_runs::chunk();
     while let Some((op, w)) = stream.next() {
         calls += 1;
         if calls % 64 == 0 {
@@ -2626,6 +2630,8 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
         // Their whole span remains inside this one CPU-only setter step.
         #[cfg(feature = "replay")]
         let _observation = packets.as_mut().and_then(|c| packet_steps::observe(c, op, w, abandoned));
+        #[cfg(feature = "replay")]
+        let _mesh_step = mesh_runs.as_mut().and_then(|c| mesh_steps::observe(c, op, w, abandoned));
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -2759,6 +2765,8 @@ fn translate(list: This, words: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
 
 #[cfg(feature = "replay")]
 mod packet_steps;
+#[cfg(feature = "replay")]
+mod mesh_steps;
 
 /// The table of a list whose calls are written down: that of the others
 /// with the methods that record replaced (slots as in [`super::METHODS`]).
