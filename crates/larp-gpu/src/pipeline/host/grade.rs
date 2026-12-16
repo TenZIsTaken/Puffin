@@ -2,12 +2,14 @@
 //! untouched. The twin has identical stages except for a digest-pinned
 //! pixel program reading the same three buffers as constant buffers.
 use super::*;
+use crate::draw::fullscreen_capture::vertex;
 
 pub(crate) const ORIGINAL: &str =
     "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e";
 pub(crate) const TRIAL: &str = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54";
 
 pub(crate) struct Twin {
+    pub(crate) vertex: Option<vertex::Contract>,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) parameters: Vec<Parameter>,
@@ -151,7 +153,11 @@ pub(super) fn build(
     {
         return None;
     }
-    make(device, desc, params, samplers, flags, code)
+    let mut twin = make(device, desc, params, samplers, flags, code)?;
+    // SAFETY: same live shader and input layout passed synchronously to
+    // CreateGraphicsPipelineState above. No pointer escapes the contract.
+    twin.vertex = unsafe { vertex::Contract::from_pso(desc) };
+    Some(twin)
 }
 
 fn make(
@@ -201,6 +207,7 @@ fn make(
     .map_err(|e| tracing::warn!(%e, "fullscreen twin PSO refused"))
     .ok()?;
     Some(Box::new(Twin {
+        vertex: None,
         root,
         pso,
         parameters,

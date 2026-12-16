@@ -3,6 +3,7 @@
 
 mod call;
 mod twin;
+pub(crate) mod vertex;
 
 pub(super) use call::Draw;
 
@@ -526,6 +527,17 @@ fn record(
     );
     writeln!(report, "title_topology={}\nexpanded=false", state.topology).map_err(|_| "topology inventory")?;
     evidence.describe(&mut report).map_err(|_| "draw inventory")?;
+    // Optional evidence from the physical vertex binding. A declined
+    // observation cannot change either the title draw or the CBV trial.
+    let observation = p.grade.as_ref()
+        .and_then(|t| t.vertex.as_ref())
+        .ok_or("no audited vertex layout")
+        .and_then(|contract| vertex::plan(state, list, p, draw, contract));
+    match observation {
+        Ok(plan) => plan.describe(&mut report),
+        Err(reason) => writeln!(report, "vs_unavailable={reason}"),
+    }
+    .map_err(|_| "vertex inventory")?;
     // last_use is the logical state. Native barriers queued by the title
     // must execute before our copies, even if the twin later declines.
     list.note_gpu_work();
