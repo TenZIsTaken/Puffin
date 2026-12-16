@@ -26,6 +26,9 @@ use windows::core::Interface;
 #[path = "packet_stale_tests.rs"]
 mod stale;
 
+#[path = "opt/packet_relative_gpu_tests.rs"]
+mod relative;
+
 const WIDTHS: [(usize, usize); 7] = [(12, 8), (8, 12), (4, 16), (8, 4), (8, 8), (8, 16), (28, 36)];
 const TURNS: usize = 8;
 const PITCH: usize = 256;
@@ -88,6 +91,10 @@ fn values(s: &mut Shader, n: usize, observe_zero: bool) -> (Vec<UserData>, Vec<V
 }
 
 fn mesh(n: usize, observe_zero: bool) -> Vec<u8> {
+    mesh_with(n, |s| values(s, n, observe_zero))
+}
+
+fn mesh_with(n: usize, input: impl FnOnce(&mut Shader) -> (Vec<UserData>, Vec<V>)) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.mesh = Some(Mesh {
         max_vertices: 3,
@@ -99,7 +106,7 @@ fn mesh(n: usize, observe_zero: bool) -> Vec<u8> {
     s.outputs
         .extend((0..n as u32 / 4).map(|i| varying(i, false)));
     let b = s.entry;
-    let (words, payload) = values(&mut s, n, observe_zero);
+    let (words, payload) = input(&mut s);
     let lane = s.op(
         b,
         "flattenedThreadIdInGroup.i32",
@@ -168,12 +175,21 @@ fn mesh(n: usize, observe_zero: bool) -> Vec<u8> {
 }
 
 fn pixel(n: usize, p: usize, joint: bool, observe_zero: bool) -> Vec<u8> {
+    pixel_with(n, p, joint, |s| values(s, p, observe_zero))
+}
+
+fn pixel_with(
+    n: usize,
+    p: usize,
+    joint: bool,
+    input: impl FnOnce(&mut Shader) -> (Vec<UserData>, Vec<V>),
+) -> Vec<u8> {
     let mut s = Shader::new(true);
     s.inputs.push(signature("SV_Position", 3, 0, 0, 4, 1, 9));
     s.inputs.extend((0..n as u32 / 4).map(|i| varying(i, true)));
     s.outputs.push(signature("SV_Target", 16, 0, 0, 0, 15, 5));
     let b = s.entry;
-    let (words, ps) = values(&mut s, p, observe_zero);
+    let (words, ps) = input(&mut s);
     let zero = s.m.i32(0);
     let first = s.m.i8(0);
     let undef = s.m.undef(s.t.i32);
@@ -389,6 +405,10 @@ fn root(device: &ID3D12Device, m: usize, p: usize, arm: Arm) -> ID3D12RootSignat
         Arm::Split => vec![cbv(mesh), cbv(pixel)],
         Arm::Joint => vec![cbv(D3D12_SHADER_VISIBILITY_ALL)],
     };
+    make_signature(device, &params)
+}
+
+fn make_signature(device: &ID3D12Device, params: &[D3D12_ROOT_PARAMETER1]) -> ID3D12RootSignature {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {

@@ -16,6 +16,10 @@ use std::cell::RefCell;
 #[path = "packet_inline_tests.rs"]
 mod tests;
 
+#[cfg(all(test, windows, feature = "host"))]
+#[path = "opt/packet_relative_emission_tests.rs"]
+pub(super) mod fixture;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Image {
     size: u32,    // unrounded original dwords
