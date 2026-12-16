@@ -1214,6 +1214,9 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
+#[cfg(all(test, windows, feature = "replay"))]
+mod driver;
+
 #[cfg(test)]
 mod stream_tests {
     use super::*;
