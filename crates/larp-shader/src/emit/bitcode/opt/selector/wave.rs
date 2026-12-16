@@ -448,6 +448,27 @@ fn region(m: &Module, incoming: &[usize], head: usize) -> Option<Plan> {
     })
 }
 
+#[cfg(all(test, feature = "host"))]
+pub(super) fn fixture_regions(
+    m: &Module,
+) -> Option<Vec<(usize, usize, Vec<u32>, Vec<usize>, [[V; 4]; 2])>> {
+    let mut pair = plans(m)?;
+    pair.sort_by_key(|p| p.carried);
+    Some(
+        pair.into_iter()
+            .map(|p| {
+                (
+                    p.head,
+                    p.join,
+                    p.head_ops,
+                    p.interior,
+                    p.lanes.map(|l| [l.enable, l.key, l.primary, l.aux]),
+                )
+            })
+            .collect(),
+    )
+}
+
 fn plans(m: &Module) -> Option<[Plan; 2]> {
     if m.pixel_stage
         || m.globals.iter().any(|g| g.name == NAME)

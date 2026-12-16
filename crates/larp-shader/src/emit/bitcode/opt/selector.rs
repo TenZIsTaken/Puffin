@@ -5,6 +5,8 @@
 use super::{Bin, Module, Op, Term, V, for_each_operand, pred, successors};
 use std::sync::OnceLock;
 
+#[cfg(all(test, feature = "host"))]
+mod fixture;
 mod routes;
 #[cfg(test)]
 mod tests;
@@ -14,6 +16,8 @@ const SIZE: usize = 32;
 const NAME: &str = "puffin.select.0";
 
 pub(in crate::emit) fn run(m: &mut Module) {
+    #[cfg(all(test, feature = "host"))]
+    fixture::capture(m, crate::emit::by_hash::current_hash());
     static ACTIVE: OnceLock<(bool, bool, bool)> = OnceLock::new();
     let &(scalar, voted, routes) = ACTIVE.get_or_init(|| {
         let setting = std::env::var("LARP_SCALAR_SELECTOR");
