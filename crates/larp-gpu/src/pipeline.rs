@@ -314,6 +314,8 @@ pub(crate) struct StagePlan {
     // between two uses of the same translation.
     #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
     pub(crate) bind_program: OnceLock<Option<Box<crate::draw::bind_program::Program>>>,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) promoted_program: OnceLock<Option<Box<crate::draw::promoted_program::Program>>>,
 }
 
 impl std::ops::Deref for StagePlan {
@@ -348,6 +350,8 @@ impl Translated {
             bindings: Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self)))),
             #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
             bind_program: OnceLock::new(),
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            promoted_program: OnceLock::new(),
         }
     }
 }

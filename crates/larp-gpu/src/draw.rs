@@ -447,6 +447,10 @@ pub(crate) fn promoted_srv_report(frames: f64) {
         );
     }
     let m = take(frames, |shard| &shard.more);
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if promoted_program::enabled() {
+        promoted_program::report(take(frames, |shard| &shard.projection));
+    }
     if m.iter().sum::<f64>() > 0.0 {
         tracing::info!(
             "promoted bundles, table UAVs and sampler tables (LARP_CARD_TIMES), per frame: bundle_hit={:.1} \
@@ -797,6 +801,8 @@ pub(crate) struct State {
     bundle_slots: SingleSlots,
     /// A bundle's source slots, while it is bound.
     bundle_scratch: Vec<u32>,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    projections: promoted_program::Cache,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -1812,6 +1818,8 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        self.projections.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2823,6 +2831,8 @@ struct DrawCounterShard {
     srv: [AtomicU64; 12],
     table_srv: [AtomicU64; 10],
     more: [AtomicU64; 16],
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    projection: [AtomicU64; 8],
     #[cfg(feature = "diagnostics")]
     failures: [[AtomicU64; 4]; 2],
 }
@@ -2835,6 +2845,8 @@ impl DrawCounterShard {
             srv: [const { AtomicU64::new(0) }; 12],
             table_srv: [const { AtomicU64::new(0) }; 10],
             more: [const { AtomicU64::new(0) }; 16],
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            projection: [const { AtomicU64::new(0) }; 8],
             #[cfg(feature = "diagnostics")]
             failures: [const { [const { AtomicU64::new(0) }; 4] }; 2],
         }
@@ -3904,6 +3916,8 @@ macro_rules! once {
 
 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod bind_program;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod promoted_program;
 
 /// Resolve before taking a dynamic slot. A refused upload leaves the
 /// entry vacant, while an ordinary missing or read-only copy gets a null.
@@ -4121,6 +4135,8 @@ impl State {
             bundle_cache,
             bundle_slots,
             bundle_scratch,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            projections,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -4220,6 +4236,8 @@ impl State {
         bundle_cache.clear();
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        projections.clear();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -5426,56 +5444,80 @@ impl State {
                     crate::descriptor::stage::seq(),
                     crate::descriptor::stage::moved(),
                 );
-                for &(shift_idx, table_slot, entry, encoded_shape, target) in &stage.promoted_table_srvs {
-                    let Some((slot, bias)) = self
-                        .promoted_table_view_slot(
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                let projected = match promoted_program::bind(
+                    stage, self, list, host, heap, heap_key, staged_here, compute,
+                    &mut stack_values, &mut promoted_srv_shifts,
+                ) {
+                    None => false,
+                    Some(Ok(())) => true,
+                    Some(Err(failure)) => {
+                        self.scratch.made = made;
+                        match failure {
+                            promoted_program::Failure::Single => {
+                                once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
+                            }
+                            promoted_program::Failure::Bundle => {
+                                once!("draw: dropped, no free dynamic descriptor slots for a bundle of promoted table SRVs");
+                            }
+                        }
+                        return false;
+                    }
+                };
+                #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+                let projected = false;
+                if !projected {
+                    for &(shift_idx, table_slot, entry, encoded_shape, target) in &stage.promoted_table_srvs {
+                        let Some((slot, bias)) = self
+                            .promoted_table_view_slot(
+                                list,
+                                host,
+                                heap,
+                                heap_key,
+                                staged_here,
+                                compute,
+                                table_slot,
+                                entry,
+                                encoded_shape,
+                                ResourceType::Srv,
+                            )
+                        else {
+                            self.scratch.made = made;
+                            once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
+                            return false;
+                        };
+                        if shift_idx != 0xFF {
+                            promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
+                        }
+                        use crate::pipeline::host::SrvTarget;
+                        match target {
+                            SrvTarget::Word(index) => stack_values[usize::from(index)] = slot,
+                            SrvTarget::Table(param) => {
+                                // SAFETY: the checked live (or null) view belongs to this heap.
+                                unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(slot).ptr) };
+                            }
+                        }
+                    }
+                    if let Some(bundle) = &stage.promoted_bundle {
+                        let Some(first) = self.promoted_bundle_slot(
                             list,
                             host,
                             heap,
                             heap_key,
                             staged_here,
                             compute,
-                            table_slot,
-                            entry,
-                            encoded_shape,
+                            bundle,
                             ResourceType::Srv,
-                        )
-                    else {
-                        self.scratch.made = made;
-                        once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
-                        return false;
-                    };
-                    if shift_idx != 0xFF {
-                        promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
+                            &mut promoted_srv_shifts,
+                        ) else {
+                            self.scratch.made = made;
+                            once!("draw: dropped, no free dynamic descriptor slots for a bundle of promoted table SRVs");
+                            return false;
+                        };
+                        // SAFETY: an open list; `bundle.count` consecutive slots of the
+                        // bound view heap, each a shape-verified live (or null) SRV.
+                        unsafe { self.sent.set(list, compute, bundle.param, Arg::Table, host.gpu_handle(first).ptr) };
                     }
-                    use crate::pipeline::host::SrvTarget;
-                    match target {
-                        SrvTarget::Word(index) => stack_values[usize::from(index)] = slot,
-                        SrvTarget::Table(param) => {
-                            // SAFETY: the checked live (or null) view belongs to this heap.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(slot).ptr) };
-                        }
-                    }
-                }
-                if let Some(bundle) = &stage.promoted_bundle {
-                    let Some(first) = self.promoted_bundle_slot(
-                        list,
-                        host,
-                        heap,
-                        heap_key,
-                        staged_here,
-                        compute,
-                        bundle,
-                        ResourceType::Srv,
-                        &mut promoted_srv_shifts,
-                    ) else {
-                        self.scratch.made = made;
-                        once!("draw: dropped, no free dynamic descriptor slots for a bundle of promoted table SRVs");
-                        return false;
-                    };
-                    // SAFETY: an open list; `bundle.count` consecutive slots of the
-                    // bound view heap, each a shape-verified live (or null) SRV.
-                    unsafe { self.sent.set(list, compute, bundle.param, Arg::Table, host.gpu_handle(first).ptr) };
                 }
                 for &(shift_idx, table_slot, entry, encoded_shape, param) in &stage.promoted_table_uavs {
                     let Some((slot, bias)) = self.promoted_table_view_slot(
@@ -8060,6 +8102,23 @@ impl State {
                 }
             }
         }
+        let first = self.finish_promoted_bundle(host, heap_key, kind, count, &mut slots, all);
+        self.bundle_scratch = slots;
+        first.map(|(slot, _)| slot)
+    }
+
+    /// The bool permits replay of the exact same slot vector. A subrange
+    /// search can change its answer as the cache grows. Contiguous runs
+    /// and exact entries cannot change until the slots are returned.
+    fn finish_promoted_bundle(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        kind: ResourceType,
+        count: usize,
+        slots: &mut Vec<u32>,
+        mut all: bool,
+    ) -> Option<(u32, bool)> {
         // A register of the range the shader does not declare: a null view.
         if all && (slots.len() < count || slots.contains(&u32::MAX)) {
             let null = if kind == ResourceType::Uav {
@@ -8079,7 +8138,7 @@ impl State {
         // cache hits and contiguous runs, without changing slot lifetimes.
         #[cfg(feature = "diagnostics")]
         if all && crate::shows::stale_any() {
-            crate::shows::listed(&slots, |slot| host.cpu(slot).ptr, || {
+            crate::shows::listed(slots, |slot| host.cpu(slot).ptr, || {
                 format!("promoted table on pipeline {:#x}", self.pipeline)
             });
         }
@@ -8087,20 +8146,19 @@ impl State {
         // Each slot already has the same list lifetime as an individual
         // promoted table. All readability/ownership work above still runs.
         if all && *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS"))
-            && let Some(first) = contiguous_bundle(&slots)
+            && let Some(first) = contiguous_bundle(slots)
         {
-            self.bundle_scratch = slots;
             inc_promoted_more(BUNDLE_HIT, 1);
-            return Some(first);
+            return Some((first, true));
         }
-        let first = if all {
+        if all {
             slots.push(heap_key as u32);
             slots.push(((heap_key as u64 >> 32) as u32) ^ if kind == ResourceType::Uav { 0x8000_0000 } else { 0 });
             // A shorter table may start in the middle of an earlier
             // immutable copy. Match the full heap/kind tag and every slot
             // (including holes). Bound the scan even after a busy list.
             static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let cached = self.bundle_cache.get(slots.as_slice()).copied().or_else(|| {
+            let cached = self.bundle_cache.get(slots.as_slice()).copied().map(|slot| (slot, true)).or_else(|| {
                 if count == 0 || self.bundle_cache.capacity() > 32
                     || !*SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES"))
                 {
@@ -8113,7 +8171,7 @@ impl State {
                     let offset = key[..key.len() - 2].windows(count)
                         .position(|part| part == &slots[..count])?;
                     first.checked_add(offset as u32)
-                }).min()
+                }).min().map(|slot| (slot, false))
             });
             match cached {
                 Some(first) => {
@@ -8125,14 +8183,12 @@ impl State {
                     inc_promoted_more(BUNDLE_MADE, 1);
                     inc_promoted_more(BUNDLE_VIEWS, count as u64);
                     self.bundle_cache.insert(Box::from(slots.as_slice()), first);
-                    first
+                    (first, true)
                 }),
             }
         } else {
             None
-        };
-        self.bundle_scratch = slots;
-        first
+        }
     }
 
     /// The bound host sampler heap's handle at sampler `first` of the
@@ -8188,18 +8244,8 @@ impl State {
         encoded_shape: u8,
         kind: ResourceType,
     ) -> Option<(u32, u32)> {
-        use crate::descriptor::{DecodedRecord, stage};
         let uav = kind == ResourceType::Uav;
-        let is_raw_view = (encoded_shape & 0x3F) == 11;
-        let is_raw_srv = is_raw_view && !uav;
-        let is_raw_uav = is_raw_view && uav;
-        // What the slot must show: the DXIL shape, of an unordered access
-        // view for a UAV.
-        let base_shape = if uav {
-            (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE
-        } else {
-            encoded_shape & 0x7F
-        };
+        let is_raw_srv = (encoded_shape & 0x3F) == 11 && !uav;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             if uav {
                 inc_promoted_more(UAV_NO_ROOT, 1);
@@ -8217,7 +8263,41 @@ impl State {
             return Some((slot, 0));
         }
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        self.promoted_table_record(
+            list, host, heap_key, staged_here, crate::descriptor::record_words(handle), encoded_shape, kind,
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            None,
+        )
+    }
+
+    /// Both binders resolve the same coherent record. The projection can
+    /// remember only an exact fed memo entry or a shape-checked staged slot.
+    #[allow(clippy::too_many_arguments)]
+    fn promoted_table_record(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        words: [u64; 4],
+        encoded_shape: u8,
+        kind: ResourceType,
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        source: Option<&mut promoted_program::Source>,
+    ) -> Option<(u32, u32)> {
+        use crate::descriptor::{DecodedRecord, stage};
+        let uav = kind == ResourceType::Uav;
+        let is_raw_view = (encoded_shape & 0x3F) == 11;
+        let is_raw_srv = is_raw_view && !uav;
+        let is_raw_uav = is_raw_view && uav;
+        // What the slot must show: the DXIL shape, of an unordered access
+        // view for a UAV.
+        let base_shape = if uav {
+            (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE
+        } else {
+            encoded_shape & 0x7F
+        };
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             if uav {
                 inc_promoted_more(UAV_NO_RECORD, 1);
             }
@@ -8270,6 +8350,10 @@ impl State {
             }
             let fed_key = (heap_key, at, len);
             if let Some(&(slot, bias)) = self.fed_table_srv_cache.get(&fed_key) {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(source) = source {
+                    *source = promoted_program::Source::Fed;
+                }
                 inc_promoted_table_srv(0);
                 return Some((slot, bias));
             }
@@ -8282,6 +8366,10 @@ impl State {
                     let slot = self.single(heap_key, host)?;
                     host.raw_at(slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias));
                     self.fed_table_srv_cache.insert(fed_key, (slot, bias));
+                    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                    if let Some(source) = source {
+                        *source = promoted_program::Source::Fed;
+                    }
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
                 }
@@ -8304,6 +8392,10 @@ impl State {
             let actual = host.slot_shape(q.index);
             if actual == base_shape {
                 let bias = if is_raw_view { u32::from(host.slot_shift(q.index)) } else { 0 };
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(source) = source {
+                    *source = promoted_program::Source::Staged;
+                }
                 inc_promoted_table_srv(if is_raw_srv { 2 } else { 4 });
                 return Some((q.index, bias));
             }
@@ -8340,6 +8432,10 @@ impl State {
                     let actual = host.slot_shape(index);
                     if actual == base_shape {
                         let bias = if is_raw_view { u32::from(host.slot_shift(index)) } else { 0 };
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        if let Some(source) = source {
+                            *source = promoted_program::Source::Staged;
+                        }
                         inc_promoted_table_srv(if is_raw_srv { 2 } else { 5 });
                         return Some((index, bias));
                     }
