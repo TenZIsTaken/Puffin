@@ -1,0 +1,49 @@
+# Eligibility of the vertex stage in the private grading probe
+
+The [same-list grading diagnostic](../scripts/native/fullscreen/README.md) repeats the original vertex stage twice. A write to a texture, buffer or other shared state during either repeat could alter the real draw. The [replay-only gate](../crates/larp-gpu/src/pipeline/host/grade.rs) permits exactly two reviewed vertex containers for the recorded pair `7affbd5bbaa830f3+7c649c422f6208e4`. It hashes the complete bytes supplied as `desc.VS` to D3D12. Any other variant requires a new audit.
+
+## Original refusal
+
+On 16 December 2026 the private archived-driver tests accepted title pipeline `05cd292cc696fdf441059380fb13e8e6` in both arms but declined the twin. Keep `archived-driver-02` and `archived-driver-grade03` as failed preflights. In both, the vertex [guest store classifier](../crates/larp-gpu/src/pipeline.rs) returned `(true, true, false)` for buffer, address and image stores. The decoded program contained a single `s_swappc_b64`. The classifier treats such indirect control flow as potentially writing memory. [Vertex lowering](../crates/larp-shader/src/emit/lower.rs) receives the fetch results as vertex inputs. No other decoded instruction set any store flag. All three pixel flags were false.
+
+Only the actual host program determines what executes in the extra draws. Keep the conservative guest classification for all ordinary work, barriers and scheduling. The local gate also requires that exact vertex metadata, a vertex translation without a replacement, a replaced pixel stage with all three flags clear, and the existing exact pixel and trial digests. The unmasked, non-fallback, no-UAV, opaque-target, depth, stream-output, root and live recording checks still apply.
+
+## Host code review
+
+The temporary test-only export in grade03 copied the complete D3D12 vertex bytecode of the accepted pipeline. The export was removed before grade04. The private files and disassembly are under `$HOME\PuffinLab\tests\archived-driver-grade03`. The inputs for A used no compiler overrides. B used `LARP_DENSE_USER_DATA=1`, `LARP_INDEXED_SRVS=adaptive`, `LARP_MESH_FINAL_INDICES=1`, `LARP_MESH_SCHEDULE=1` and `LARP_MESH_EARLY_COUNTS=1`. Both used the standard shader pack.
+
+| Host layout | Size | BLAKE3 of complete container |
+| --- | ---: | --- |
+| A, descriptor table | 3,697 bytes | `b28abf91dd5404cbba4d68ec64b6651fa40c9461fe24e75881e5443d28b6fec1` |
+| B, indexed SRV | 3,641 bytes | `539c479722729aef42bb37b67e0e5703ce035c42b3f7cd83c702325d09351670` |
+
+Each DXBC container contained a single DXIL program and no legacy SHDR or SHEX. Each module defined one straight-line `vs_6_6` main. DXC disassembly and an independent enumeration of every instruction yielded the following complete counts.
+
+| Operation | A | B |
+| --- | ---: | ---: |
+| LoadInput | 2 | 2 |
+| CreateHandleFromBinding / CreateHandleFromHeap / AnnotateHandle | 2 / 0 / 2 | 2 / 1 / 3 |
+| CBufferLoadLegacy / TextureLoad | 3 / 1 | 5 / 1 |
+| extractvalue / bitcast | 12 / 10 | 14 / 10 |
+| fmul / FMad / fdiv | 2 / 4 / 1 | 2 / 4 / 1 |
+| StoreOutput / return | 9 / 1 | 9 / 1 |
+
+Both variants read two position components, three constant rows from `b128,space1`, and one texel from a Texture2D SRV. A obtains its texture through `t0,space2`. B performs two additional user-buffer reads to obtain the heap index. The only heap handle in B is annotated as a read-only Texture2D and consumed by TextureLoad. Neither module declares a UAV. Neither has an atomic, resource store, memory store, indirect call or additional entry point. StoreOutput writes just four position and five texture-coordinate components for the rasterizer. The PSO gate excludes stream output. This establishes the absence of vertex resource writes for these exact programs. It cannot establish that the inputs are correct or unchanged.
+
+## Reproduction and limits
+
+In the isolated Windows SDK shell, review both disassemblies including all handle uses. DXC SHA-256 was `073a5d88b2643622905677ef463d1ca3d4dcc7ae4a8295431d36377a57e599d8`. Keep program data and disassembly private.
+
+```powershell
+$lab = "$HOME\PuffinLab"
+$dir = "$lab\tests\archived-driver-grade03"
+foreach ($arm in "A","B") {
+    $file = "$dir\$arm.vs.dxil"
+    & "$lab\venv\Scripts\python.exe" -IB -c "import blake3,sys,pathlib; b=pathlib.Path(sys.argv[1]).read_bytes(); print(len(b), blake3.blake3(b).hexdigest())" $file
+    dxc.exe -dumpbin $file
+}
+```
+
+The private `check_grade.ps1 -n grade04` ran the ignored `archived_graphics_driver` test in separate processes with the same A and B switches. Each created one compatible twin and one original PSO with zero fallback stages. A had 24 combined user words and zero indexed stages. B had 16 and one. All three `pipeline::host::grade::tests` passed, including rejection of changed store flags, digest prefixes, unknown code, mismatched indexing and size. See `archived-driver-grade04\A.log`, `B.log` and `cpu.log`. Use a fresh suffix to repeat the archived preflight.
+
+The original render01 release predates this gate and still declines the twin. A new release, matching provenance and separate private cache are needed before a coordinated diagnostic. Require the GPU table checks, changed target, exact repeated control, exact trial and preserved title state. No title draw, game timing or native-equivalence claim follows from PSO creation.

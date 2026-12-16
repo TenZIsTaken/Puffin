@@ -92,6 +92,21 @@ fn layout(params: &[D3D12_ROOT_PARAMETER1]) -> Option<Vec<Parameter>> {
         .collect()
 }
 
+// The guest's s_swappc_b64 vertex-fetch call conservatively marks both
+// buffer and address stores. Only these two complete, reviewed host VS
+// containers have the read-only instruction streams in windows-grade-eligibility.md.
+// This exception is local to the replay probe. Keep all scheduling flags.
+const TABLE_VS: &str = "b28abf91dd5404cbba4d68ec64b6651fa40c9461fe24e75881e5443d28b6fec1";
+const INDEXED_VS: &str = "539c479722729aef42bb37b67e0e5703ce035c42b3f7cd83c702325d09351670";
+
+fn audited_vertex(stores: [bool; 3], indexed: bool, size: usize, digest: &str) -> bool {
+    stores == [true, true, false]
+        && matches!(
+            (indexed, size, digest),
+            (false, 3697, TABLE_VS) | (true, 3641, INDEXED_VS)
+        )
+}
+
 pub(super) fn build(
     device: &ID3D12Device,
     stages: &[Stage],
@@ -104,11 +119,7 @@ pub(super) fn build(
     let [vs, ps] = stages else { return None };
     if vs.shader.hash != "7affbd5bbaa830f3"
         || ps.shader.hash != "7c649c422f6208e4"
-        || !ps.translated().replaced
-        || vs.translated().replaced
-        || vs.translated().stores
         || !eligible(desc)
-        || blake3::hash(code_bytes(&desc.PS)).to_hex().as_str() != ORIGINAL
         || stages.iter().any(|s| {
             s.quad
                 || s.fallback
@@ -117,6 +128,26 @@ pub(super) fn build(
                 || !s.promoted_table_uavs.is_empty()
                 || s.promoted_uav_bundle.is_some()
         })
+    {
+        return None;
+    }
+    let vertex = vs.translated();
+    let pixel = ps.translated();
+    let bytes = code_bytes(&desc.VS);
+    if vertex.host.stage != larp_shader::HwStage::Vs
+        || vertex.replaced
+        || pixel.host.stage != larp_shader::HwStage::Ps
+        || !pixel.replaced
+        || pixel.stores
+        || pixel.stores_by_address
+        || pixel.stores_images
+        || !audited_vertex(
+            [vertex.stores, vertex.stores_by_address, vertex.stores_images],
+            vertex.host.indexed_srvs(),
+            bytes.len(),
+            blake3::hash(bytes).to_hex().as_str(),
+        )
+        || blake3::hash(code_bytes(&desc.PS)).to_hex().as_str() != ORIGINAL
     {
         return None;
     }
@@ -199,6 +230,24 @@ pub(crate) fn test_variant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_audited_vertex_programs_and_exact_store_profiles_can_repeat() {
+        for (indexed, size, digest) in [(false, 3697, TABLE_VS), (true, 3641, INDEXED_VS)] {
+            let flags = [true, true, false];
+            assert!(audited_vertex(flags, indexed, size, digest));
+            for bits in 0..8 {
+                let stores = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+                assert_eq!(audited_vertex(stores, indexed, size, digest), stores == flags);
+            }
+            assert!(!audited_vertex(flags, !indexed, size, digest));
+            assert!(!audited_vertex(flags, indexed, size - 1, digest));
+            assert!(!audited_vertex(flags, indexed, size, &digest[..16]));
+            let unknown = blake3::hash(&vec![0; size]).to_hex();
+            assert!(!audited_vertex(flags, indexed, size, unknown.as_str()));
+        }
+    }
+
     #[test]
     fn twin_requires_a_single_opaque_color_write() {
         let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
