@@ -6,6 +6,10 @@ use std::io::{BufReader, Read};
 #[path = "packet_gpu_tests.rs"]
 mod gpu;
 
+#[cfg(windows)]
+#[path = "joint_record_tests.rs"]
+mod joint;
+
 fn word(index: u32, root: RootType) -> UserData {
     UserData {
         index,
