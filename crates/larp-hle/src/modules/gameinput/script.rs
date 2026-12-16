@@ -27,6 +27,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::mouselook::SCRIPT_MOTION;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, Source, UP, VIEW, X, Y,
@@ -250,6 +252,8 @@ impl Scripted {
         for step in due {
             let present = larp_gpu::frame::metered_presents();
             if present != 0 && matches!(step.what, What::Stick(1, ..)) {
+                let (movements, releases, dedicated_capture) = SCRIPT_MOTION.anchor();
+                tracing::info!(frame, present, movements, releases, dedicated_capture, "input script: mouse activity");
                 tracing::info!(frame, present, "input script: right stick anchor");
             }
             tracing::info!(
@@ -268,9 +272,13 @@ impl Scripted {
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
         }
+        if !self.pending.iter().any(|s| matches!(s.what, What::Stick(1, ..))) {
+            SCRIPT_MOTION.stop();
+        }
     }
 
     fn clear_inputs(&mut self) {
+        SCRIPT_MOTION.stop();
         self.buttons = 0;
         self.releases.clear();
         self.sticks = [None; 2];

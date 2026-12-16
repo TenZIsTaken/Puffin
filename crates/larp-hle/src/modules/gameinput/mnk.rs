@@ -2061,6 +2061,7 @@ impl Mouse {
 
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
         if delta != [0, 0] {
+            crate::mouselook::SCRIPT_MOTION.movement();
             self.last_motion = Some(now);
             crate::vehicle::note_mouse_motion();
         }
@@ -2528,6 +2529,10 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         } else if elapsed >= Duration::from_millis(8) {
             let displacement = recenter(hwnd, m.centered);
             let d = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
+            // Only the cursor fallback. Installed aim already counts the raw packets.
+            if d != [0, 0] {
+                crate::mouselook::SCRIPT_MOTION.movement();
+            }
             m.centered = displacement.is_some();
             m.last = Some(now);
             d

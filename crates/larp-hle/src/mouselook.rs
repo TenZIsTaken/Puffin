@@ -165,6 +165,52 @@ static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// once-per-frame `PeekMessageA` pump. Cleared for good if another component
 /// takes the mouse's raw input from it (see [`raw_mouse_still_ours`]).
 static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Aggregate observations only between metered right-stick script steps.
+/// Count accepted motion events before they can cancel each other, without
+/// inspecting keys or draining, suppressing or changing any input.
+pub(crate) struct ScriptMotion {
+    active: AtomicBool,
+    movements: AtomicU64,
+    releases: AtomicU64,
+}
+
+impl ScriptMotion {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            movements: AtomicU64::new(0),
+            releases: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn anchor(&self) -> (u64, u64, bool) {
+        self.active.store(true, Ordering::Relaxed);
+        let movements = self.movements.load(Ordering::Relaxed);
+        let releases = self.releases.load(Ordering::Relaxed);
+        let dedicated_capture = installed() && captured() && RAW_THREAD_ACTIVE.load(Ordering::Acquire);
+        (movements, releases, dedicated_capture)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn movement(&self) {
+        if self.active.load(Ordering::Relaxed) {
+            self.movements.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&self) {
+        if self.active.load(Ordering::Relaxed) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) static SCRIPT_MOTION: ScriptMotion = ScriptMotion::new();
+
 /// The raw-input thread's timer (on its own window) and period for checking it
 /// still owns the mouse's raw input.
 const RAW_OWNER_TIMER: usize = 1;
@@ -521,6 +567,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         discard_raw();
         STICK_DELTA.clear();
         if was {
+            SCRIPT_MOTION.release();
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
         }
@@ -863,6 +910,7 @@ fn raw_input(lparam: isize) {
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            SCRIPT_MOTION.movement();
             crate::vehicle::note_mouse_motion();
         }
         // Require at least 4 raw counts in a single packet so nudging the desk
@@ -1850,6 +1898,28 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn script_motion_counts_events_and_capture_releases_only_between_anchors() {
+        let motion = super::ScriptMotion::new();
+        let counts = || {
+            let (movements, releases, _) = motion.anchor();
+            (movements, releases)
+        };
+        motion.movement();
+        motion.release();
+        assert_eq!(counts(), (0, 0));
+        motion.movement();
+        motion.movement();
+        assert_eq!(counts(), (2, 0));
+        motion.release();
+        assert_eq!(counts(), (2, 1));
+        assert_eq!(counts(), (2, 1));
+        motion.stop();
+        motion.movement();
+        motion.release();
+        assert_eq!(counts(), (2, 1));
+    }
 
     #[test]
     fn macos_clip_skips_duplicates_but_retries_after_changes_or_failure() {
