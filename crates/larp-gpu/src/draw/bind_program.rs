@@ -377,15 +377,21 @@ impl Program {
         view: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
         memory: Option<&crate::memory::Ready>,
         buffer: &mut [u32; LIMIT],
+        combining: bool,
     ) -> bool {
         if let Some((param, n)) = self.constants {
             let values = &mut buffer[..usize::from(n)];
             if !self.fill(state, compute, made, shifts, memory, values) {
                 return false;
             }
-            // SAFETY: this stage was lowered from the signature installed
-            // on this list, after all sharing and fallback decisions.
-            unsafe { state.sent.constants(list, compute, param.into(), values) };
+            if !combining {
+                // SAFETY: this stage was lowered from the signature installed
+                // on this list, after all sharing and fallback decisions.
+                unsafe { state.sent.constants(list, compute, param.into(), values) };
+            }
+        } else if combining {
+            // The caller will publish the final two complete blocks together.
+            return false;
         }
         for &op in &self.bindings {
             let (param, kind, gpu) = match op {

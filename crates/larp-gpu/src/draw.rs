@@ -425,6 +425,8 @@ fn inc_promoted_table_srv(idx: usize) {
 pub(crate) fn promoted_srv_report(frames: f64) {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     crate::pipeline::host::table_sibling::report();
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    crate::pipeline::host::draw_record::report();
     fn take<const N: usize>(frames: f64, field: impl Fn(&DrawCounterShard) -> &[AtomicU64; N]) -> [f64; N] {
         std::array::from_fn(|i| {
             DRAW_COUNTERS.iter().map(|shard| field(shard)[i].swap(0, Ordering::Relaxed)).sum::<u64>() as f64 / frames
@@ -5219,6 +5221,23 @@ impl State {
     }
 
     fn bind_impl(&mut self, list: &HostList, p: &HostPipeline, compute: bool, _direct_mesh: bool) -> bool {
+        // Reserve the entire shared record before any bind effects. On
+        // allocation failure select the original PSO with no replay.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut local_record = std::mem::MaybeUninit::uninit();
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let (p, mut record) = if _direct_mesh && p.mesh && !compute
+            && let Some(pair) = p.record.as_deref()
+            && let Some(write) = pair.reserve(list, &mut local_record)
+        {
+            (&pair.pipeline, Some(write))
+        } else {
+            (p, None)
+        };
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let combining = record.is_some();
+        #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+        let combining = false;
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -5636,13 +5655,20 @@ impl State {
             if let Some(program) = bind_program::get(stage) {
                 let ok = program.execute(
                     self, list, compute, writes, &made, promoted_srv_shifts, list_view, memory.as_ref(),
-                    &mut stack_values,
+                    &mut stack_values, combining,
                 );
                 self.scratch.made = made;
                 // A dynamic failure must take the original drop path. Never
                 // repeat side effects through the generic binder after a bind.
                 if !ok {
                     return false;
+                }
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(packet) = &mut record {
+                    let Some((0, n)) = stage.user_data else { return false };
+                    if !packet.append(&stack_values[..n as usize]) {
+                        return false;
+                    }
                 }
                 continue;
             }
@@ -5690,8 +5716,15 @@ impl State {
                     };
                     values[u.index as usize] = value;
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, values) };
+                if !combining {
+                    // SAFETY: an open list and the whole constants parameter.
+                    unsafe { self.sent.constants(list, compute, param, values) };
+                }
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if let Some(packet) = &mut record && (param != 0 || !packet.append(values)) {
+                    self.scratch.made = made;
+                    return false;
+                }
                 if let Some(v) = heap_values {
                     self.scratch.values = v;
                 }
@@ -5856,6 +5889,18 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+            }
+        }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(packet) = record {
+            use crate::pipeline::host::draw_record::Publication;
+            // SAFETY: the selected root describes both checked b0 spans.
+            // The list holds CBV bytes through its last use. Inline values
+            // are consumed immediately and cover the entire parameter.
+            match packet.finish() {
+                Some(Publication::Cbv(address)) => unsafe { self.sent.set(list, false, 0, Arg::Cbv, address) },
+                Some(Publication::Inline(words)) => unsafe { self.sent.constants(list, false, 0, words) },
+                None => return false,
             }
         }
         // Every stage binds snapshots from before this draw's writes. Only

@@ -28,6 +28,8 @@ pub(crate) mod compiler_guard;
 pub(crate) mod grade;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod table_sibling;
+#[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+pub(crate) mod draw_record;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -963,6 +965,8 @@ impl BindTrace {
 
 pub(crate) struct HostPipeline {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    pub(crate) record: Option<Box<draw_record::Pair>>,
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     pub(crate) table_sibling: Option<Box<table_sibling::Alternate>>,
     #[cfg(feature = "replay")]
     pub(crate) grade: Option<Box<grade::Twin>>,
@@ -1129,6 +1133,8 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        let mut before_link = None;
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean)?;
             if !original.replaced && !ms.container.is_empty() {
@@ -1143,6 +1149,10 @@ impl HostPipeline {
                 match linked {
                     Ok(None) => {}
                     Ok(Some(linked)) => {
+                        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                        if !quad && !lean && !fallback && draw_record::enabled(&ms.hash) {
+                            before_link = Some((dxils[0].clone()?, dxils[1].clone()?));
+                        }
                         let Some(bytes) = original.matching_dxil(linked) else {
                             return refuse("linked mesh binding ABI changed", shaders);
                         };
@@ -1746,6 +1756,8 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                record: None,
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 table_sibling: None,
                 #[cfg(feature = "replay")]
                 grade: None,
@@ -1869,7 +1881,10 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            return Some(HostPipeline {
+            #[cfg_attr(not(all(windows, feature = "replay", not(feature = "diagnostics"))), allow(unused_mut))]
+            let mut result = HostPipeline {
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                record: None,
                 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
                 table_sibling,
                 #[cfg(feature = "replay")]
@@ -1893,7 +1908,15 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
-            });
+            };
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            if !metal && !quad && !fallback && !lean && linked.is_none() {
+                result.record = draw_record::build(
+                    &host.device, &result, &params, &samplers, flags, &places, &state, ms_code, ps_code,
+                    g, sample_mask, depth_bounds, before_link.as_ref(),
+                );
+            }
+            return Some(result);
         }
 
         // A pipeline the title makes for rectangles gets a geometry stage
@@ -2022,6 +2045,8 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            record: None,
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
             table_sibling: None,
             #[cfg(feature = "replay")]

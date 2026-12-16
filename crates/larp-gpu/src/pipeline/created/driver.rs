@@ -39,6 +39,8 @@ fn archived_graphics_driver() {
     let mut fallback = 0;
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     let mut projected = 0;
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    let mut records_built = 0;
     for record in &records {
         if record.shaders.len() != 2 {
             continue;
@@ -100,6 +102,21 @@ fn archived_graphics_driver() {
             );
             projected += 1;
         }
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        if let Some(pair) = pso.record.as_deref() {
+            let alt = &pair.pipeline;
+            assert!(pso.mesh && alt.mesh && replacements == 0);
+            assert_ne!(alt.root, pso.root);
+            assert_ne!(alt.pso, pso.pso);
+            assert!(alt.record.is_none() && pso.table_sibling.is_none());
+            assert_eq!(alt.stages.len(), 2);
+            for (src, dst) in pso.stages.iter().zip(&alt.stages) {
+                assert_eq!(dst.user_data, Some((0, src.user_data.unwrap().1)));
+                assert!(std::ptr::eq(src.translated(), dst.translated()));
+            }
+            records_built += 1;
+            eprintln!("draw record {first}+{ps} words={words}");
+        }
         twins += usize::from(pso.grade.is_some());
         eprintln!(
             "accepted {key} {first}+{ps} words={words} replacements={replacements} twin={}",
@@ -116,6 +133,11 @@ fn archived_graphics_driver() {
         "missing pairs {counts:?}"
     );
     assert_eq!(accepted, expected);
+    #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+    if let Ok(n) = env::var("LARP_TEST_RECORD_COUNT") {
+        eprintln!("driver records={records_built}");
+        assert_eq!(records_built, n.parse::<usize>().unwrap());
+    }
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
     if let Ok(n) = env::var("LARP_TEST_PROJECTED_COUNT") {
         eprintln!("driver projected={projected}");

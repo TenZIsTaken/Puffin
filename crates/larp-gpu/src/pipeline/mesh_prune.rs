@@ -252,7 +252,7 @@ static LINKED: Mutex<Option<LinkCache>> = Mutex::new(None);
 /// asked for again are linked again.
 pub(crate) fn clear_link_cache() -> u64 {
     #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-    let extra = super::host::table_sibling::clear();
+    let extra = super::host::table_sibling::clear() + super::host::draw_record::clear();
     #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
     let extra = 0;
     let mut guard = LINKED.lock().unwrap_or_else(|e| e.into_inner());
