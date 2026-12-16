@@ -24,6 +24,9 @@ use crate::host::host;
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
+#[cfg(feature = "replay")]
+pub(crate) mod grade;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -957,6 +960,8 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    #[cfg(feature = "replay")]
+    pub(crate) grade: Option<Box<grade::Twin>>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1736,6 +1741,8 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                #[cfg(feature = "replay")]
+                grade: None,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1823,6 +1830,8 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                #[cfg(feature = "replay")]
+                grade: None,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1971,6 +1980,10 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            #[cfg(feature = "replay")]
+            grade: if !depth_bounds && !zero_gs_rect && rect_gs.is_none() {
+                grade::build(&host.device, &bound, &desc, &params, &samplers, flags)
+            } else { None },
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,

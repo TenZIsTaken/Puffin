@@ -11,6 +11,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import fullscreen_reference as ref
 
+ORIGINAL = "104f3b4fe5710bbbb8ded6eab537f1e48ac7ed74bc4ce79556f10a35cb11664e"
+TRIAL = "7adccc5a9eaa1dd237d0420f0e9f9c7905eeb6e325a58692b8d4a4cf8d886d54"
+
 
 def dwords(value, count):
     words = json.loads(value)
@@ -90,6 +93,38 @@ def tables(fields):
                 constant_bytes=constant_sizes, null_or_clamped=invalid)
 
 
+def twin(fields, hashes, verified):
+    """Only classify a trial with an exact same-list control and proven CBV offsets."""
+    if not verified or fields["pixel_blake3"] != ORIGINAL or fields["twin_blake3"] != TRIAL:
+        raise ValueError("unverified twin or program identity")
+    if "twin_unavailable" in fields or fields["shift_buffer_bound"] != "true":
+        raise ValueError("incomplete comparison")
+    start = int(fields["twin_heap_start"])
+    direct = json.loads(fields["twin_direct"])
+    if (not 0 < start < (1 << 64) or type(direct) is not list or len(direct) != 3
+            or any(type(used) is not bool for used in direct)):
+        raise ValueError("invalid heap or CBV copy flags")
+    expected = dwords(fields["twin_expected"], 3)
+    observed = dwords(fields["table_words"], 26)
+    if expected != observed[:3]:
+        raise ValueError("GPU used different CBV locations")
+    for i, needed in enumerate((1360, 80, 64)):
+        view = re.fullmatch(r"Some\(\(\d+, \d+, \d+, Constant\((\d+), (\d+)\)\)\)",
+                            fields[f"recording_view[{i}]"])
+        if view is None or int(view[2]) < needed:
+            raise ValueError("missing or short CBV")
+        offset = int(view[1]) - start
+        if (offset < 0 or offset % 16 or offset + needed > 0x7fff0000
+                or expected[i] != (0x80000000 | (offset >> 4)) or (direct[i] and offset % 256)):
+            raise ValueError("inconsistent inline CBV")
+    if hashes["before"] == hashes["after"]:
+        raise ValueError("original draw did not change target")
+    if hashes["repeat"] != hashes["after"]:
+        raise ValueError("original repeat diverged from title draw")
+    return dict(exact=hashes["trial"] == hashes["after"], direct_cbvs=direct,
+                scope="one draw on one command list")
+
+
 def inspect(directory):
     path = directory / "inventory.txt"
     if path.stat().st_size > 65536:
@@ -104,7 +139,11 @@ def inspect(directory):
     except ImportError:
         blake3 = None
     hashes = {}
-    for name in ("before", "after"):
+    names = ["before", "after"]
+    paired = any(k in fields for k in ("twin_blake3", "twin_expected", "trial_blake3", "repeat_blake3"))
+    if paired:
+        names += ["repeat", "trial"]
+    for name in names:
         path = directory / (name + ".bin")
         if path.stat().st_size != height * stride:
             raise ValueError("incorrect image size")
@@ -119,17 +158,26 @@ def inspect(directory):
                     raise ValueError("capture digest mismatch")
     if (hashes["before"] == hashes["after"]) != (fields["before_blake3"] == fields["after_blake3"]):
         raise ValueError("inconsistent capture digest comparison")
-    return dict(replay_allowed=False, complete=False, missing=fields["missing"].split(","),
+    result = dict(replay_allowed=False, complete=False, missing=fields["missing"].split(","),
                 presents_at_record=int(fields["presents_at_record"]), size=[width, height], format=fmt,
                 image_sha256=hashes, capture_digests_verified=bool(blake3),
                 target_changed=hashes["before"] != hashes["after"], tables=tables(fields))
+    if paired:
+        result["twin"] = twin(fields, hashes, bool(blake3))
+    elif "twin_unavailable" in fields:
+        result["twin_unavailable"] = fields["twin_unavailable"]
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--require-twin", action="store_true")
+    args = parser.parse_args()
     try:
-        report = inspect(parser.parse_args().directory)
+        report = inspect(args.directory)
     except (KeyError, ValueError, OSError) as exc:
         parser.error(f"invalid or incomplete inventory ({exc})")
     print(json.dumps(report, indent=2))
+    if not report.get("twin", {}).get("exact", not args.require_twin):
+        raise SystemExit("CBV trial differed or was unavailable")

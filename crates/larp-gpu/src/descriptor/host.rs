@@ -1480,6 +1480,17 @@ impl HostHeap {
         self.strides.as_ref().map(|s| s.1)
     }
 
+    /// An already-published raw heap view. Diagnostics must never cause
+    /// creation of a new view while checking the original draw's bindings.
+    #[cfg(feature = "replay")]
+    pub(crate) fn bound_heap_range(&self) -> Option<(u64, u64)> {
+        let range = &self.heap_view.0;
+        let end = range[1].load(std::sync::atomic::Ordering::Acquire);
+        if end == 0 { return None; }
+        let start = range[0].load(std::sync::atomic::Ordering::Acquire);
+        (start < end && self.dynamic_base == 606783).then_some((start, end))
+    }
+
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {

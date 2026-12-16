@@ -1,5 +1,7 @@
-//! One private inventory of the original fullscreen draw. Only the target
-//! and 26 lookup words are GPU observations. No replay format accepts this.
+//! Private inventory of the original fullscreen draw, with an optional
+//! same-list image comparison. No standalone replay format accepts this.
+
+mod twin;
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -86,6 +88,10 @@ fn request() -> Option<&'static Request> {
             })
         })
         .as_ref()
+}
+
+pub(crate) fn twin_requested() -> bool {
+    std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() && request().is_some()
 }
 
 fn argument(args: &RootArgs, param: u32, kind: Arg) -> Option<&Had> {
@@ -285,6 +291,7 @@ pub(super) struct Pending {
     shape: Shape,
     before: Copy,
     words: Option<ID3D12Resource>,
+    twin: Option<twin::Images>,
 }
 
 #[inline]
@@ -391,8 +398,26 @@ fn record(
         state.blend,
         state.stencil
     );
+    // last_use is the logical state. Native barriers queued by the title
+    // must execute before our copies, even if the twin later declines.
+    list.note_gpu_work();
     let words = lookup_words(state, p, list, &mut report);
     let before = copy(list, &target.texture, shape).ok_or("first readback unavailable")?;
+    let twin = if std::env::var_os("LARP_FULLSCREEN_TWIN").is_some() {
+        let images = if words.is_some() {
+            twin::record(state, p, list, &target.texture, shape)
+        } else {
+            Err("unresolved table")
+        };
+        match images {
+            Ok(pair) => Some(pair),
+            Err(reason) => {
+                tracing::warn!(reason, "fullscreen twin unavailable");
+                writeln!(report, "twin_unavailable={reason}").ok();
+                None
+            }
+        }
+    } else { None };
     tracing::info!(
         presented,
         table = words.is_some(),
@@ -405,11 +430,13 @@ fn record(
         shape,
         before,
         words,
+        twin,
     })
 }
 
 type Pair = (Box<Pending>, Copy);
 static SUBMITTED: OnceLock<(u64, Mutex<Option<Pair>>)> = OnceLock::new();
+static REPEATED: AtomicBool = AtomicBool::new(false);
 
 impl Pending {
     pub(super) fn finish(self: Box<Self>, list: &HostList) {
@@ -424,6 +451,8 @@ impl Pending {
         list.defer_host(move || {
             if let Some(pair) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = SUBMITTED.set((id, Mutex::new(Some(pair))));
+            } else {
+                REPEATED.store(true, std::sync::atomic::Ordering::Release);
             }
         });
     }
@@ -451,6 +480,12 @@ impl Pending {
             let file = std::fs::File::create_new(self.path.join(format!("{name}.bin")))?;
             let digest = image.write(file)?;
             writeln!(self.report, "{name}_blake3={digest}").map_err(io::Error::other)?;
+        }
+        if let Some(images) = self.twin {
+            images.save(self.path, &mut self.report)?;
+        }
+        if REPEATED.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("repeated fullscreen recording"));
         }
         // Last file is the inventory, never a replay-ready marker.
         let mut file = std::fs::File::create_new(self.path.join("inventory.txt"))?;
@@ -512,6 +547,10 @@ pub(crate) fn land(list: &HostList) {
     let Some((pending, after)) = pair.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    if REPEATED.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!("fullscreen inventory rejected after repeated submission");
+        return;
+    }
     match pending.save(after) {
         Ok(()) => tracing::info!("fullscreen inventory saved, replay remains disabled"),
         Err(error) => tracing::warn!(%error,"fullscreen inventory incomplete"),
