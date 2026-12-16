@@ -1100,6 +1100,9 @@ impl Shader {
             }
         }
         super::bitcode::packet_static::apply(&mut self);
+        if super::bitcode::opt::table_projection::fed::apply(&mut self) {
+            ud_size = self.user_data.next_multiple_of(4) * 4;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

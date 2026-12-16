@@ -407,3 +407,80 @@ fn archived_relocate_pixel() {
     }
     assert!(accepted > 0);
 }
+
+#[test]
+#[ignore = "private archived pairs and Windows SDK, no device"]
+fn archived_fed_packets() {
+    use emit::validator::Validator;
+    let mut sdk = Validator::load(Some(&Validator::default_path().unwrap())).unwrap();
+    emit::set_host_nvidia(true);
+    emit::set_host_max_wave(32);
+    let list = std::env::var("LARP_TEST_GRAPHICS_PAIRS").unwrap();
+    let pairs = list
+        .split(',')
+        .map(|s| s.split_once('+').unwrap())
+        .collect::<Vec<_>>();
+    let keys = pairs
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .collect::<HashSet<_>>();
+    assert!(
+        keys.iter()
+            .all(|k| k.len() == 16 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    let archive = recorded(&keys);
+    let dir = std::path::PathBuf::from(std::env::var_os("LARP_TEST_FED_DIR").unwrap());
+    assert!(dir.is_absolute());
+    std::fs::create_dir(&dir).unwrap();
+    let mut accepted = 0;
+    let heap = emit::heap_view_slot();
+    for &(first, pixel) in &pairs {
+        let source = &archive[pixel];
+        let mesh = emit::translate(&archive[first]).unwrap();
+        if mesh.stage != HwStage::Ms {
+            eprintln!("skipped {first}+{pixel}");
+            continue;
+        }
+        let mut ps = emit::translate(source).unwrap();
+        let linked = emit::link_mesh(&archive[first], &mesh.dxil, &ps.dxil, false)
+            .unwrap()
+            .is_some();
+        if linked {
+            ps = emit::link_pixel(source, false, false).unwrap();
+        }
+        let offset = mesh.user_data_dwords();
+        let suffix = offset + ps.user_data_dwords();
+        let dynamic = if linked {
+            relocate_linked_pixel
+        } else {
+            relocate_pixel
+        };
+        let baseline = dynamic(source, &ps, offset).unwrap();
+        sdk.validate(&mut baseline.clone()).unwrap();
+        let regs = ps.promoted_srvs.iter().map(|v| v.0).collect::<Vec<_>>();
+        let raw = ps
+            .promoted_srvs
+            .iter()
+            .map(|v| format!("{}:{}", v.0, v.3))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(emit::project_fed_pixel(source, &ps, offset, linked, &[], heap).is_none());
+        assert!(emit::project_fed_pixel(source, &ps, offset, linked, &regs, heap + 1).is_none());
+        let Some(result) = emit::project_fed_pixel(source, &ps, offset, linked, &regs, heap) else {
+            eprintln!("declined {first}+{pixel}");
+            continue;
+        };
+        assert!(result != baseline);
+        sdk.validate(&mut result.clone()).unwrap();
+        assert!(dynamic(source, &ps, offset).unwrap() == baseline);
+        let stem = format!("{first}.{pixel}.{offset}");
+        std::fs::write(dir.join(format!("{stem}.dynamic.dxil")), baseline).unwrap();
+        std::fs::write(dir.join(format!("{stem}.fed.dxil")), result).unwrap();
+        eprintln!(
+            "projected {first}+{pixel} offset={offset} suffix={suffix} heap={heap} raw={raw}"
+        );
+        accepted += 1;
+    }
+    eprintln!("fed projection pairs={} accepted={accepted}", pairs.len());
+    assert!(accepted > 0);
+}

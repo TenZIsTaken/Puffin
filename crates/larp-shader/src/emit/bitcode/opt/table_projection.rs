@@ -25,6 +25,7 @@ use crate::{HwStage, RootType};
 
 #[cfg(test)]
 mod tests;
+pub(in crate::emit) mod fed;
 
 const MAX_READS: usize = 128;
 const MAX_WORDS: usize = 6;
@@ -130,6 +131,19 @@ fn binding(
     target: (u32, u32, u32),
     props: (u32, u32),
 ) -> Option<u32> {
+    binding_in(s, tree, uses, target, props, Some(s.entry))
+}
+
+// Some pixel SRVs are created lazily, wholly inside a material branch.
+// Demand the same definition block for both the raw and annotated handle.
+fn binding_in(
+    s: &Shader,
+    tree: &Tree,
+    uses: &Uses,
+    target: (u32, u32, u32),
+    props: (u32, u32),
+    mut block: Option<usize>,
+) -> Option<u32> {
     let m = &s.m;
     let (reg, space, class) = target;
     let mut bound = None;
@@ -156,7 +170,7 @@ fn binding(
                 if lo > reg || hi < reg {
                     continue;
                 }
-                if b != s.entry
+                if block.replace(b).is_some_and(|old| old != b)
                     || lo != reg
                     || hi != reg
                     || literal(m, code)? != 217
@@ -177,7 +191,7 @@ fn binding(
                 let &[a, z] = fields.as_slice() else {
                     return None;
                 };
-                if b != s.entry
+                if block != Some(b)
                     || literal(m, code)? != 216
                     || (literal(m, V::Const(a))?, literal(m, V::Const(z))?) != props
                     || m.consts[c as usize].0 != s.t.props

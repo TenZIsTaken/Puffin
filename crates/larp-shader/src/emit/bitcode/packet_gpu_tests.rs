@@ -2,6 +2,8 @@
 //! Every mesh word crosses a flat UINT4 varying. The pixel shader writes a
 //! separate uint4 for each mesh or pixel row. No timing and no live renderer.
 use super::*;
+#[path = "packet_fed_gpu_tests.rs"]
+mod fed;
 use crate::emit::{
     bitcode::{Cast, Term, pred},
     container::SigElement,
