@@ -95,6 +95,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/packet_static.rs"),
         include_str!("emit/bitcode/user_rows.rs"),
         include_str!("emit/bitcode/indexed_srvs.rs"),
+        include_str!("emit/bitcode/indexed_srvs/mesh_bind.rs"),
         include_str!("emit/bitcode/mesh_indices.rs"),
         include_str!("emit/bitcode/opt/mesh_early_counts.rs"),
         include_str!("emit/bitcode/opt/mesh_schedule.rs"),
