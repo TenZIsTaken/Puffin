@@ -16,6 +16,7 @@ pub mod loops;
 pub mod opt;
 mod pairs;
 pub(super) mod relocate_pixel;
+pub(super) mod packet_static;
 mod user_rows;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup

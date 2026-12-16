@@ -1099,6 +1099,7 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        super::bitcode::packet_static::apply(&mut self);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

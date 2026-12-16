@@ -90,6 +90,7 @@ pub fn sources() -> &'static [&'static str] {
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/relocate_pixel.rs"),
+        include_str!("emit/bitcode/packet_static.rs"),
         include_str!("emit/bitcode/user_rows.rs"),
         include_str!("emit/bitcode/indexed_srvs.rs"),
         include_str!("emit/bitcode/mesh_indices.rs"),

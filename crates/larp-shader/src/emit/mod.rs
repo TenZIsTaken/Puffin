@@ -135,6 +135,7 @@ pub use table_sibling::{ProjectedMesh, project_mesh_tables};
 pub use bitcode::relocate_pixel::{
     relocate_linked_pixel, relocate_pixel, verified_linked_prefix, verified_packet_prefix,
 };
+pub use bitcode::packet_static::fixed_packet_stage;
 mod shader;
 mod threading;
 pub mod validator;

@@ -21,6 +21,9 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+#[path = "packet_stale_tests.rs"]
+mod stale;
+
 const WIDTHS: [(usize, usize); 7] = [(12, 8), (8, 12), (4, 16), (8, 4), (8, 8), (8, 16), (28, 36)];
 const TURNS: usize = 8;
 const PITCH: usize = 256;
@@ -55,7 +58,7 @@ fn varying(row: u32, pixel: bool) -> SigElement {
     signature("TEXCOORD", 0, row, row + 1, u8::from(pixel), 15, 5)
 }
 
-fn values(s: &mut Shader, n: usize) -> (Vec<UserData>, Vec<V>) {
+fn values(s: &mut Shader, n: usize, observe_zero: bool) -> (Vec<UserData>, Vec<V>) {
     assert!(n >= 4 && n % 4 == 0);
     let at = if s.pixel { 1 } else { n - 1 };
     s.user_data = n as u32;
@@ -70,7 +73,7 @@ fn values(s: &mut Shader, n: usize) -> (Vec<UserData>, Vec<V>) {
             values.push(s.m.i32(UNREAD));
         } else if j == at {
             words.push(word(i, RootType::Other(USER_ZERO)));
-            values.push(z[0]);
+            values.push(if observe_zero { z[0] } else { s.m.i32(UNREAD) });
         } else {
             words.push(UserData {
                 dword: i,
@@ -82,7 +85,7 @@ fn values(s: &mut Shader, n: usize) -> (Vec<UserData>, Vec<V>) {
     (words, values)
 }
 
-fn mesh(n: usize) -> Vec<u8> {
+fn mesh(n: usize, observe_zero: bool) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.mesh = Some(Mesh {
         max_vertices: 3,
@@ -94,7 +97,7 @@ fn mesh(n: usize) -> Vec<u8> {
     s.outputs
         .extend((0..n as u32 / 4).map(|i| varying(i, false)));
     let b = s.entry;
-    let (words, payload) = values(&mut s, n);
+    let (words, payload) = values(&mut s, n, observe_zero);
     let lane = s.op(
         b,
         "flattenedThreadIdInGroup.i32",
@@ -162,13 +165,13 @@ fn mesh(n: usize) -> Vec<u8> {
     s.finish()
 }
 
-fn pixel(n: usize, p: usize, joint: bool) -> Vec<u8> {
+fn pixel(n: usize, p: usize, joint: bool, observe_zero: bool) -> Vec<u8> {
     let mut s = Shader::new(true);
     s.inputs.push(signature("SV_Position", 3, 0, 0, 4, 1, 9));
     s.inputs.extend((0..n as u32 / 4).map(|i| varying(i, true)));
     s.outputs.push(signature("SV_Target", 16, 0, 0, 0, 15, 5));
     let b = s.entry;
-    let (words, ps) = values(&mut s, p);
+    let (words, ps) = values(&mut s, p, observe_zero);
     let zero = s.m.i32(0);
     let first = s.m.i8(0);
     let undef = s.m.undef(s.t.i32);
@@ -258,7 +261,11 @@ fn make_case() -> Case {
     let mut modules = Vec::new();
     for (shape, (m, p)) in WIDTHS.into_iter().enumerate() {
         assert!(m + p <= 64);
-        let mut parts = [mesh(m), pixel(m, p, false), pixel(m, p, true)];
+        let mut parts = [
+            mesh(m, true),
+            pixel(m, p, false, true),
+            pixel(m, p, true, true),
+        ];
         for (i, dxil) in parts.iter_mut().enumerate() {
             validator
                 .validate(dxil)
