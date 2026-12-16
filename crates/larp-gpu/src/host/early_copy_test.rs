@@ -250,7 +250,7 @@ fn run(host: &'static Host, number: u64) {
         }
     });
     let mut done = Pending(false);
-    assert_eq!(host.execute_own(&list), number);
+    assert_eq!(host.execute_own(&list, None), number);
     settle_for_fence();
     let sent = host.signalled[GRAPHICS].load(Ordering::Acquire);
     assert!(sent > graphics && sent < u64::MAX);

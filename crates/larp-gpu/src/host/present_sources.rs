@@ -5,13 +5,54 @@
 
 use super::{HostList, TexUse, Touch};
 use crate::resource::HostTexture;
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Off, Sources, Ordered }
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_PRESENT_SOURCES").as_deref() {
+        Ok("1") => Mode::Sources,
+        Ok("ordered") => Mode::Ordered,
+        _ => Mode::Off,
+    })
+}
+
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PRESENT_SOURCES").is_some_and(|v| v == "1"))
+    mode() != Mode::Off
+}
+
+type Submission<'a> = MutexGuard<'a, [u64; 2]>;
+
+fn begin(mode: Mode, eligible: bool, submitted: &Mutex<[u64; 2]>) -> Option<(Submission<'_>, bool)> {
+    if mode != Mode::Ordered || !eligible {
+        return None;
+    }
+    Some(match submitted.try_lock() {
+        Ok(g) => (g, false),
+        Err(TryLockError::Poisoned(e)) => (e.into_inner(), false),
+        Err(TryLockError::WouldBlock) => (submitted.lock().unwrap_or_else(|e| e.into_inner()), true),
+    })
+}
+
+// HostList::layouts_submitted publishes under this same mutex. In the
+// ordered probe, keep that publication out of the interval from reading
+// the very first layout through enqueuing the copy. Transfer the guard to
+// submit, which must release it before DXGI Present. No CPU fence wait.
+pub(super) fn begin_ordered(
+    eligible: bool, submitted: &Mutex<[u64; 2]>, frame: u64, hud: usize, air: u64,
+) -> Option<Submission<'_>> {
+    let (guard, contended) = begin(mode(), eligible, submitted)?;
+    static FIRST: Once = Once::new();
+    static CONTENTION: Once = Once::new();
+    FIRST.call_once(|| tracing::info!(frame, hud, air, "present layouts locked through submission"));
+    if contended {
+        CONTENTION.call_once(|| tracing::info!(frame, hud, air, "present recording waited for submission lock"));
+    }
+    Some(guard)
 }
 
 struct Plane<T> {
@@ -70,6 +111,19 @@ impl<T> Planes<T> {
 
 fn physical(copy: &HostTexture) -> usize {
     copy.texture.as_raw() as usize
+}
+
+// Diagnostic only. Emit after queue submission but before entering DXGI,
+// and again on return. A missing return or failed status invalidates the run.
+pub(super) fn entering(frame: u64, flight: u64, hud: usize, air: u64, ordered: bool) {
+    tracing::info!(
+        "queued present begin frame={frame} flight={flight} hud={hud} air={air} ordered={}",
+        u8::from(ordered)
+    );
+}
+
+pub(super) fn returned(frame: u64, status: i32) {
+    tracing::info!("queued present end frame={frame} status={status}");
 }
 
 impl Planes<HostTexture> {
@@ -144,6 +198,24 @@ impl HostList {
 mod tests {
     use super::*;
     use super::super::{bracketed, meet, untold};
+
+    #[test]
+    fn only_ordered_queued_present_excludes_intervening_publication() {
+        let submitted = Mutex::new([9, 11]);
+        for (mode, eligible) in [(Mode::Off, true), (Mode::Sources, true), (Mode::Ordered, false)] {
+            assert!(begin(mode, eligible, &submitted).is_none());
+            assert!(submitted.try_lock().is_ok());
+        }
+        let (mut guard, contended) = begin(Mode::Ordered, true, &submitted).unwrap();
+        assert!(!contended);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(matches!(submitted.try_lock(), Err(TryLockError::WouldBlock))))
+                .join().unwrap();
+        });
+        guard[0] += 1;
+        drop(guard);
+        assert_eq!(*submitted.try_lock().unwrap(), [10, 11]);
+    }
 
     #[test]
     fn owns_each_unique_source_until_recycle_and_conflicts_with_writers() {

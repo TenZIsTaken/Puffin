@@ -477,6 +477,8 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 
 mod copy_stream;
 mod heap_tiles;
+#[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
+mod tiled_publication_test;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod copy_frontier;
 #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
@@ -8943,7 +8945,7 @@ impl Host {
     /// Drains the fed heap during preparation and again before recording the
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
-    fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+    fn heap_send(&self, number: u64, prelude: Option<&mut PreludeSends>) {
         let early = record_copy_early()
             && !prelude.as_ref().is_some_and(|batch| batch.heap_scatter.is_some())
             && HEAP_SCATTER.get().and_then(Option::as_ref).is_none();
@@ -8954,19 +8956,28 @@ impl Host {
                 self.execute_recorded_copies(number, list);
                 return;
             }
-            if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
-                return;
-            }
-            if let Some(batch) = prelude
-                && batch.heap_scatter.is_some()
-            {
-                self.flush_prelude_sends(batch);
-            }
-            if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
-                scatter.before_heap_copy(self);
-            }
-            self.copy_send(number, copies);
+            self.publish_heap(number, copies, prelude);
         });
+    }
+
+    fn publish_heap(
+        &self,
+        number: u64,
+        copies: &[CopyUp<&ID3D12Resource>],
+        mut prelude: Option<&mut PreludeSends>,
+    ) {
+        if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
+            return;
+        }
+        if let Some(batch) = prelude
+            && batch.heap_scatter.is_some()
+        {
+            self.flush_prelude_sends(batch);
+        }
+        if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
+            scatter.before_heap_copy(self);
+        }
+        self.copy_send(number, copies);
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
@@ -11779,9 +11790,9 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own<'a>(&'a self, list: &HostList, ordered: Option<std::sync::MutexGuard<'a, [u64; 2]>>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, ordered) else {
             return 0;
         };
         let number = sent.number;
@@ -17137,11 +17148,19 @@ impl Host {
             } else {
                 crate::barriers::ACCESS_COPY_SOURCE
             };
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let guarded = slot.is_some() && !xefg && enhanced.is_none()
+                && sl_warped.is_none() && direct_warped.is_none() && clean.is_none()
+                && present_sources::enabled();
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let ordered = present_sources::begin_ordered(guarded, &self.submitted, frame, over.len(), air);
+            #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+            let guarded_order = ordered.is_some();
+            #[cfg(not(all(windows, feature = "replay", not(feature = "diagnostics"))))]
+            let ordered = None;
             let (mut read, mut unread) = crate::barriers::bracket(shown, access);
             #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
-            let mut sources = (slot.is_some() && !xefg && enhanced.is_none()
-                && sl_warped.is_none() && direct_warped.is_none() && clean.is_none()
-                && present_sources::enabled())
+            let mut sources = guarded
                 .then(|| present_sources::Planes::scene(shown, copy_src, &back, !read.is_empty()));
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -17214,7 +17233,7 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_own(copy, ordered);
                     p.ahead[i].1 = flown;
                     flown
                 }
@@ -17239,8 +17258,17 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if guarded {
+                    present_sources::entering(frame, flown, over.len(), air, guarded_order);
+                }
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags), false);
+                let status = p.swap_chain.Present(sync_interval, flags);
+                #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+                if guarded {
+                    present_sources::returned(frame, status.0);
+                }
+                presented(status, false);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();

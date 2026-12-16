@@ -72,7 +72,7 @@ impl Flight {
 
     fn submit(&self, host: &Host, list: &HostList, number: u64) {
         let before = host.copy_sent.load(Ordering::Acquire);
-        assert_eq!(host.execute_own(list), number);
+        assert_eq!(host.execute_own(list, None), number);
         let signal = host.copy_sent.load(Ordering::Acquire);
         assert!(signal > before, "a real copy signal was required");
         self.wait(host, &host.copy_fence, signal);
