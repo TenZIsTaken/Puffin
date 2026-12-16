@@ -19,6 +19,9 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 
+mod filter;
+pub(super) use filter::changed;
+
 const INTERVAL: u64 = 60;
 const MAX_RECORDS: usize = 65_536;
 const MAX_OBSERVATIONS: usize = 8192;
@@ -32,14 +35,57 @@ enum Role {
     Blocked,
 }
 
+// Keep the worker's new scratch within the existing row reservation.
+// Owner identity is never compressed. A row needs a keep tick OR a
+// user count, and the allocator supplies at most 256 pages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    Blocked,
+    Cold,
+    Pinned,
+    Shown,
+}
+
 #[derive(Clone, Copy)]
 struct Observation {
-    page: usize,
+    page: u16,
     hosted: usize,
     resource: usize,
     width: u16,
-    role: Role,
+    tag: Tag,
+    value: u64,
 }
+
+impl Observation {
+    const EMPTY: Self = Self {
+        page: 0,
+        hosted: 0,
+        resource: 0,
+        width: 0,
+        tag: Tag::Blocked,
+        value: 0,
+    };
+
+    fn with_role(mut self, role: Role) -> Self {
+        (self.tag, self.value) = match role {
+            Role::Cold { since, sole: true } => (Tag::Cold, since),
+            Role::Cold { since, sole: false } => (Tag::Pinned, since),
+            Role::Shown { users } => (Tag::Shown, u64::from(users)),
+            Role::Blocked => (Tag::Blocked, 0),
+        };
+        self
+    }
+}
+
+// Former Observation was 48 bytes on Windows x64. Includes both filters,
+// pending changes and the full retained tick and observation capacities.
+const _: () = assert!(
+    (size_of::<Observation>() + size_of::<u64>()) * MAX_OBSERVATIONS
+        + size_of::<filter::Changes>()
+        + size_of::<filter::Filter>()
+        + size_of::<filter::Pass>()
+        <= 48 * MAX_OBSERVATIONS
+);
 
 fn describe(page: usize, h: &Arc<Hosted>, role: Role) -> Observation {
     let bytes = h.bytes().unwrap_or(0);
@@ -47,12 +93,13 @@ fn describe(page: usize, h: &Arc<Hosted>, role: Role) -> Observation {
     let valid =
         resource != 0 && (UNIT..=16 << 20).contains(&bytes) && bytes % UNIT == 0 && h.settled();
     Observation {
-        page,
+        page: page as u16,
         hosted: Arc::as_ptr(h) as usize,
         resource,
         width: if valid { (bytes / UNIT) as u16 } else { 0 },
-        role: if valid { role } else { Role::Blocked },
+        ..Observation::EMPTY
     }
+    .with_role(if valid { role } else { Role::Blocked })
 }
 
 fn shown(r: &Record, store: &Store, first: u32, shape: &Shape, h: &Arc<Hosted>) -> Role {
@@ -93,73 +140,101 @@ fn shown(r: &Record, store: &Store, first: u32, shape: &Shape, h: &Arc<Hosted>) 
     }
 }
 
-// The buffer and map are allocated before taking MIPS. Raw identities
-// are inert numeric comparisons only and die with this worker sample.
-fn observations(census: &Census) -> Result<Vec<Observation>, &'static str> {
+// All variable scratch is reserved before taking MIPS. Numeric owner
+// identities are valid for one sampling attempt only. The worker retains
+// allocation capacity but wipes identifiers before releasing its borrow.
+#[derive(Default)]
+struct Scratch {
+    filter: filter::Filter,
+    rows: Vec<Observation>,
+}
+
+fn observations(census: &Census, scratch: &mut Scratch) -> Result<(), &'static str> {
     let lookup: HashMap<_, _> = census
         .pages
         .iter()
         .enumerate()
         .map(|(i, p)| (p.identity, i))
         .collect();
-    let mut rows = Vec::new();
+    let Scratch { filter, rows } = scratch;
+    debug_assert!(rows.is_empty());
     rows.try_reserve_exact(MAX_OBSERVATIONS)
         .map_err(|_| "scratch")?;
+    let mut pass = filter.begin()?;
+    let changes = filter::changes();
     let guard = MIPS.try_read().map_err(|_| "mips_busy")?;
+    let start = Instant::now();
     let Some(m) = guard.as_ref() else {
         return Err("no_store");
     };
-    let start = Instant::now();
     if m.slots.len() > MAX_RECORDS || m.store.kept.len() > MAX_RECORDS {
         return Err("record_cap");
     }
-    for (i, (&since, name)) in m.store.kept.iter().enumerate() {
-        if i % 128 == 0 && start.elapsed() >= READ_LIMIT {
-            return Err("cold_deadline");
-        }
-        let Some(s) = m.store.by_name.get(name) else {
-            return Err("stale_keep");
-        };
-        let Some(&page) = lookup.get(&s.hosted.heap()) else {
-            continue;
-        };
-        if rows.len() == MAX_OBSERVATIONS {
-            return Err("owner_cap");
-        }
-        let role = if s.users == 0
-            && since != 0
-            && s.since == since
-            && s.hosted.bytes() == Some(s.bytes)
-        {
-            Role::Cold {
-                since,
-                sole: Arc::strong_count(&s.hosted) == 1,
-            }
-        } else {
-            Role::Blocked
-        };
-        rows.push(describe(page, &s.hosted, role));
-    }
-    for (i, slot) in m.slots.iter().enumerate() {
-        if i % 128 == 0 && start.elapsed() >= READ_LIMIT {
-            return Err("shown_deadline");
-        }
-        let Some(r) = slot.record.as_ref() else {
-            continue;
-        };
-        let Some((first, shape, h)) = &r.shown else {
-            continue;
-        };
-        let Some(&page) = lookup.get(&h.heap()) else {
-            continue;
-        };
-        if rows.len() == MAX_OBSERVATIONS {
-            return Err("owner_cap");
-        }
-        rows.push(describe(page, h, shown(r, &m.store, *first, shape, h)));
-    }
+    let expired = || start.elapsed() >= READ_LIMIT;
+    let scan = filter
+        .cold(
+            &m.store.kept,
+            m.store.tick,
+            |since, name| {
+                let Some(s) = m.store.by_name.get(name) else {
+                    return Err("stale_keep");
+                };
+                // Make the OnceLock acquire precede reading heap(). Only the
+                // exact kept incarnation with a completed placement may ever
+                // be excluded. An inconsistent known owner still blocks.
+                let made = s.hosted.bytes();
+                let exact = s.users == 0 && since != 0 && s.since == since && made == Some(s.bytes);
+                let Some(&page) = lookup.get(&s.hosted.heap()) else {
+                    return if exact { Ok(false) } else { Err("stale_keep") };
+                };
+                if rows.len() == MAX_OBSERVATIONS {
+                    return Err("owner_cap");
+                }
+                let role = if exact {
+                    Role::Cold {
+                        since,
+                        sole: Arc::strong_count(&s.hosted) == 1,
+                    }
+                } else {
+                    Role::Blocked
+                };
+                rows.push(describe(page, &s.hosted, role));
+                Ok(true)
+            },
+            expired,
+        )
+        .and_then(|()| {
+            filter.shown(
+                &mut pass,
+                changes,
+                m.slots.len(),
+                |id| {
+                    let Some(r) = m.slots[id].record.as_ref() else {
+                        return Ok(false);
+                    };
+                    let Some((first, shape, h)) = &r.shown else {
+                        return Ok(false);
+                    };
+                    // A delayed make can publish a heap without any slot change.
+                    // An acquire of the final make result *before* heap() is
+                    // necessary. Do not exclude on a transient zero heap.
+                    let immutable = h.made().is_some() || h.unmade();
+                    let Some(&page) = lookup.get(&h.heap()) else {
+                        return Ok(!immutable);
+                    };
+                    if rows.len() == MAX_OBSERVATIONS {
+                        return Err("owner_cap");
+                    }
+                    rows.push(describe(page, h, shown(r, &m.store, *first, shape, h)));
+                    Ok(true)
+                },
+                expired,
+            )
+        });
     drop(guard);
-    Ok(rows)
+    // Verify only after releasing MIPS, even when all we can retain
+    // from this pass is a worker-private negative prefix.
+    filter.finish(pass, survey::unchanged(census), scan)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -192,18 +267,19 @@ fn classify(widths: &[u16], rows: &mut [Observation]) -> Class {
         if r.resource == 0
             || r.hosted == 0
             || !hosts.insert(r.hosted)
-            || group
-                .iter()
-                .any(|other| (r.hosted, r.width, r.role) != (other.hosted, other.width, other.role))
+            || group.iter().any(|other| {
+                (r.hosted, r.width, r.tag, r.value)
+                    != (other.hosted, other.width, other.tag, other.value)
+            })
         {
             return Class::Blocked;
         }
-        match r.role {
-            Role::Cold { since, sole } if group.len() == 1 && since != 0 => {
-                ticks.push(since);
-                pinned |= !sole;
+        match r.tag {
+            Tag::Cold | Tag::Pinned if group.len() == 1 && r.value != 0 => {
+                ticks.push(r.value);
+                pinned |= r.tag == Tag::Pinned;
             }
-            Role::Shown { users } if users as usize == group.len() => shown = true,
+            Tag::Shown if r.value == group.len() as u64 => shown = true,
             _ => return Class::Blocked,
         }
         seen.push(r.width);
@@ -244,13 +320,14 @@ struct Sample {
     fit_count: usize,
 }
 
-fn summarize(census: &Census, mut rows: Vec<Observation>) -> Sample {
+fn summarize(census: &Census, mut rows: impl AsMut<[Observation]>) -> Sample {
     let mut sample = Sample::default();
+    let rows = rows.as_mut();
     rows.sort_unstable_by_key(|r| r.page);
-    let mut remaining = rows.as_mut_slice();
+    let mut remaining = rows;
     let mut candidates = Vec::new();
     for (i, page) in census.pages.iter().enumerate() {
-        let at = remaining.partition_point(|r| r.page == i);
+        let at = remaining.partition_point(|r| usize::from(r.page) == i);
         let (now, rest) = remaining.split_at_mut(at);
         remaining = rest;
         match classify(&page.widths, now) {
@@ -340,22 +417,19 @@ impl Prior {
     }
 }
 
-fn sample(frame: u64, prior: &mut Prior) -> Result<(), &'static str> {
+fn sample(frame: u64, prior: &mut Prior, scratch: &mut Scratch) -> Result<(), &'static str> {
     let began = Instant::now();
     let finished = crate::host::finished();
     if finished == u64::MAX {
         return Err("device");
     }
     let census = survey::snapshot().ok_or("allocator")?;
-    let rows = observations(&census)?;
-    if !survey::unchanged(&census) {
-        return Err("allocator_race");
-    }
+    observations(&census, scratch)?;
     let started = crate::host::started();
     if started == u64::MAX || crate::host::finished() == u64::MAX {
         return Err("device");
     }
-    let mut data = summarize(&census, rows);
+    let mut data = summarize(&census, &mut scratch.rows);
     let cold_pages = data.cold.len();
     let previous = prior.frame;
     let diff = prior.update(&census.pages, &mut data, frame, started, finished);
@@ -397,10 +471,11 @@ pub(super) fn observe(frame: u64) {
     }) {
         return;
     }
-    // A single worker owns this state. No global lock or per-record work
-    // on allocation, release, queue submission or the default path.
+    // A single worker owns this state. The only writer-side work while
+    // active is a dirty bit at an existing placement invalidation.
     thread_local! {
-        static LAST: RefCell<(Option<u64>, Prior)> = RefCell::new((None, Prior::default()));
+        static LAST: RefCell<(Option<u64>, Prior, Scratch)> =
+            RefCell::new((None, Prior::default(), Scratch::default()));
     }
     LAST.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
@@ -413,7 +488,15 @@ pub(super) fn observe(frame: u64) {
             return;
         }
         state.0 = Some(frame);
-        if let Err(reason) = sample(frame, &mut state.1) {
+        // Ahead catches panics and reuses this thread. An unwind before
+        // revision validation must not leave an advanced exclusion cursor
+        // or raw owner identities in the next attempt's scratch.
+        let mut scratch = std::mem::take(&mut state.2);
+        let result = sample(frame, &mut state.1, &mut scratch);
+        scratch.rows.fill(Observation::EMPTY);
+        scratch.rows.clear();
+        state.2 = scratch;
+        if let Err(reason) = result {
             tracing::info!(frame, reason, "high water eligibility skipped");
         }
     });
@@ -430,8 +513,9 @@ mod tests {
             resource,
             hosted: 100 + resource,
             width,
-            role,
+            ..Observation::EMPTY
         }
+        .with_role(role)
     }
 
     fn idle(since: u64) -> Role {
@@ -460,30 +544,15 @@ mod tests {
             check(&mut [a, Observation { resource: 0, ..b }]),
             Class::Blocked
         );
+        assert_eq!(check(&mut [a, b.with_role(Role::Blocked)]), Class::Blocked);
+        assert_eq!(check(&mut [a, b.with_role(idle(81))]), Class::Blocked);
         assert_eq!(
             check(&mut [
                 a,
-                Observation {
-                    role: Role::Blocked,
-                    ..b
-                }
-            ]),
-            Class::Blocked
-        );
-        assert_eq!(
-            check(&mut [a, Observation { role: a.role, ..b }]),
-            Class::Blocked
-        );
-        assert_eq!(
-            check(&mut [
-                a,
-                Observation {
-                    role: Role::Cold {
-                        since: 42,
-                        sole: false
-                    },
-                    ..b
-                }
+                b.with_role(Role::Cold {
+                    since: 42,
+                    sole: false
+                })
             ]),
             Class::Pinned
         );
@@ -505,20 +574,10 @@ mod tests {
             Class::Blocked
         );
         assert_eq!(
-            check(&mut [
-                a,
-                b,
-                Observation {
-                    role: Role::Blocked,
-                    ..a
-                }
-            ]),
+            check(&mut [a, b, a.with_role(Role::Blocked)]),
             Class::Blocked
         );
-        assert_eq!(
-            check(&mut [a, a, Observation { role: idle(3), ..b }]),
-            Class::Mixed
-        );
+        assert_eq!(check(&mut [a, a, b.with_role(idle(3))]), Class::Mixed);
     }
 
     #[test]

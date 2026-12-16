@@ -10,6 +10,10 @@ pub(crate) struct Sources(OnceLock<Mutex<Index>>);
 
 impl Sources {
     pub(crate) fn changed(&mut self, slot: u32) {
+        // This deliberately precedes the lazy compactor index. A worker
+        // survey can run even when no sparse source has been requested.
+        #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
+        super::eligibility::changed(slot);
         if let Some(index) = self.0.get_mut() {
             let index = index.get_mut().unwrap_or_else(|e| e.into_inner());
             let slot = slot as usize;
