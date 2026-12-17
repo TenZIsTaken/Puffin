@@ -15,6 +15,8 @@
 //! With `LARP_STREAM_UNIFIED=high_water` on the 128 MiB policy, eligible
 //! non-target 64 KiB pieces use explicitly sized heaps. The same final
 //! release returns each range. Fixed classes remain the fallback.
+//! On compact heaps, `LARP_STREAM_BORROW=1` lets a constrained medium or
+//! large texture try one nearly full XL block before mandatory growth.
 //!
 //! Whether a heap may be made for a texture is the budget's word
 //! (`crate::cardmem::may_grow`): while the card's use with one more heap is
@@ -45,6 +47,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_S
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+mod borrow;
 mod trace;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 pub(crate) mod survey;
@@ -88,6 +91,7 @@ const SHARED_TEXTURES: u32 = 4;
 const SHARED_LARGE: u32 = 8;
 const SEPARATE_XL: u32 = 16;
 const HIGH_WATER: u32 = 32;
+const BORROW: u32 = 64;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -102,7 +106,7 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
-fn allocator_flags() -> u32 {
+fn allocator_flags(block: u64) -> u32 {
     let shared = if cfg!(all(windows, feature = "replay", not(feature = "diagnostics"))) && !crate::host::on_wine() {
         match std::env::var("LARP_STREAM_UNIFIED").as_deref() {
             Ok("1") => SHARED_TEXTURES,
@@ -116,6 +120,7 @@ fn allocator_flags() -> u32 {
     };
     u32::from(info_cache()) * INFO_CACHE
         | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(borrow::enabled(block, shared)) * BORROW
         | shared
 }
 
@@ -154,6 +159,7 @@ pub(crate) fn block() -> u64 {
 struct Allocator {
     raw: *mut c_void,
     block: u64,
+    borrow: bool,
     separate_xl: bool,
     high_water: bool,
 }
@@ -182,7 +188,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    let flags = allocator_flags();
+                    let flags = allocator_flags(block);
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     if flags & (SHARED_TEXTURES | SHARED_LARGE) != 0 {
                         tracing::info!(active = block >= BLOCK, large_only = flags & SHARED_LARGE != 0, block,
@@ -196,7 +202,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     if flags & HIGH_WATER != 0 {
                         tracing::info!(active = high_water, block, "streamed textures high water heaps");
                     }
-                    Ok(Allocator { raw: allocator, block, separate_xl, high_water })
+                    let borrow = flags & BORROW != 0;
+                    if borrow {
+                        tracing::info!(block, "streamed textures can use nearly full XL heaps before mandatory growth");
+                    }
+                    Ok(Allocator { raw: allocator, block, separate_xl, high_water, borrow })
                 })()
             };
             match made {
@@ -232,6 +242,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
+    let started = (allocator.borrow && !grow).then(std::time::Instant::now);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -247,6 +258,9 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if let Some(started) = started {
+        borrow::observe(how, bytes, made.is_ok() && !texture.is_null(), started);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -380,6 +394,11 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
     Some([count, pooled, all, taken])
 }
 
+pub(crate) use borrow::summary as borrow_summary;
+
+#[cfg(test)]
+static TEST_SHIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +487,7 @@ mod tests {
     /// (LarpCity PR #5691.)
     #[test]
     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        let _shim = TEST_SHIM.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -487,7 +507,7 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(BLOCK_COMPACT), &mut heaps).ok().expect("allocator");
             static EVENTS: std::sync::Mutex<Vec<(u32, u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
             extern "C" fn record(op: u32, id: u32, a: u64, b: u64) -> u32 {
                 let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());

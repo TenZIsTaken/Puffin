@@ -85,6 +85,7 @@ static const UINT32 LARP_D3D12MA_SHARED_TEXTURES = 4;
 static const UINT32 LARP_D3D12MA_SHARED_LARGE = 8;
 static const UINT32 LARP_D3D12MA_SEPARATE_XL = 16;
 static const UINT32 LARP_D3D12MA_HIGH_WATER = 32;
+static const UINT32 LARP_D3D12MA_BORROW = 64;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -121,6 +122,7 @@ static const size_t INFO_KEPT = 16384;
 
 struct Heaps {
     bool cache = false;
+    bool borrow = false;
     UINT32 sharing = 0;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
@@ -367,6 +369,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
     made->sharing = flags & (LARP_D3D12MA_SHARED_TEXTURES | LARP_D3D12MA_SHARED_LARGE);
+    made->borrow = (flags & LARP_D3D12MA_BORROW) && block == 32 * water::MiB && !made->sharing;
     made->water_pages.active = (flags & LARP_D3D12MA_HIGH_WATER) && !made->sharing &&
                                !(flags & LARP_D3D12MA_SEPARATE_XL) && block == 128 * water::MiB;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
@@ -549,6 +552,77 @@ static HRESULT water_place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOU
     return made_at(heaps, device, piece.release(), desc, state, texture);
 }
 
+// Do not open a fresh block or use a large free area for a smaller class.
+// Accept only a live XL block where the remaining total after the claim
+// is smaller than any XL piece. Occupancy is a conservative hint here.
+// Concurrent claims or retirements can change the fit, but D3D12MA already
+// owns the exact interval and concurrent callers cannot take it again.
+static bool near_full(Heaps* heaps, D3D12MA::Allocation* allocation) noexcept {
+    ID3D12Heap* heap = allocation->GetHeap();
+    const UINT64 bytes = allocation->GetSize();
+    return guarded([&]() -> HRESULT {
+        std::unique_lock<std::mutex> lock(heaps->lock, std::try_to_lock);
+        if (!lock.owns_lock()) return S_FALSE;
+        auto it = heaps->taken.find(heap);
+        if (it == heaps->taken.end() || it->second.pool != 4) return S_FALSE;
+        return it->second.taken + bytes >= heaps->sizes[4] - LARGE_MOST ? S_OK : S_FALSE;
+    }) == S_OK;
+}
+
+// Under pressure try one compatible non-RT XL placement before mandatory
+// growth. The physical pool owns the piece through compaction and release.
+static HRESULT allocate_fixed(Heaps* heaps, int source, const D3D12_RESOURCE_ALLOCATION_INFO* info,
+                              BOOL grow, D3D12MA::Allocation** allocation, int& physical, UINT32& how) {
+    physical = source;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[source];
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+               (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, info, allocation);
+    if (SUCCEEDED(hr) || grow) return hr;
+    if (heaps->borrow && hr == E_OUTOFMEMORY && (source == 0 || source == 3) &&
+        info->Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
+        in.CustomPool = heaps->pools[4];
+        how |= 8;
+        hr = heaps->allocator->AllocateMemory(&in, info, allocation);
+        if (SUCCEEDED(hr)) {
+            if (near_full(heaps, *allocation)) {
+                physical = 4;
+                return hr;
+            }
+            (*allocation)->Release();
+            *allocation = nullptr;
+            how |= 16;
+        }
+        in.CustomPool = heaps->pools[source];
+    }
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+    how |= 1;
+    return heaps->allocator->AllocateMemory(&in, info, allocation);
+}
+
+// Aggregate the tracked nonempty XL heaps. The number includes pieces
+// not yet published and excludes transient reservations before piece_for.
+// Never walk D3D12MA, invoke callbacks, or wait for a producer here.
+extern "C" UINT32 larp_d3d12ma_borrow_space(Heaps* heaps, UINT64* active, UINT64* holes, UINT64* pinned) noexcept {
+    return guarded([&]() -> HRESULT {
+        if (!heaps->borrow) return S_FALSE;
+        std::unique_lock<std::mutex> lock(heaps->lock, std::try_to_lock);
+        if (!lock.owns_lock()) return S_FALSE;
+        *active = *holes = *pinned = 0;
+        for (const auto& row : heaps->taken) {
+            const auto& held = row.second;
+            if (held.pool != 4) continue;
+            *active += heaps->sizes[held.pool];
+            *holes += heaps->sizes[held.pool] - held.taken;
+            // Every native XL piece exceeds LARGE_MOST. This lower bound
+            // misses blocks with more than 4 MiB in borrowers alone.
+            if (held.taken <= LARGE_MOST) ++*pinned;
+        }
+        return S_OK;
+    }) == S_OK;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -581,15 +655,20 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
         *how = 2;
     } else {
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
+        int physical;
+        hr = allocate_fixed(heaps, pool, info, grow, &allocation, physical, *how);
+        if (SUCCEEDED(hr) && physical != pool) {
+            // Keep the primary attempt pending throughout. On success its
+            // destructor records cancellation and the physical claim is
+            // the only live owner in the trace and occupancy table.
+            StreamAttempt borrowed(heaps->trace, physical, *info);
+            Piece* piece = piece_for(heaps, allocation, physical, borrowed);
+            if (piece && SUCCEEDED(made_at(heaps, device, piece, desc, state, texture))) return S_OK;
+            // The unpublished resource and its piece have been released.
+            // Preserve the ordinary mandatory allocation on any failure.
+            allocation = nullptr;
+            *how |= 1 | 32;
+            hr = allocate_fixed(heaps, pool, info, TRUE, &allocation, physical, *how);
         }
     }
     if (FAILED(hr)) return hr;
@@ -604,6 +683,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
+// Bits 3..5 mark a no-growth probe, rejected fit, failed borrowed publication.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                               UINT64* bytes, UINT32* how, UINT64* saved) {

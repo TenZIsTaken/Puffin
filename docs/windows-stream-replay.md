@@ -229,3 +229,65 @@ python -IB scripts/translation_stream_replay.py $env:LARP_TEST_WATER_TRACE
 ```
 
 Compaction checks the available contiguous gaps on eligible fuller pages. A destination must be both denser and hold strictly more absolute live bytes. Count a destination's holes only once. The priority hint uses a conservative fit test. Actual relocations recheck under lock. The validation in water-test-04 also requires zero hints for the blocked layout, one precise 2 MiB move after final release and no hint after reuse. Physical GPU residency, driver stalls, memory pressure, maintained detail and frame tails remain open.
+
+## Compact texture placement, December 17
+
+The high-water policy requires a 128 MiB top block. On a 6 GiB device the automatic policy selects 32 MiB. The fixed 16 MiB medium and large pools originally retried a failed constrained allocation with permission to grow, even if an existing XL heap had space. The shared 64 KiB layout options also require at least a 64 MiB top block.
+
+The Windows Optimized candidate uses `LARP_STREAM_BORROW=1` on the 32 MiB layout. Leave the other optimized switches intact and set this one to `0` for the control. The [shim](../crates/larp-gpu/d3d12ma/shim.cpp) still asks the regular class first. Only after the growth gate closes and that class reports no fit does it try one 64 KiB aligned non-target placement in the XL pool, with growth forbidden. The block must already have occupants and retain at most 4 MiB of free space after the claim. Every ordinary XL piece exceeds 4 MiB. The occupancy check uses a nonblocking lock. The allocator owns the exact range throughout, even if another placement changes the occupancy estimate. An unsuitable or unavailable block, a busy occupancy lock or a failed resource publication returns to ordinary mandatory allocation.
+
+The selected physical pool retains ownership through relocation and final COM release. The small alignment, dedicated, MSAA, target and explicit high-water paths retain their policies. No change to texture descriptions, level selection rules, staging, residency fences, RAM or commit thresholds. A different footprint may still change when the existing pressure policy activates.
+
+### Allocation-only evidence
+
+The [compact replay](../scripts/translation_stream_borrow.py) uses the same fixed allocation routine on WARP. It replays ordered requests and final releases through the last complete census. The helper checks every physical range for overlap, reconstructs live bytes in each borrowed block from its intervals, compares allocator and source ownership at each checkpoint and retires every remaining piece. Dedicated allocations and oversized requests are excluded by rejecting the input. The optional PFSTRM03 reader also requires zero moves, zero cancellations and one successful publication per request. It restores nominal size classes from explicit page requests. The ordinary placement reader still rejects PFSTRM03 by default. A trace of a successful borrowed placement contains a cancelled primary attempt and a successful physical claim. Use the ownership reader on this trace. Replay with hypothetical layouts refuses it.
+
+Archived desktop traces lack the laptop's per-request growth decisions. Two simulated conditions cover persistent denial and denial while at least 1 GiB of texture demand is already live. Both allow mandatory growth after a miss. Capacity is the reserved bytes of compact heaps at original checkpoints. The time mean weights each sample until the next checkpoint. **There is no physical VRAM, eviction, transfer, FPS, driver latency or game-quality result here.**
+
+Discovery01–03 were development inputs. An independent best-fit model suggested a 96 MiB peak reduction and 20.93 MiB mean reduction on Discovery02 from bidirectional sharing under constant pressure. D3D12MA confirmed the peak difference and increased the mean by 9.62 MiB. Restricting traffic to larger classes then reduced the peak on Discovery03 by 64 MiB but increased the mean by 66–70 MiB. We dropped both variants. The final rule limits borrowing to nearly full XL heaps. We checked the event composition of Discovery04–06 for replay eligibility before freezing this rule. The first helper check incorrectly summed interval ends as lengths and aborted. Correcting that check left the allocation policy unchanged.
+
+The table reports both simulated conditions. The last column is the worst single checkpoint increase, including ties. Peak compares the two separate maximum capacities, which can occur at different checkpoints. Growth retries permit an allocation to grow and may find newly freed space.
+
+| Input | Gate | Peak MiB | Time mean MiB | Growth retries | Borrowed / probes | Worst increase MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Discovery01 | Always | 224 → 224 | 207.59 → 207.59 | 17 → 17 | 0 / 8 | 0 |
+| Discovery01 | 1 GiB | 224 → 224 | 207.59 → 207.59 | 0 → 0 | 0 / 0 | 0 |
+| Discovery02 | Always | 1920 → 1888 | 1469.96 → 1444.27 | 137 → 135 | 29 / 109 | 0 |
+| Discovery02 | 1 GiB | 1920 → 1872 | 1469.96 → 1464.68 | 55 → 52 | 26 / 61 | 32 |
+| Discovery03 | Always | 2128 → 2096 | 1465.82 → 1458.23 | 150 → 148 | 38 / 131 | 0 |
+| Discovery03 | 1 GiB | 2128 → 2096 | 1465.82 → 1458.42 | 68 → 66 | 33 / 82 | 0 |
+| Discovery04 | Always | 1880 → 1864 | 1461.06 → 1407.71 | 135 → 134 | 20 / 99 | 0 |
+| Discovery04 | 1 GiB | 1880 → 1864 | 1461.06 → 1407.86 | 53 → 52 | 18 / 53 | 0 |
+| Discovery05 | Always | 1928 → 1928 | 975.45 → 968.95 | 134 → 134 | 38 / 121 | 16 |
+| Discovery05 | 1 GiB | 1928 → 1912 | 975.45 → 973.18 | 53 → 52 | 28 / 66 | 48 |
+| Discovery06 | Always | 1976 → 1960 | 1433.03 → 1396.07 | 142 → 141 | 20 / 106 | 0 |
+| Discovery06 | 1 GiB | 1976 → 1960 | 1433.03 → 1417.51 | 60 → 59 | 18 / 60 | 0 |
+
+The [adverse WARP test](../scripts/tests/test_translation_stream_borrow.py) constructs three pairs of 16 and 15 MiB pieces with longer-lived 1 MiB pieces. Borrowing reduces the initial peak by 16 MiB. Once the larger pieces retire, 96 MiB remain versus 48 MiB in the control. Existing sparse relocation may help in a real run. This replay has no moves.
+
+### Reproduction and laptop validation
+
+Use the x64 SDK shell and the same source paths as the ordinary helper above. Keep the two executables separate.
+
+```powershell
+$root = (Get-Location).Path
+$cpp = Join-Path $root 'scripts\native\stream\replay.cpp'
+$ma = Join-Path $root 'crates\larp-gpu\d3d12ma'
+$lab = Join-Path $HOME 'PuffinLab'
+$bin = Join-Path $lab 'tests\borrow-rebuild'
+New-Item -ItemType Directory -Path $bin -ErrorAction Stop
+Push-Location $bin
+try {
+    cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MD /DPUFFIN_STREAM_BORROW=1 /D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR /I"$ma" /Fe"stream.exe" $cpp "$ma\D3D12MemAlloc.cpp" /link d3d12.lib dxgi.lib dxguid.lib
+    if ($LASTEXITCODE) { throw 'compact helper build failed' }
+} finally { Pop-Location }
+$env:PUFFIN_BORROW_EXE = Join-Path $bin 'stream.exe'
+& "$lab\venv\Scripts\python.exe" -IB -m unittest discover -s scripts/tests -p 'test_translation_stream*.py'
+& "$lab\venv\Scripts\python.exe" -IB scripts/translation_stream_borrow.py "$lab\runs\Discovery04\stream.bin" --helper $env:PUFFIN_BORROW_EXE
+```
+
+Private evidence is in `variants/dual05/residency/final` under the lab. The helper SHA-256 was `be9053bc723eaf216fadfc21195023b5a0b859f1a64357d55c40c1752a62a630`. Each JSON records source, input and output hashes. All six raw outputs matched two earlier helper builds with the same admission rule. The ordinary and compact helpers together passed all 55 stream tests. The WARP resource test is `texheap::borrow::warp_borrows_only_near_full_xl_and_retries_publication`.
+
+On the laptop, alternate the switch in paired drives with the same cache starting image, strict waits, scene and profile. Confirm the 32 MiB top block. Take differences of cumulative `compact texture placement` counters in the enabled arm. `growth_retries` includes every constrained fixed class, including targets. `probes` counts eligible requests that tried the XL pool. Probe time spans each complete placement including initial lookup, fallback and driver calls. The maximum is cumulative. `borrowed_kib` measures placement traffic. A busy occupancy lock omits the instantaneous `xl_nonempty_kib`, `xl_holes_kib` and `xl_borrower_only_blocks_min` fields. The last counts blocks whose tracked live bytes total at most 4 MiB, a lower bound on blocks held solely by borrowers. Additional borrowers can exceed that bound. A tracked piece can still be awaiting publication.
+
+Compare both arms on card headroom, Windows local and nonlocal usage, paging and eviction evidence, pooled bytes, compaction, memory pressure, upload capacity, commit, placement stalls, dense frame tails and visual detail. Stop using the candidate if pinning, pressure, detail loss, retries or frame costs outweigh the capacity change. Trace live ownership and release times before considering relocation of isolated borrowers.

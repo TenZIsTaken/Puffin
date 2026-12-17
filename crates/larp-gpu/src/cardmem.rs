@@ -643,6 +643,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    crate::texheap::borrow_summary();
     crate::streamed::reclaim_summary();
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();

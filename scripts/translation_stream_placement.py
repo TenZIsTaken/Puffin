@@ -21,7 +21,7 @@ ROW = Struct("<IIQQ")
 MAGIC = 0x31525453
 
 
-def workload(path):
+def workload(path, *, flatten_explicit=False):
     data = bytearray()
     marks = 0
     end = 0
@@ -30,7 +30,10 @@ def workload(path):
         nonlocal marks, end
         flags, action = divmod(op, 256)
         if action == 1:
-            pool = stream.request_pool(flags & 7, a, b)
+            physical = flags & 7
+            if flatten_explicit and physical == stream.HIGH_POOL:
+                physical = 0  # 64 KiB non-target. Restore the nominal class by size.
+            pool = stream.request_pool(physical, a, b)
             data.extend(ROW.pack(1 + pool, key, a, b))
         elif action in (6, 7):
             data.extend(ROW.pack(7, key, 0, 0))
@@ -39,11 +42,16 @@ def workload(path):
             data.extend(ROW.pack(8, marks, us, b))
             end = len(data)
 
-    capture, digest = stream.load(path, observe=collect, allow_high_water=False)
+    capture, digest = stream.load(path, observe=collect, allow_high_water=flatten_explicit)
     require(marks == len(capture.samples) and marks >= 2, "missing checkpoints")
     require(capture.samples[0][0] < capture.samples[-1][0], "zero duration")
     require(capture.samples[-1][8] == 0, "relocations require constrained placement")
     require(capture.samples[-1][7][7] == 0, "cancelled requests lack successful placement evidence")
+    if flatten_explicit:
+        # An explicit page attempt can be followed by a fixed-pool retry.
+        # Require a one-to-one request/claim/success history before flattening.
+        counts = capture.samples[-1][7]
+        require(counts[1] == counts[2] == counts[3] and not counts[4], "failed placements are ambiguous")
     # The final checkpoint, never an unfinished batch, defines the replay.
     return capture, digest, ROW.pack(MAGIC, end // ROW.size, capture.block, 0) + data[:end]
 

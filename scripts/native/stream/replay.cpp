@@ -31,6 +31,9 @@ static void ok(HRESULT result, const char* what) {
 #ifndef PUFFIN_STREAM_COHORTS
 #define PUFFIN_STREAM_COHORTS 0
 #endif
+#ifndef PUFFIN_STREAM_BORROW
+#define PUFFIN_STREAM_BORROW 0
+#endif
 #if PUFFIN_STREAM_COHORTS
 #include "cohorts.hpp"
 #endif
@@ -64,6 +67,9 @@ class Trial {
     UINT next = 1, marks = 0;
     U dedicated = 0;
     UINT shared;
+#if PUFFIN_STREAM_BORROW
+    U retries = 0, probes = 0, hits = 0, borrowed = 0;
+#endif
 #if PUFFIN_STREAM_COHORTS
     std::unique_ptr<Cohorts> cohorts;
 #endif
@@ -90,8 +96,8 @@ class Trial {
             return;
         }
         check(r.a % r.b == 0 && (source == 2 ? r.b == 4096 : r.b == 65536), "pool alignment");
-        const int pool = placement_pool(owner->block, owner->sharing, source == 1,
-                                        source == 2, 1, r.a, r.b);
+        int pool = placement_pool(owner->block, owner->sharing, source == 1,
+                                  source == 2, 1, r.a, r.b);
         const int expected = (shared == 1 || shared == 2) && owner->block >= 64*MiB && (source == 3 || source == 4)
             ? (shared == 1 ? 0 : 3) : source;
         check(pool == expected && r.a <= owner->sizes[pool], "unexpected production pool");
@@ -102,12 +108,32 @@ class Trial {
             return;
         }
 #endif
-        slot.pool = pool;
+        D3D12_RESOURCE_ALLOCATION_INFO info = {r.a, r.b};
+#if PUFFIN_STREAM_BORROW
+        // The trace has no growth gate observations. Replay both a denial
+        // on every request and a gate that closes at 1 GiB of live demand.
+        const BOOL grow = shared >= 2 && total() < 1024 * MiB;
+        UINT32 how = 0;
+        int physical;
+        ok(allocate_fixed(owner.get(), pool, &info, grow, slot.piece.GetAddressOf(), physical, how), "fixed placement");
+        const UINT tries = (how >> 3) & 1;
+        check(!tries || (!grow && (shared & 1)), "unexpected probe");
+        retries += how & 1;
+        probes += tries;
+        if (pool != physical) {
+            check(tries && !(how & 1) && r.b == 65536 && (pool == 0 || pool == 3) &&
+                  physical == 4, "invalid borrowed placement");
+            ++hits;
+            borrowed += r.a;
+            pool = physical;
+        }
+#else
         D3D12MA::ALLOCATION_DESC config = {};
         config.CustomPool = owner->pools[pool];
         config.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
-        D3D12_RESOURCE_ALLOCATION_INFO info = {r.a, r.b};
         ok(owner->allocator->AllocateMemory(&config, &info, slot.piece.GetAddressOf()), "AllocateMemory");
+#endif
+        slot.pool = pool;
         auto* heap = slot.piece->GetHeap();
         const U at = slot.piece->GetOffset();
         check(heap && at % r.b == 0 && slot.piece->GetSize() == r.a &&
@@ -118,6 +144,19 @@ class Trial {
         check(after == page.occupied.end() || after->first >= at + r.a, "next allocation overlaps");
         check(after == page.occupied.begin() || std::prev(after)->second <= at, "previous allocation overlaps");
         page.occupied.emplace_hint(after, at, at + r.a);
+#if PUFFIN_STREAM_BORROW
+        // No ID3D12Resource in allocation replay. Mirror Piece tracking and
+        // check admission independently from the per-heap interval map.
+        auto& held = owner->taken[heap];
+        held.pool = pool;
+        held.taken += r.a;
+        if (pool != source) {
+            U active = 0;
+            for (const auto& [begin, end] : page.occupied) active += end - begin;
+            check(active == held.taken && active > r.a && owner->sizes[pool] - active <= 4 * MiB,
+                  "borrowed into a sparse heap");
+        }
+#endif
         demand[pool] += r.a;
     }
     void retire(UINT key) {
@@ -136,6 +175,12 @@ class Trial {
             auto& index = pages.at(heap).occupied;
             check(index.erase(slot.piece->GetOffset()) == 1, "retirement mismatch");
             if (index.empty()) pages.erase(heap);
+#if PUFFIN_STREAM_BORROW
+            auto& held = owner->taken.at(heap);
+            check(held.pool == slot.pool && held.taken >= slot.size, "retirement pool mismatch");
+            held.taken -= slot.size;
+            if (!held.taken) owner->taken.erase(heap);
+#endif
             demand[slot.pool] -= slot.size;
         } else {
             demand[5] -= slot.size;
@@ -163,13 +208,21 @@ class Trial {
 #endif
         check(row.id == ++marks && total() == row.b && capacity == stats[10]+demand[5] &&
               total() == stats[11]+demand[5] && capacity <= max_capacity, "allocator census");
+#if PUFFIN_STREAM_BORROW
+        std::printf("%llu %llu %llu %llu ", retries, probes, hits, borrowed);
+#endif
         std::printf("%u %u %llu %llu %llu %llu %llu %zu\n", unsigned(shared), marks, row.a,
                     row.b, capacity, count, dedicated, live.size());
     }
 public:
     Trial(ID3D12Device* device, IDXGIAdapter* adapter, U block, UINT enabled) : shared(enabled) {
         Heaps* h = nullptr;
+#if PUFFIN_STREAM_BORROW
+        check(block == 32 * MiB, "borrowing requires compact heaps");
+        const UINT flags[] = {0, LARP_D3D12MA_BORROW, 0, LARP_D3D12MA_BORROW};
+#else
         const UINT flags[] = {0, LARP_D3D12MA_SHARED_TEXTURES, LARP_D3D12MA_SHARED_LARGE, LARP_D3D12MA_SEPARATE_XL};
+#endif
         UINT config = shared;
 #if PUFFIN_STREAM_COHORTS
         if (shared >= 4) {
@@ -195,7 +248,7 @@ public:
 #endif
         U all = 0, used = 0;
         larp_d3d12ma_bytes(owner.get(), &all, &used);
-        check(!used && !total() && pages.empty(), "leaked allocation");
+        check(!used && !total() && pages.empty() && owner->taken.empty(), "leaked allocation");
     }
 };
 
