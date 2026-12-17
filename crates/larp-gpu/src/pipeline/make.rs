@@ -35,7 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::list::{WorkerSlot, pack_owner, unpack_owner};
+use crate::list::{pack_owner, unpack_owner};
+use urgency::Slot as PipelineSlot;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -61,6 +62,9 @@ mod mask_preload;
 pub(super) mod lookahead;
 pub(super) mod lead;
 mod companions;
+mod urgency;
+mod forecast;
+mod route_history;
 pub(super) use hints::hint;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -77,6 +81,9 @@ const TIER_PREDICTED: u8 = 4;
 const TIER_METAL_PREDICTED: u8 = 5;
 // Live cache warming never grants speculative residency.
 const TIER_PRIME: u8 = 6;
+// Only the donor matcher may offer a route preload. A repeated title
+// creation must not enqueue the same refused prediction as ordinary work.
+const TIER_ROUTE: u8 = 7;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -154,7 +161,7 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED | TIER_ROUTE) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
@@ -388,7 +395,7 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     owner: AtomicU64,
-    /// Preload tier ([`TIER_NONE`]..=[`TIER_PRIME`]).
+    /// Preload tier ([`TIER_NONE`]..=[`TIER_ROUTE`]).
     preload_tier: AtomicU8,
     /// Most permutations warm the disk cache without ever being bound.
     /// Allocate the full host state only when publishing a retained PSO.
@@ -514,7 +521,7 @@ impl Pending {
         if tier == TIER_PRIME {
             return false;
         }
-        if tier == TIER_PREDICTED {
+        if matches!(tier, TIER_PREDICTED | TIER_ROUTE) {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
             return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
@@ -594,7 +601,7 @@ impl Pending {
         };
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
-        if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
+        if !keep_preload && matches!(self.preload_tier(), TIER_PREDICTED | TIER_ROUTE) && lazy_pipelines()
             && self.release_unasked(false)
         {
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -777,7 +784,8 @@ impl Pending {
     // request. The queue lock orders this reset against start(REQUESTED).
     fn abandon_failed_prediction(&self) -> bool {
         let speculative = (self.hint.get().is_some() && (hints::adaptive() || lookahead::early()))
-            || (self.base.is_some() && matches!(self.preload_tier(), TIER_PRIME | TIER_PREDICTED));
+            || matches!(self.preload_tier(), TIER_PRIME | TIER_ROUTE)
+            || (self.base.is_some() && self.preload_tier() == TIER_PREDICTED);
         if !speculative || self.made.get().is_some() {
             return false;
         }
@@ -1276,14 +1284,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
+            // Keep OS scheduling calls out of the shared completion lock.
+            // Another pipeline's publication need only recheck our predicate.
             boost_pipeline_owner(p);
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= Duration::from_secs(1) && p.made.get().is_none() {
-                crate::drivercache::long_wait();
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (held, _) = done.wait_timeout_while(held, Duration::from_secs(1), |_| p.made.get().is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            drop(held);
+            if p.made.get().is_some() {
+                break;
             }
+            crate::drivercache::long_wait();
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -1801,7 +1814,7 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
         return;
     }
     let tier = p.preload_tier();
-    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
+    if matches!(tier, TIER_DRAWN | TIER_PREDICTED | TIER_ROUTE | TIER_PRIME) || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
         return;
     }
     let limit = if cuts {
@@ -1883,6 +1896,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
+    }
+    if lookahead::enabled() {
+        route_history::created(&p, drawn, mask);
     }
     p
 }
@@ -2868,7 +2884,7 @@ impl Queue {
                 TIER_DRAWN if lookahead::priority(p.key()) => self.preload_drawn.push_front(p.clone()),
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_METAL_PREDICTED => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_METAL_PREDICTED | TIER_ROUTE => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
@@ -3101,7 +3117,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 
 // Explicit worker counts are capped at 32. Size dynamically for the "low"
 // and "medium" presets on hosts with many processor groups.
-static PIPELINE_WORKER_SLOTS: OnceLock<Box<[WorkerSlot]>> = OnceLock::new();
+static PIPELINE_WORKER_SLOTS: OnceLock<Box<[PipelineSlot]>> = OnceLock::new();
 
 fn boost_pipeline_owner(p: &Pending) {
     let Some(slots) = PIPELINE_WORKER_SLOTS.get() else { return };
@@ -3113,20 +3129,27 @@ fn boost_pipeline_owner(p: &Pending) {
     donate_priority(p, slots, level);
 }
 
-fn donate_priority(p: &Pending, slots: &[WorkerSlot], level: i32) {
-    let Some((index, epoch)) = unpack_owner(p.owner.load(Ordering::Acquire)) else { return };
+fn donate_priority(p: &Pending, slots: &[PipelineSlot], level: i32) {
+    let owner = p.owner.load(Ordering::Acquire);
+    let Some((index, epoch)) = unpack_owner(owner) else { return };
     let Some(slot) = slots.get(index) else { return };
-    slot.boost_if_epoch_with(epoch, false, |handle, _, _| {
-        // SAFETY: the registration keeps the duplicate alive under the slot lock.
-        handle != 0 && unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(handle as _, level) != 0
+    slot.priority.boost_if_epoch_with(epoch, false, |handle, _, _| {
+        if p.owner.load(Ordering::Acquire) != owner || p.made.get().is_some() {
+            return false;
         }
+        let opened = slot.donate(handle);
+        // SAFETY: the registration keeps the duplicate alive under the slot lock.
+        let raised = handle != 0 && unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(handle as _, level) != 0
+        };
+        // Either change requires guard cleanup, even on partial OS failure.
+        raised || opened
     });
 }
 
 struct PipelineOwnerGuard<'a> {
     p: Arc<Pending>,
-    slot: &'a WorkerSlot,
+    slot: &'a PipelineSlot,
     token: u64,
     requested: bool,
     bulk: bool,
@@ -3135,10 +3158,10 @@ struct PipelineOwnerGuard<'a> {
 
 impl<'a> PipelineOwnerGuard<'a> {
     fn begin(
-        p: Arc<Pending>, slot: &'a WorkerSlot, index: usize, requested: bool, bulk: bool,
+        p: Arc<Pending>, slot: &'a PipelineSlot, index: usize, requested: bool, bulk: bool,
         current_bulk: &'a mut Option<bool>,
     ) -> Self {
-        let token = pack_owner(index, slot.begin_recording());
+        let token = pack_owner(index, slot.begin(requested));
         p.owner.store(token, Ordering::Release);
         Self { p, slot, token, requested, bulk, current_bulk }
     }
@@ -3146,8 +3169,8 @@ impl<'a> PipelineOwnerGuard<'a> {
     fn prepare(&mut self) {
         let current_bulk = &mut *self.current_bulk;
         if *current_bulk != Some(self.bulk) || self.requested && !self.bulk {
-            self.slot.if_unboosted(|| {
-                sync_worker_priority(self.bulk, current_bulk);
+            self.slot.priority.if_unboosted(|| {
+                self.slot.sync(self.bulk, current_bulk, self.requested);
                 if self.requested && !self.bulk {
                     set_compile_priority(0);
                 }
@@ -3167,17 +3190,18 @@ impl Drop for PipelineOwnerGuard<'_> {
         // An unasked warm-up can release and requeue this same Pending
         // before returning. Never clear its successor's owner.
         let _ = self.p.owner.compare_exchange(self.token, 0, Ordering::Release, Ordering::Relaxed);
-        self.slot.end_recording();
+        self.slot.priority.end_recording();
         // A donation can beat prepare() after a bulk transition. The restored
         // baseline then belongs to this job, not to the cached worker mode.
-        if self.slot.is_boosted() {
+        if self.slot.priority.is_boosted() {
             *self.current_bulk = None;
         }
         let baseline = if self.bulk { 0 } else { -1 };
-        let restored = self.slot.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
+        let restored = self.slot.priority.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
         if !restored && self.requested && !self.bulk {
             set_compile_priority(baseline);
         }
+        self.slot.place(self.bulk, false);
     }
 }
 
@@ -3688,6 +3712,10 @@ pub(super) fn bulk_building() -> bool {
 /// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
 /// gameplay (`bulk == false`), avoiding redundant syscalls in steady state.
 pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
+    sync_priority(bulk, current_bulk, true);
+}
+
+fn sync_priority(bulk: bool, current_bulk: &mut Option<bool>, legacy_binding: bool) {
     if *current_bulk == Some(bulk) {
         return;
     }
@@ -3701,7 +3729,9 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
         let prio = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
         let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
-    crate::host::background_thread(!bulk);
+    if legacy_binding {
+        crate::host::background_thread(!bulk);
+    }
 }
 
 /// Opt-in driver shader compiler thread throttling (`LARP_THROTTLE_NV_COMPILER=1`).
@@ -3930,7 +3960,7 @@ fn workers() -> bool {
         crate::drivercache::start();
         let plan = worker_count();
         let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
-            (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
+            (0..plan.spawn).map(|_| PipelineSlot::new()).collect()
         });
         let prebind_on_worker = prebind::enabled();
         for _ in 0..plan.spawn {
@@ -3945,9 +3975,8 @@ fn workers() -> bool {
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).
                     super::blobs::waits_for_room();
-                    let _registration = slots[i].register_current_thread();
+                    let _registration = slots[i].priority.register_current_thread();
                     let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
                         if leaves(i, plan.steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -3955,7 +3984,7 @@ fn workers() -> bool {
                             return;
                         }
                         let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
+                        slots[i].sync(bulk, &mut current_bulk, false);
                         if !bulk {
                             sync_driver_compiler_priority(false);
                         }
@@ -4186,8 +4215,8 @@ mod tests {
         std::thread::spawn(|| {
             // SAFETY: querying this test thread synchronously.
             let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
-            let slots = [WorkerSlot::new(), WorkerSlot::new()];
-            let _registered = slots[1].register_current_thread();
+            let slots = [PipelineSlot::new(), PipelineSlot::new()];
+            let _registered = slots[1].priority.register_current_thread();
             let mut current = Some(false);
             assert!(set_compile_priority(-1));
             let mut queue = Queue::new();
@@ -4218,8 +4247,8 @@ mod tests {
     fn donation_before_bulk_prepare_does_not_leave_gameplay_at_normal_priority() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
-            let slots = [WorkerSlot::new()];
-            let _registered = slots[0].register_current_thread();
+            let slots = [PipelineSlot::new()];
+            let _registered = slots[0].priority.register_current_thread();
             let mut current = Some(false);
             assert!(set_compile_priority(-1));
             let p = Arc::new(Pending::new(Vec::new(), None));
@@ -4238,8 +4267,8 @@ mod tests {
     fn a_finishing_pipeline_rejects_late_donations_and_keeps_its_successor() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
-            let slots = [WorkerSlot::new(), WorkerSlot::new()];
-            let _registered = slots[0].register_current_thread();
+            let slots = [PipelineSlot::new(), PipelineSlot::new()];
+            let _registered = slots[0].priority.register_current_thread();
             assert!(set_compile_priority(-1));
             let p = Arc::new(Pending::new(Vec::new(), None));
             std::thread::scope(|s| {

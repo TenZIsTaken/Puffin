@@ -116,10 +116,6 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
-    // How a submission is split for the queue (`host::sendprep`).
-    "LARP_SEND_AS_PREPARED",
-    "LARP_SEND_AS_PREPARED_PARTS",
-    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
     "LARP_DEFER_CLOSE",
     "PUFFIN_BATCH_DETILE",
     "LARP_SYNC_LOG",
@@ -139,6 +135,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_LEAD",
     "LARP_PSO_MASK_PRELOAD",
     "LARP_PSO_COMPANIONS",
+    "LARP_PSO_STREAM_PRIME",
+    "LARP_PSO_ROUTE_HISTORY",
+    "LARP_PSO_URGENCY",
+    "LARP_STREAM_BORROW",
+    "LARP_SUBMIT_COMPACT",
+    "LARP_HEAP_STREAM_WRITE",
+    "LARP_THIN_AFFINITY",
     "LARP_THIN_BALANCE",
     "LARP_DRAW_SCALE",
     "LARP_MACOS_DESPECKLE",
@@ -1119,6 +1122,9 @@ mod tests {
             "LARP_PSO_LOOKAHEAD", "LARP_PSO_BACKGROUND", "LARP_PSO_RESIDENCY", "LARP_THIN_PACKED",
             "LARP_PSO_EARLY", "LARP_PSO_ADAPTIVE", "LARP_PSO_LEAD", "LARP_PSO_MASK_PRELOAD",
             "LARP_PSO_COMPANIONS", "LARP_THIN_BALANCE",
+            "LARP_PSO_STREAM_PRIME", "LARP_PSO_ROUTE_HISTORY", "LARP_PSO_URGENCY",
+            "LARP_STREAM_BORROW", "LARP_SUBMIT_COMPACT", "LARP_THIN_AFFINITY",
+            "LARP_HEAP_STREAM_WRITE",
             "LARP_MACOS_SMALL_HEAPS", "LARP_MACOS_SHARE_STATES", "LARP_SHARE_STATES", "LARP_MACOS_RECLAIM",
             "LARP_MACOS_LAZY_ALIAS", "LARP_MACOS_SMALL_SLABS", "LARP_MIPS_READ_POOL_MB",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
@@ -1159,7 +1165,6 @@ mod tests {
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
-            "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1184,12 +1189,14 @@ mod tests {
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        let mut seen = std::collections::HashSet::new();
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
         for knob in RUNTIME_ONLY {
+            assert!(seen.insert(*knob), "duplicate runtime knob {knob}");
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
     }

@@ -15,7 +15,7 @@ const RADIUS: usize = 32;
 const LIMIT: usize = 96;
 type Rank = (usize, usize); // distance, original creation ordinal
 
-fn room() -> bool {
+pub(super) fn room() -> bool {
     crate::cardmem::pressure_level() == 0
         && super::prediction_room(
             super::avail_memory_headroom(),
@@ -131,7 +131,13 @@ impl Plan {
         self.ready.sort_unstable_by_key(|(rank, _)| *rank);
         let mut offered = 0;
         let mut pressure = false;
-        for (_, base) in self.ready {
+        // An optional independent route gets first claim on the same
+        // startup bound. Missing route entries do not grow either batch.
+        for (_, base) in self
+            .ready
+            .into_iter()
+            .take(LIMIT.saturating_sub(super::route_history::slots()))
+        {
             if !room() {
                 pressure = true;
                 break;
@@ -157,6 +163,7 @@ impl Plan {
                 // and card headroom again at execution. If it fails,
                 // lazy replay can release an unasked prediction outright.
                 super::queue(&quad);
+                super::forecast::mask(&quad);
                 offered += 1;
             }
         }
@@ -176,6 +183,7 @@ fn insert(table: &mut HashMap<String, Arc<Pending>>, base: &Arc<Pending>) -> Opt
         return None;
     };
     quad.preload_tier.store(TIER_PREDICTED, Ordering::Relaxed);
+    super::lead::startup_mask(&quad);
     Some(slot.insert(Arc::new(quad)).clone())
 }
 

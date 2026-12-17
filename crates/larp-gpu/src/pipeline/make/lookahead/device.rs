@@ -13,6 +13,14 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+mod archived;
+
+#[test]
+#[ignore = "isolated D3D12, fresh output, strict lazy Optimized, frozen donor optional, LARP_TEST_PSO_TARGETS"]
+fn archived_route_first_demands() {
+    archived::run();
+}
+
 fn until(label: &str, seconds: u64, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -28,7 +36,19 @@ fn until(label: &str, seconds: u64, mut done: impl FnMut() -> bool) {
 #[ignore = "run alone with --exact, D3D12, private LARP_TEST_PSO_CACHE and a new LARP_TEST_PSO_OUTPUT"]
 fn exact_in_world_compilation() {
     let out = setup();
-    run_known(out);
+    run_known(out, None);
+}
+
+#[test]
+#[ignore = "isolated D3D12 process with a fresh output, Optimized flags and >=2 processors"]
+fn strict_wait_releases_the_background_owner() {
+    let out = setup();
+    let inherited = make::urgency::sample().mask;
+    assert!(inherited.count_ones() >= 2);
+    let subset = inherited & inherited.wrapping_neg();
+    crate::set_pipeline_background_mask(subset);
+    assert!(make::lead::enabled());
+    run_known(out, Some((subset, inherited)));
 }
 
 fn setup() -> PathBuf {
@@ -73,7 +93,7 @@ fn setup() -> PathBuf {
     out
 }
 
-fn run_known(out: PathBuf) {
+fn run_known(out: PathBuf, placement: Option<(usize, usize)>) {
     let drawn = created::drawn();
     let mut ids = HashSet::new();
     let mut stages = HashSet::new();
@@ -149,6 +169,9 @@ fn run_known(out: PathBuf) {
     let before = make::FINISHED.load(Ordering::Relaxed);
     for (i, job) in jobs.iter().enumerate() {
         let source = ["record", "stream", "control", "immediate"][i];
+        if i == 3 && placement.is_some() {
+            make::lead::HOLD.set(job.key().to_owned()).unwrap();
+        }
         if i != 2 {
             // A worker can still be taking the first memory sample. Drive
             // the real entry points without overriding their admission.
@@ -169,12 +192,18 @@ fn run_known(out: PathBuf) {
             assert_eq!(job.queue_state.load(Ordering::Relaxed), make::NOT_QUEUED);
         }
         assert_eq!(job.asked.load(Ordering::Relaxed), u64::MAX);
+        if i == 3 && placement.is_some() {
+            until("owned before draw", 10, || make::lead::HELD.load(Ordering::Acquire));
+        }
         let start = Instant::now();
         let pso = make::ready(job).expect("strict request must produce the exact PSO");
         let elapsed = start.elapsed();
         assert!(std::ptr::eq(pso, make::ready(job).unwrap()));
         assert_ne!(job.asked.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(pso.stages.len(), job.shaders.len());
+        if i == 3 && let Some((subset, inherited)) = placement {
+            make::lead::check_donation(job, subset, inherited);
+        }
         for stage in &pso.stages {
             assert!(job.shaders.iter().any(|s| Arc::ptr_eq(s, &stage.shader)));
         }
@@ -214,11 +243,7 @@ fn run_known(out: PathBuf) {
     assert!(make::QUEUE.lock().unwrap().hint_budget.is_some());
 }
 
-#[test]
-#[ignore = "isolated D3D12, fresh private PSO output, Optimized flags and LARP_TEST_PSO_TIGHT=1"]
-fn cold_mask_does_not_require_speculative_residency() {
-    let _out = setup();
-    assert!(make::companions::enabled() && super::early());
+fn undrawn_depth() -> Arc<make::Pending> {
     assert_eq!(env::var("LARP_TEST_PSO_TIGHT").as_deref(), Ok("1"));
     assert_eq!(make::hints::sample(), make::hints::Grant::Tight);
     let drawn = created::drawn();
@@ -248,6 +273,80 @@ fn cold_mask_does_not_require_speculative_residency() {
     static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
     make::feed_watchdog_at(std::ptr::addr_of!(HEARTBEAT) as usize);
     assert!(make::waits_for_all() && make::workers());
+    p
+}
+
+#[test]
+#[ignore = "isolated D3D12, fresh output, Optimized lazy flags, LARP_TEST_PSO_TIGHT=1, no donor path"]
+fn independent_route_never_counts_as_local_history() {
+    let out = setup();
+    let p = undrawn_depth();
+    let original = fs::read(out.join("drawn-pipelines.txt")).unwrap();
+    let local = make::prior_draws();
+    assert!(!local.contains(p.key()));
+    let present = local.iter().next().unwrap();
+    let donor = format!("{present}\n{}\n{}\n", p.key(), p.key());
+    make::route_history::fixture(donor.as_bytes());
+    assert_eq!(make::route_history::slots(), 1);
+    assert!(make::route_history::contains(p.key()));
+    // Reading keys alone cannot materialize a job. Only a matching
+    // local title creation may queue the proof's exact shader/state pair.
+    assert_eq!(p.queue_state.load(Ordering::Relaxed), make::NOT_QUEUED);
+    assert_eq!(p.preload_tier(), make::TIER_NONE);
+    make::PHASE_PRELOADS.during(|| {
+        make::route_history::created(&p, false, false);
+        assert_eq!(p.preload_tier(), make::TIER_ROUTE);
+    });
+    until("retained or disk-only route match", 90, || {
+        (make::peek(&p).is_some() || p.warmed.load(Ordering::Relaxed)) && make::waiting() == 0
+    });
+    blobs::drain_history(1).unwrap();
+    assert_eq!(fs::read(out.join("drawn-pipelines.txt")).unwrap(), original);
+    assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    assert!(p.hint.get().is_none() && super::SEEN.lock().unwrap().events.is_empty());
+    assert!(!make::prior_draws().contains(p.key()));
+    let a = make::ready(&p).expect("strict local route PSO");
+    assert!(std::ptr::eq(a, make::ready(&p).unwrap()));
+    assert_eq!(super::SEEN.lock().unwrap().events.len(), 1);
+    until("drain", 30, || make::waiting() == 0);
+    blobs::end();
+}
+
+#[test]
+#[ignore = "isolated D3D12, fresh private output, Optimized lazy flags and LARP_TEST_PSO_TIGHT=1"]
+fn refused_stream_warms_without_first_use_or_retention() {
+    let _out = setup();
+    assert!(make::forecast::enabled());
+    let p = undrawn_depth();
+    assert_eq!(p.preload_tier(), make::TIER_NONE);
+    super::streamed(&p);
+    // Tight samples reject speculative resident streams. A worker can
+    // later retry this exact title object for its blob alone.
+    until("stream disk warm completed", 90, || {
+        p.warmed.load(Ordering::Relaxed) && make::waiting() == 0
+    });
+    assert_eq!(p.preload_tier(), make::TIER_PRIME);
+    assert!(p.made.get().is_none() && p.hint.get().is_none());
+    assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(p.queue_state.load(Ordering::Relaxed), make::NOT_QUEUED);
+    assert!(super::SEEN.lock().unwrap().events.is_empty());
+    blobs::drain_history(1).unwrap();
+    assert_eq!(blobs::LOADED.load(Ordering::Relaxed), 0);
+    let a = make::ready(&p).expect("expected strict streamed PSO");
+    assert!(std::ptr::eq(a, make::ready(&p).unwrap()));
+    assert_eq!(super::SEEN.lock().unwrap().events.len(), 1);
+    until("drain", 30, || make::waiting() == 0);
+    blobs::drain_history(2).unwrap();
+    assert_eq!(blobs::LOADED.load(Ordering::Relaxed), 1);
+    blobs::end();
+}
+
+#[test]
+#[ignore = "isolated D3D12, fresh private PSO output, Optimized flags and LARP_TEST_PSO_TIGHT=1"]
+fn cold_mask_does_not_require_speculative_residency() {
+    let _out = setup();
+    assert!(make::companions::enabled() && super::early());
+    let p = undrawn_depth();
     until("early bind admitted", 5, || {
         super::bind(&p);
         p.hint.get().is_some()

@@ -1017,7 +1017,9 @@ pub(crate) fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
 #[cfg(windows)]
 fn duplicate_current_thread_handle() -> usize {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_INFORMATION,
+    };
     let mut handle: HANDLE = std::ptr::null_mut();
     // SAFETY: pseudo-handles refer to the current process/thread. The slot
     // owns the duplicate until the worker registration drops.
@@ -1028,7 +1030,8 @@ fn duplicate_current_thread_handle() -> usize {
             GetCurrentThread(),
             proc,
             &raw mut handle,
-            THREAD_SET_INFORMATION,
+            // An urgent PSO can also donate affinity through this handle.
+            THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
             0,
             0,
         )
@@ -1974,7 +1977,13 @@ pub(super) fn priority() -> i32 {
 fn start() {
     let n = threads();
     let prio_mode = priority_mode();
-    let fast_cores = fast_cores_enabled();
+    // Placement-only diagnostic. Keep the topology and pool arbitration
+    // chosen by configure(), including automatic hybrid expansion.
+    let fast_cores = match std::env::var("LARP_THIN_AFFINITY").as_deref() {
+        Ok("fast") => true,
+        Ok("all") => false,
+        _ => fast_cores_enabled(),
+    };
     let by_size = largest_first();
     let pool = balance::pool();
     if let Some(p) = pool {

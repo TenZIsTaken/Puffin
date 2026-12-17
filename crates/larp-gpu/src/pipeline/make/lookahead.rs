@@ -106,6 +106,11 @@ pub(super) fn streamed(p: &Arc<Pending>) {
         && blocking(p)
     {
         super::lead::offer(p, "stream");
+        // A refused live title creation may be our only early signal.
+        // Retry for a blob only, never as a pressure-exempt resident hint.
+        if !p.requested_or_hinted() {
+            super::forecast::stream(p);
+        }
     }
 }
 
@@ -300,6 +305,7 @@ static OMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn initialize() {
+    super::route_history::initialize();
     if !tracks() {
         return;
     }
