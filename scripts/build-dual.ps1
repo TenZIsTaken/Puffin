@@ -72,7 +72,9 @@ $package = @{
         'LARP_PSO_LOOKAHEAD', 'LARP_PSO_BACKGROUND', 'LARP_PSO_RESIDENCY',
         'LARP_LAZY_DRAWN_REPLAY', 'LARP_THIN_PACKED',
         'LARP_PSO_EARLY', 'LARP_PSO_ADAPTIVE', 'LARP_PSO_LEAD',
-        'LARP_PSO_MASK_PRELOAD', 'LARP_PSO_COMPANIONS', 'LARP_THIN_BALANCE'
+        'LARP_PSO_MASK_PRELOAD', 'LARP_PSO_STREAM_PRIME', 'LARP_PSO_URGENCY',
+        'LARP_SUBMIT_COMPACT', 'LARP_HEAP_STREAM_WRITE', 'LARP_STREAM_BORROW',
+        'LARP_THIN_BALANCE'
     )
 }
 if (Test-Path -LiteralPath $package.OutputDir) { throw "Choose a new -OutputDir. '$OutputDir' already exists." }

@@ -551,7 +551,7 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
 fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
     use config::EngineBuild::{Optimized, Original};
 
-    const FLAGS: [&str; 11] = [
+    const FLAGS: [&str; 15] = [
         "LARP_PSO_LOOKAHEAD",
         "LARP_PSO_BACKGROUND",
         "LARP_PSO_RESIDENCY",
@@ -561,7 +561,11 @@ fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
         "LARP_PSO_ADAPTIVE",
         "LARP_PSO_LEAD",
         "LARP_PSO_MASK_PRELOAD",
-        "LARP_PSO_COMPANIONS",
+        "LARP_PSO_STREAM_PRIME",
+        "LARP_PSO_URGENCY",
+        "LARP_SUBMIT_COMPACT",
+        "LARP_HEAP_STREAM_WRITE",
+        "LARP_STREAM_BORROW",
         "LARP_THIN_BALANCE",
     ];
     isolated(
@@ -605,6 +609,9 @@ fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
                     for key in FLAGS {
                         assert_eq!(std::env::var(key).unwrap(), "0");
                         assert_eq!(change(key), expected, "{choice:?} {kind:?} {mode} {key}");
+                    }
+                    for key in ["LARP_PSO_COMPANIONS", "LARP_PSO_ROUTE_HISTORY", "LARP_THIN_AFFINITY"] {
+                        assert_eq!(change(key), None);
                     }
                     let lazy_value = (kind == Kind::Play).then_some(if lazy { "1" } else { "0" });
                     assert_eq!(change("LARP_LAZY_PIPELINES"), Some(lazy_value));
