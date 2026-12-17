@@ -265,8 +265,21 @@ class Records(unittest.TestCase):
         pilot = patch.object(history, "PILOT_PAIRS", v.fingerprint(pairs))
         pilot.start()
         self.addCleanup(pilot.stop)
-        self.plan = {k: ("adaptive" if k == "LARP_INDEXED_SRVS" else "1") for k in v.SWITCHES
-                     if k != "LARP_HOT_TABLES"}
+        # These pilot inputs are frozen to the render04/05 campaigns
+        # (6759ccc). New compiler treatments must not enter old evidence.
+        self.plan = {
+            "LARP_BOUNDED_STRIDE_LOADS": "1",
+            "LARP_DENSE_USER_DATA": "1",
+            "LARP_INDEXED_SRVS": "adaptive",
+            "LARP_MESH_EARLY_COUNTS": "1",
+            "LARP_MESH_FINAL_INDICES": "1",
+            "LARP_MESH_SCHEDULE": "1",
+            "LARP_MESH_SHARED_PREFIX": "1",
+            "LARP_PACKED_RECORDS": "1",
+            "LARP_TABLE_FORWARD": "1",
+        }
+        self.assertEqual(v.fingerprint(self.plan), rr.PILOT_COMPILER)
+        self.assertEqual(v.fingerprint(dict(self.plan, LARP_HOT_TABLES="loops")), rr.PAGES_COMPILER)
         self.plan["LARP_DRAW_RECORDS"] = "biased-common:" + ",".join(pairs)
         extra = dict(mode="biased-common", switches_sha256=v.fingerprint(self.plan), states_sha256=history.PILOT_STATES,
                      blake3=digest, candidates=12, record=12, raw=12, count=24,
