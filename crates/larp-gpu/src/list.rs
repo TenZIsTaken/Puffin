@@ -338,6 +338,13 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    // The submitter can prove a CPU fill belongs to a live allocation
+    // without trusting the guest address or retaining another copy. Earlier
+    // parts of split recordings deliberately have no such proof.
+    pub(crate) fn upload_blocks(&self) -> &[Vec<u8>] {
+        &self._uploads
+    }
 }
 
 /// A closed, allocator-free host list waiting for reuse, and the bytes of

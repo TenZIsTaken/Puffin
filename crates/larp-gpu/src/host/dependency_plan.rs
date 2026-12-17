@@ -153,15 +153,14 @@ fn card_work(steps: &[Step]) -> bool {
 }
 
 impl Submission {
-    pub fn new(lists: usize) -> Option<Self> {
-        if !crate::programs::selected().dependencies
-            || lists == 0
-            || lists > MAX_LISTS
-            || larp_tracy::fine()
-        {
-            return None;
-        }
-        Some(Self {
+    pub fn eligible(lists: usize) -> bool {
+        crate::programs::selected().dependencies
+            && (1..=MAX_LISTS).contains(&lists)
+            && !larp_tracy::fine()
+    }
+
+    pub fn new(lists: usize) -> Self {
+        Self {
             lists: Vec::with_capacity(lists),
             windows: Vec::new(),
             cache: Counts {
@@ -173,7 +172,7 @@ impl Submission {
             refreshes: 0,
             declarations: 0,
             planned: 0,
-        })
+        }
     }
 
     /// Bind a recording once, while collecting this submission's watch
@@ -298,10 +297,11 @@ pub(super) fn run(
     list: &HostList,
     steps: &[Step],
     batch: &mut Batch,
+    uploads: Option<&[Vec<u8>]>,
 ) {
     visit(plan, index, list, steps, |steps, program| {
         let Some(p) = program else {
-            return list.run_steps(batch, steps);
+            return list.run_steps(batch, steps, uploads);
         };
         for op in p.ops() {
             match op {

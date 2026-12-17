@@ -89,7 +89,7 @@ fn copy_fills<G>(
 }
 
 #[cfg(not(feature = "diagnostics"))]
-enum Readable {
+pub(crate) enum Readable {
     Committed,
     Views { _held: crate::watch::Reading },
 }
@@ -97,7 +97,7 @@ enum Readable {
 /// The two whole-range proofs used by safecopy::read. If neither succeeds,
 /// leave the individual read-only checks and kernel fallback to copy_mapped.
 #[cfg(not(feature = "diagnostics"))]
-fn readable(start: usize, len: usize) -> Option<Readable> {
+pub(crate) fn readable(start: usize, len: usize) -> Option<Readable> {
     if crate::regions::touches_taken(start, len) {
         return None;
     }

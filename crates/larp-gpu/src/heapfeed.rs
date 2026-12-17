@@ -64,6 +64,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 mod direct;
 mod packed;
 mod short_gaps;
+mod stream_write;
 
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
@@ -1717,8 +1718,10 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
     &scratches[usize::from(w.shard)][w.scratch_off as usize..][..usize::from(w.len)]
 }
 
-/// Coalesces one conflict-free epoch. Only the final contiguous copy of a
-/// chunk touches write-combined memory. GPU copies exclude alignment padding.
+/// Coalesces one conflict-free epoch. Normally only the final contiguous
+/// copy of a chunk touches write-combined memory. The optional streaming
+/// path writes disjoint chunks in ascending order into the same cuts.
+/// GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
 fn flush_sharded_batch(
     writes: &mut [ShardedSmallWrite],
@@ -1732,6 +1735,7 @@ fn flush_sharded_batch(
     block_buf: &mut Vec<u8>,
     queued: &mut Vec<Queued>,
     mut tails: Option<&mut Vec<packed::Tail>>,
+    stream: bool,
 ) {
     if writes.is_empty() {
         return;
@@ -1797,7 +1801,8 @@ fn flush_sharded_batch(
             return;
         };
         let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
-        if !direct && block_buf.len() < bytes {
+        let streamed = stream && !direct && stream_write::eligible(chunk, bytes);
+        if !direct && !streamed && block_buf.len() < bytes {
             // Retain the high-water length across epochs. Never zero padding
             // again or grow geometrically beyond the submit retention cap.
             block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
@@ -1812,6 +1817,8 @@ fn flush_sharded_batch(
             let seq = if direct {
                 borrowed = Some(shard_bytes(scratches, &group[0]));
                 group[0].seq
+            } else if streamed {
+                stream_write::write(block, group, scratches, heap_start, &mut data[rel..rel + len])
             } else {
                 let dst = &mut block_buf[rel..rel + len];
                 let read_gap = |at: u64, gap: &mut [u8]| {
@@ -1865,11 +1872,16 @@ fn flush_sharded_batch(
             }
             rel += room;
         }
-        let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
-        let dst = &mut data[..src.len()];
-        // SAFETY: src is either the one snapshot or the complete assembled
-        // chunk. The separate mapped cut has room for all padded blocks.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
+        if !streamed {
+            let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
+            let dst = &mut data[..src.len()];
+            // SAFETY: src is either the one snapshot or the complete assembled
+            // chunk. The separate mapped cut has room for all padded blocks.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
+        }
+        if stream && crate::submitzones::measuring() {
+            stream_write::note(streamed, bytes);
+        }
         staging.taken(arena, number);
     }
     blocks.clear();
@@ -3689,6 +3701,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     regions.report(frames);
+    stream_write::report();
     // These are announcement totals, before coalescing and last-writer
     // resolution. The copy queue has a separate actual-transfer report.
     #[cfg(feature = "replay")]
@@ -4099,6 +4112,7 @@ pub(crate) fn send<T>(
             queued_spans,
         );
         timing.finish(Drain::Partition);
+        let stream = stream_write::enabled();
         if !writes.is_empty() {
             // Conflict epochs restore sequence order by sorting the queue.
             // Packet rows rely on stable head indices, so keep those drains
@@ -4127,6 +4141,7 @@ pub(crate) fn send<T>(
                 block_buf,
                 &mut queued,
                 tails.as_mut(),
+                stream,
             );
         }
         if !overlap_writes.is_empty() {
@@ -4149,6 +4164,7 @@ pub(crate) fn send<T>(
                         block_buf,
                         &mut queued,
                         None,
+                        stream,
                     );
                 }
                 cursor = split;
@@ -4166,6 +4182,7 @@ pub(crate) fn send<T>(
                     block_buf,
                     &mut queued,
                     None,
+                    stream,
                 );
             }
             queued.sort_unstable_by_key(|q| q.seq);
@@ -4448,6 +4465,7 @@ mod coalesce_tests {
             &mut writes, &scratches, base, &[(base + 20, base + 21)], 12, 42,
             &mut arena, &mut Vec::new(), &mut Vec::new(), &mut queued,
             None,
+            false,
         );
         assert_eq!(arena.cuts, [48]);
         assert_eq!((arena.waiting, arena.sent_in), (0, 42));
@@ -4481,7 +4499,7 @@ mod coalesce_tests {
         let mut tails = Vec::new();
         flush_sharded_batch(
             &mut writes, &snapshots, 0, &[], 0, 7, &mut arena, &mut Vec::new(), &mut Vec::new(),
-            &mut queued, Some(&mut tails),
+            &mut queued, Some(&mut tails), false,
         );
         assert_eq!(arena.cuts, [CHUNK_BUDGET, 2 * stride]);
         assert_eq!((arena.waiting, arena.sent_in), (0, 7));
@@ -4514,7 +4532,7 @@ mod coalesce_tests {
         let mut buf = Vec::new();
         flush_sharded_batch(
             &mut writes, &scratches, 0, &[], 0, 41, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
-            None,
+            None, false,
         );
         assert_eq!(arena.cuts, [CHUNK_BUDGET, SMALL_MAX]);
         assert_eq!((arena.waiting, arena.sent_in), (0, 41));
@@ -4530,7 +4548,7 @@ mod coalesce_tests {
         let mut untouched = Vec::new();
         flush_sharded_batch(
             &mut writes[..1], &scratches, 0, &[], 0, 42, &mut arena, &mut Vec::new(), &mut untouched, &mut queued,
-            None,
+            None, false,
         );
         assert_eq!(untouched.capacity(), 0);
         assert_eq!(arena.contents(queued.last().unwrap()), &scratches[0][..SMALL_MAX - 1]);

@@ -26,6 +26,7 @@ pub(crate) use larp_core::host::on_wine;
 
 mod cardwait;
 mod dependency_plan;
+mod submit_compact;
 #[cfg(all(test, windows, feature = "replay", not(feature = "diagnostics")))]
 mod early_copy_test;
 mod framecost;
@@ -1990,6 +1991,17 @@ pub fn on_frame_thread(start: fn()) {
 }
 
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+static PIPELINE_BACKGROUND: OnceLock<usize> = OnceLock::new();
+
+/// The same process-eligible, single-group subset as the HLE callback.
+/// Urgent PSO jobs need to undo a binding from a *different* thread.
+pub fn set_pipeline_background_mask(mask: usize) {
+    let _ = PIPELINE_BACKGROUND.set(mask);
+}
+
+pub(crate) fn pipeline_background_mask() -> usize {
+    PIPELINE_BACKGROUND.get().copied().unwrap_or(0)
+}
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 // Scheduling and hitch counters adapted from recompdev/tequila v0.1.0
@@ -11524,7 +11536,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -11977,7 +11989,7 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             // Every detached list occurs at least once in `order`. Any
             // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            self.submit(&runs, true, false, queue, after, Some((&lists, &order)), submitted)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -12091,7 +12103,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own<'a>(&'a self, list: &HostList, ordered: Option<std::sync::MutexGuard<'a, [u64; 2]>>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, ordered) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], None, ordered) else {
             return 0;
         };
         let number = sent.number;
@@ -12170,10 +12182,12 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
-        unique: bool,
+        detached: Option<(&[crate::list::Detached], &[usize])>,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
+        let unique = detached.is_some_and(|(lists, order)| order.len() == lists.len());
+        let compact = detached.is_some() && submit_compact::enabled() && !larp_tracy::fine();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -12202,8 +12216,14 @@ impl Host {
             static SUBMIT_COPIES: std::cell::RefCell<SubmitCopies> = std::cell::RefCell::new(SubmitCopies::default());
         }
         let mut copies = SUBMIT_COPIES.take();
-        let mut dependencies = dependency_plan::Submission::new(runs.len());
-        prepare_copies(runs, late, &mut copies, dependencies.is_none());
+        let plans = dependency_plan::Submission::eligible(runs.len());
+        prepare_copies(runs, late, &mut copies, !plans);
+        // Gather has already visited every step in these closed recordings.
+        // No refresh or GPU write means no dependency-program operations, no
+        // read extrema and no static declarations. Dynamic card operations
+        // below still add their own watches and declarations as usual.
+        let mut dependencies = (plans && !submit_compact::bypass(compact, &copies))
+            .then(|| dependency_plan::Submission::new(runs.len()));
         zones.to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -12493,7 +12513,8 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch, dependencies.as_ref(), i);
+            let uploads = detached.filter(|_| compact).map(|(lists, order)| lists[order[i]].upload_blocks());
+            list.run_deferred(&mut batch, dependencies.as_ref(), i, uploads);
             sendprep::prepared();
             zones.to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -15349,7 +15370,13 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch, dependencies: Option<&dependency_plan::Submission>, index: usize) {
+    fn run_deferred(
+        &self,
+        batch: &mut Batch,
+        dependencies: Option<&dependency_plan::Submission>,
+        index: usize,
+        uploads: Option<&[Vec<u8>]>,
+    ) {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
@@ -15382,13 +15409,23 @@ impl HostList {
         }
         let deferred = self.deferred();
         if dependencies.is_none() {
-            self.run_steps(batch, &deferred.copies);
+            self.run_steps(batch, &deferred.copies, uploads);
         } else {
-            dependency_plan::run(dependencies, index, self, &deferred.copies, batch);
+            dependency_plan::run(dependencies, index, self, &deferred.copies, batch, uploads);
         }
     }
 
-    fn run_steps(&self, batch: &mut Batch, steps: &[Step]) {
+    fn run_steps(&self, batch: &mut Batch, steps: &[Step], uploads: Option<&[Vec<u8>]>) {
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(uploads) = uploads && submit_compact::candidate(steps, uploads) {
+            return submit_compact::run(steps, uploads, |plain| self.run_plain_steps(batch, plain));
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = uploads;
+        self.run_plain_steps(batch, steps);
+    }
+
+    fn run_plain_steps(&self, batch: &mut Batch, steps: &[Step]) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         for step in steps {
@@ -16747,6 +16784,7 @@ impl Meter {
             }
             crate::submitzones::report(times.len());
             dependency_plan::report();
+            submit_compact::report(times.len());
             TitleCloses::report(times.len());
             if crate::cardzones::draws_by_pipeline() {
                 crate::draw::promoted_srv_report(times.len() as f64);
