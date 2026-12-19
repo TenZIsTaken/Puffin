@@ -35,7 +35,7 @@ Puffin keeps the scene and UI separate even at 3840×2160. If the game supplies 
 
 ## Frame generation
 
-Frame Warp uses NVIDIA NGX directly. No Streamline Latewarp bridge is needed. If you also want frame generation, use **DLSS** on compatible hardware with the Streamline runtime. **Auto** is suitable when it resolves to DLSS. The combination is experimental. [NVIDIA's Reflex 2 guide for THE FINALS](https://www.nvidia.com/en-us/geforce/news/reflex-2-the-finals-pc-latency-optimization-guide/) lists DLSS Frame Generation as incompatible in that game.
+Frame Warp uses NVIDIA NGX directly. No Streamline Latewarp bridge is needed. When Streamline is running, which it is whenever its runtime is installed and supported, Puffin gives it the folder that holds `nvngx_latewarp.dll` as an extra plugin folder. NGX keeps the folders of whichever component starts it first, and that is Streamline. If you also want frame generation, use **DLSS** on compatible hardware with the Streamline runtime. **Auto** is suitable when it resolves to DLSS. The combination is experimental. [NVIDIA's Reflex 2 guide for THE FINALS](https://www.nvidia.com/en-us/geforce/news/reflex-2-the-finals-pc-latency-optimization-guide/) lists DLSS Frame Generation as incompatible in that game.
 
 Puffin's DLSS-G path supplies a [bidirectional distortion field](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/docs/ProgrammingGuideDLSS_G.md#54-bidirectional-distortion-field-buffer-generation-code-sample) to map a rotated scene to its original depth and motion vectors. If Streamline rejects the tags, Puffin skips generation for that frame. If you see ghosting, HUD movement or flicker, first check the same turn with frame generation off.
 

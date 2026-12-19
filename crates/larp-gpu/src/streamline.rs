@@ -25,7 +25,13 @@
 //! ([`crate::dlss`]) then finds its model only there: with Streamline up and
 //! `nvngx_dlss.dll` in `LARP_DLSS_PATH` alone, NGX answers "feature not
 //! found" (0xBAD00004). So `LARP_DLSS_PATH` is Streamline's second plugin
-//! folder, after its own.
+//! folder, after its own. The same holds for Reflex 2 Frame Warp
+//! ([`crate::framewarp`]), whose `nvngx_latewarp.dll` the launcher installs
+//! in a folder of its own: with Streamline up and that folder named only
+//! to the layer's NGX set-up, creating the feature failed on an RTX 2070
+//! and an RTX 5070 Ti alike (0xBAD0000B, the library not found), and with
+//! a copy of the file in Streamline's folder it was created. So the folder
+//! the file was found in is Streamline's third ([`latewarp_folder`]).
 //!
 //! Per frame of the title, at its present (`crate::dlssfg`): its camera as
 //! Streamline's constants, its depth and motion vectors (the layer's copies
@@ -574,6 +580,22 @@ fn check_ngx_path(
 
 // Keep the exact SDK call and numeric result in the startup log. F10
 // abbreviates only this prefix so the applicable remedy fits on one row.
+/// The folder of Reflex 2's `nvngx_latewarp.dll` (`found`, where
+/// [`crate::framewarp`] found it) as a further plugin folder for
+/// Streamline, so that NGX, which keeps the folders of whoever sets it up
+/// first, can load it. `None` where the file is not installed, or lies in a
+/// folder NGX is told of anyway: Streamline's, DLSS's, or the program's.
+fn latewarp_folder(
+    found: Option<&std::path::Path>,
+    streamline: &std::path::Path,
+    dlss: Option<&std::ffi::OsStr>,
+    program: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    let folder = found?.parent()?.as_os_str();
+    let known = [Some(streamline.as_os_str()), dlss, program.map(std::path::Path::as_os_str)];
+    (!folder.is_empty() && !known.iter().flatten().any(|other| folder.eq_ignore_ascii_case(other))).then(|| folder.to_owned())
+}
+
 pub(crate) const SUPPORT_RESULT: &str = "slIsFeatureSupported result ";
 
 pub(crate) fn support_error(result: i32) -> String {
@@ -650,11 +672,18 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
-    // Its own folder first, then DLSS's (the module's comment).
+    // Its own folder first, then DLSS's, then Reflex 2's (the module's comment).
     let dlss = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty());
+    let latewarp = latewarp_folder(
+        crate::framewarp::latewarp_dll_path().as_deref(),
+        &dir,
+        dlss.as_deref(),
+        std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent),
+    );
     let paths: &'static [*const u16] = Box::leak(
         std::iter::once(dir.as_os_str())
             .chain(dlss.as_deref())
+            .chain(latewarp.as_deref())
             .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
             .collect::<Vec<_>>()
             .into_boxed_slice(),
@@ -1257,6 +1286,30 @@ mod tests {
             assert!(reason.contains(hint));
             assert_eq!(reason.contains("GPU scheduling"), code == 4);
         }
+    }
+
+    #[test]
+    fn frame_warps_own_folder_becomes_a_plugin_folder_and_no_known_folder_does_twice() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let streamline = Path::new(r"C:\Puffin\streamline");
+        let dlss = Some(OsStr::new(r"C:\Puffin\dlss"));
+        let program = Some(Path::new(r"C:\Puffin"));
+        let folder = |dll: &str| super::latewarp_folder(Some(Path::new(dll)), streamline, dlss, program);
+        // As the launcher installs it: a folder NGX hears of from nobody else.
+        assert_eq!(folder(r"C:\Puffin\dlss-latewarp\nvngx_latewarp.dll").as_deref(), Some(OsStr::new(r"C:\Puffin\dlss-latewarp")));
+        assert_eq!(folder(r"D:\NGX\models\latewarp\nvngx_latewarp.dll").as_deref(), Some(OsStr::new(r"D:\NGX\models\latewarp")));
+        // Already Streamline's, DLSS's or the program's, however spelled.
+        for known in [r"C:\Puffin\streamline", r"c:\puffin\DLSS", r"C:\Puffin"] {
+            assert_eq!(folder(&format!(r"{known}\nvngx_latewarp.dll")), None, "{known}");
+        }
+        // Not installed, or DLSS's folder not given: nothing, and the folder.
+        assert_eq!(super::latewarp_folder(None, streamline, dlss, program), None);
+        assert_eq!(super::latewarp_folder(Some(Path::new("nvngx_latewarp.dll")), streamline, dlss, program), None);
+        assert_eq!(
+            super::latewarp_folder(Some(Path::new(r"C:\Puffin\dlss\nvngx_latewarp.dll")), streamline, None, None).as_deref(),
+            Some(OsStr::new(r"C:\Puffin\dlss"))
+        );
     }
 
     #[test]
