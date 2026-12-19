@@ -47,6 +47,7 @@ test('theme defaults keep descriptions and warnings readable on their actual sur
     readable(id + ' raised', muted, rgb(tokens.surface))
     readable(id + ' log', warn, rgb(tokens.bg))
     readable(id + ' experimental', warn, mix(warn, page, 0.09))
+    readable(id + ' benefit', rgb(tokens.ok), mix(rgb(tokens.ok), page, 0.09))
     // Hovered log rows sit on the surface token.
     readable(id + ' log hover warning', warn, rgb(tokens.surface))
     readable(id + ' log error', rgb(tokens.danger), rgb(tokens.bg))

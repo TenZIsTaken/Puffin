@@ -873,6 +873,23 @@ fieldset.quick-item {
   color: var(--fg-muted);
 }
 
+/* The build choice and the switch that only one build has, as one group. */
+.engine-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.quick-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.quick-item:has(.switch input:enabled) label.quick-label {
+  cursor: pointer;
+}
+
 .quick-pair {
   flex: 0 1 auto;
   min-width: 0;

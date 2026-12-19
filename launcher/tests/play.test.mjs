@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields } from '../src/controls.ts'
+import { advancedEngineFields, graphicsTabFields, hdrSliderFields, launchFields, postfxFields, upscalingTabFields, worldFields } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
@@ -13,7 +13,7 @@ const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGr
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
-  'requestPlayAfterFocus', 'renderFactsBarInner', 'renderQuickGraphicsInner', 'renderModsPage']
+  'requestPlayAfterFocus', 'renderFactsBarInner', 'renderQuickGraphicsInner', 'renderModsPage', 'renderLateObjects', 'renderSwitch']
 const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
@@ -192,6 +192,36 @@ test('Legacy is explicit, keeps the other builds intact and presents only its ow
   assert.deepEqual(s.config, previous)
   assert.deepEqual(s.values, { frame_rate: '40', upscaler: 'dlss', frame_generation: '3x' })
   assert.deepEqual(s.writes, ['config', 'config'])
+})
+
+test('late objects sit with the build choice, switch only under Optimized and carry both flags', () => {
+  const s = fixture()
+  s.launchFields = launchFields
+  // No build choice on this platform, so no switch for one build's feature.
+  assert.equal(s.renderLateObjects(), '')
+  s.boot = { platform: { optimizedAvailable: true, legacyAvailable: true } }
+  let row = s.renderLateObjects()
+  assert.match(row, /id="option-lateObjects" data-option="lateObjects"[^>]* disabled>/)
+  assert.match(row, /Needs the Optimized engine build\./)
+  assert.doesNotMatch(row, / checked/)
+  s.config.launch.engineBuild = 'optimized'
+  row = s.renderLateObjects()
+  assert.doesNotMatch(row, /disabled| checked|Needs the Optimized/)
+  assert.match(row, /<label class="quick-label" for="option-lateObjects">Keep playing while new objects load</)
+  assert.match(row, /aria-label="Keep playing while new objects load \(Experimental\)"/)
+  assert.match(row, /fit-badge good">Greatly reduces stutters</)
+  assert.match(row, /fit-badge flagged">Experimental · may cause pop-in</)
+  assert.ok(row.includes(launchFields.find(field => field.key === 'lateObjects').description))
+  s.config.launch.lateObjects = true
+  assert.match(s.renderLateObjects(), /data-option="lateObjects"[^>]* checked>/)
+  // The saved choice is shown, and cannot be changed, while another build is selected.
+  s.config.launch.engineBuild = 'original'
+  assert.match(s.renderLateObjects(), /data-option="lateObjects"[^>]* checked disabled>/)
+  s.config.launch.engineBuild = 'legacy'
+  assert.equal(s.renderLateObjects(), '')
+  s.config.launch.engineBuild = 'optimized'
+  s.config.linux = {}
+  assert.equal(s.renderLateObjects(), '')
 })
 
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {

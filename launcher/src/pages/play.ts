@@ -1,5 +1,5 @@
 import { backendText } from '../backend-text'
-import { icons, segmentedTitleControls } from '../controls'
+import { icons, launchFields, segmentedTitleControls } from '../controls'
 import { engineBuildLocked, renderEngineBuild } from '../engine-build'
 import { updateFrameMetrics } from '../frameMetrics'
 import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
@@ -26,7 +26,7 @@ import { playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
-import { esc } from '../ui'
+import { esc, renderSwitch } from '../ui'
 import { type Page, views } from '../views'
 import { renderFitHint } from '../vram-fit'
 import { firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
@@ -261,14 +261,39 @@ function updateQuickGraphics(): void {
   views.updateChrome()
 }
 
+// The engine reads this at launch, and only Optimized has it. Shown beside
+// the build choice so that it is found, and off until that build is chosen.
+function renderLateObjects(): string {
+  const build = state.config.launch.engineBuild ?? 'original'
+  if (state.config.linux || state.boot?.platform?.optimizedAvailable == null || build === 'legacy') return ''
+  const optimized = build === 'optimized'
+  const field = launchFields.find(item => item.key === 'lateObjects')
+  const hint = optimized ? tx(field?.description ?? '') : tx('Needs the Optimized engine build.')
+  return `<div class="quick-item" id="late-objects">
+    <div class="quick-copy">
+      <div class="quick-title">
+        <label class="quick-label" for="option-lateObjects">${tx('Keep playing while new objects load')}</label>
+        <span class="fit-badge good">${tx('Greatly reduces stutters')}</span>
+        <span class="fit-badge flagged">${tx('Experimental · may cause pop-in')}</span>
+      </div>
+      <small class="quick-hint">${hint}</small>
+    </div>
+    <div class="quick-pair">${
+      // Named as in Settings, so that the switch itself says it is experimental.
+      renderSwitch('option', 'lateObjects', field?.label ?? 'Keep playing while new objects load',
+        !!state.config.launch.lateObjects, !optimized)}</div>
+  </div>`
+}
+
 function renderPlay(): string {
   const setup = showFirstRun()
+  const engine = renderEngineBuild() + (setup ? '' : renderLateObjects())
   // Prepare can run before the data folder is ready for Play.
   return `
     <div class="play-stack">
       <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
       ${setup ? renderFirstRunSetup() : ''}
-      ${renderEngineBuild()}
+      ${engine ? `<div class="engine-rows">${engine}</div>` : ''}
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('Puffin update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>

@@ -9,6 +9,7 @@
   transition: color 160ms, background-color 160ms;
 }
 .fit-badge.flagged { color: var(--warn); }
+.fit-badge.good { color: var(--ok); }
 @media (prefers-reduced-motion: no-preference) {
   @starting-style {
     .fit-badge.flagged { color: var(--fg-muted); }

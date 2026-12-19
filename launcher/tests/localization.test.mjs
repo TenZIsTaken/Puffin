@@ -223,7 +223,7 @@ test('the Play page keeps preparation results and cancellation available while t
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     showFirstRun: () => !state.ready || state.firstRunPending,
-    renderQuickGraphicsInner: () => 'QUICK', renderEngineBuild: () => 'ENGINE',
+    renderQuickGraphicsInner: () => 'QUICK', renderEngineBuild: () => 'ENGINE', renderLateObjects: () => 'LATE',
   }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
   runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
@@ -235,6 +235,8 @@ test('the Play page keeps preparation results and cancellation available while t
     const html = state.renderPlay()
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
+    // The build choice stays during setup. The switch beside it waits for setup to finish.
+    assert.match(html, state.ready ? /<div class="engine-rows">ENGINELATE<\/div>/ : /<div class="engine-rows">ENGINE<\/div>/)
     const footer = state.actionbar()
     assert.equal(footer.split('data-action="topbar-launch"').length, 2)
     for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
