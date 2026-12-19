@@ -129,6 +129,17 @@ impl GraphicsState {
             && self.targets.NumRenderTargets > 0
     }
 
+    /// Whether a depth-tested pipeline of this state has the shape of
+    /// geometry of the world, which may arrive late
+    /// (`make::late_decision`), and not of a pass over the screen: not one
+    /// of the console's rectangle or quad topologies (tiled lighting,
+    /// depth of field), and with a mesh stage (`mesh`) or vertices from an
+    /// input layout (a triangle over the screen has none). Left out for a
+    /// frame, a pass over the screen is a black or stale frame.
+    pub(crate) fn late_shape(&self, mesh: bool) -> bool {
+        !matches!(self.topology.0, RECTANGLES | QUADS) && (mesh || !self.inputs.is_empty())
+    }
+
     /// For offline prediction only. Classify single-target blended passes
     /// by whether the blend equation consumes the second pixel output.
     pub(in crate::pipeline) fn dual_source_pass(&self) -> Option<bool> {
@@ -3033,6 +3044,35 @@ pub(super) mod tests {
         // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
         g.depth.DepthEnable = false.into();
         assert!(!g.is_depth_tested_geometry());
+    }
+
+    #[test]
+    fn late_shape_is_geometry_of_the_world_and_never_a_pass_over_the_screen() {
+        // A triangle over the screen: no input layout and no mesh stage.
+        let mut g = GraphicsState::default();
+        assert!(!g.late_shape(false));
+        assert!(g.late_shape(true));
+        push_input(&mut g, "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0);
+        assert!(g.late_shape(false));
+        // The console's rectangles and quads are passes over the screen
+        // whatever feeds them.
+        for topology in [RECTANGLES, QUADS] {
+            g.topology.0 = topology;
+            assert!(!g.late_shape(false) && !g.late_shape(true), "{topology}");
+        }
+    }
+
+    /// Depth-tested geometry with a colour target (`make`'s tests): with
+    /// vertices from an input layout, or without any.
+    pub(in crate::pipeline) fn depth_geometry(inputs: bool) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.targets.NumRenderTargets = 1;
+        if inputs {
+            push_input(&mut g, "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0);
+        }
+        assert!(g.is_depth_tested_geometry());
+        g
     }
 
     fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {

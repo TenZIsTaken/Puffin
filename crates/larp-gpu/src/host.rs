@@ -16892,6 +16892,16 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| back[i] as f64 / [1e3, 1e6][i] / frames);
         let dropped_count = crate::draw::take_dropped();
         self.costs.dropped += dropped_count;
+        let [late_left_out, late_unmasked] = crate::pipeline::take_late();
+        if late_left_out + late_unmasked != 0 {
+            tracing::info!(
+                left_out = late_left_out,
+                unmasked = late_unmasked,
+                being_made = crate::pipeline::making(),
+                "pipelines late: draws left out or run without their mask while their pipelines are being made \
+                 (LARP_LATE_PIPELINES)"
+            );
+        }
         let dropped = dropped_count as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect_count = crate::list::take_indirect();

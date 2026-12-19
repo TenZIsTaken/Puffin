@@ -425,6 +425,15 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// `LARP_LATE_PIPELINES`: draws answered without it while it was being
+    /// made ([`Pending::note_late`]), and when the first was, in
+    /// milliseconds after [`late_epoch`] plus one (0: none), and when it
+    /// was made if draws had gone without it by then (the same measure).
+    /// [`LATE_SAID`] in the count: [`made_late`] has said so.
+    late: AtomicU32,
+    late_at: AtomicU32,
+    late_done: AtomicU32,
+    late_names: OnceLock<(bool, bool)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -475,6 +484,10 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: None,
+            late: AtomicU32::new(0),
+            late_at: AtomicU32::new(0),
+            late_done: AtomicU32::new(0),
+            late_names: OnceLock::new(),
         }
     }
 
@@ -500,6 +513,10 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: Some(base.clone()),
+            late: AtomicU32::new(0),
+            late_at: AtomicU32::new(0),
+            late_done: AtomicU32::new(0),
+            late_names: OnceLock::new(),
         }
     }
 
@@ -562,6 +579,13 @@ impl Pending {
     fn make(&self, prebind_on_worker: bool) {
         if self.made.get().is_some() {
             return;
+        }
+        if let Some(delay) = test_delay()
+            && self.asked.load(Ordering::Relaxed) != u64::MAX
+            && !self.computes()
+            && !bulk_building()
+        {
+            std::thread::sleep(delay);
         }
         let prime = companions::running(self);
         let timing = lead::measure(self);
@@ -694,6 +718,11 @@ impl Pending {
                 timing.publish(self);
             }
             let _ = self.made.set(made.map(Box::new));
+            if self.late.load(Ordering::Relaxed) != 0 {
+                // How long draws went without it ends here, not at the
+                // draw that next asks ([`made_late`]).
+                self.late_done.store(late_ms(Instant::now()), Ordering::Relaxed);
+            }
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -852,6 +881,92 @@ impl Pending {
             && self
                 .graphics_state()
                 .is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
+    /// Whether, with `LARP_LATE_PIPELINES`, a draw that asks for this
+    /// pipeline while it is being made goes without it
+    /// ([`late_decision`]); else why it waits.
+    fn late_class(&self) -> Result<(), &'static str> {
+        let mode = late_mode();
+        if mode == Late::Off {
+            return Err("off");
+        }
+        let variant = self.base.is_some();
+        late_decision(
+            mode,
+            bulk_building(),
+            variant,
+            self.is_async_geometry() && !self.late_names().0,
+            || {
+                self.late_names().1
+                    || self.graphics_state().is_some_and(|g| g.late_shape(self.shaders.iter().any(|s| s.stage == "mesh")))
+            },
+            || self.geometry_stores(),
+        )
+    }
+
+    /// Whether the stage before the pixel stage can store (to buffers, by
+    /// address or to textures): a variant's from its base as made (what
+    /// `draw::State::masked_out_with` reads), a base's from its shader's
+    /// translation. `None` where it is not known: the base is not made, or
+    /// the shader does not translate.
+    ///
+    /// A base's shader is translated here if no pipeline with it was made
+    /// yet (the worker that makes this one finds it done): in a first run
+    /// with every fourth drawn pipeline taken out of the history, 45 of
+    /// the 137 first demands of depth-tested geometry had a first stage
+    /// nothing had translated, and waited for that reason alone. With the
+    /// shader cache that is a read; the time is the frame's all the same
+    /// and is counted with its pipeline waits.
+    fn geometry_stores(&self) -> Option<bool> {
+        let stores = |t: &super::Translated| t.stores || t.stores_by_address || t.stores_images;
+        match &self.base {
+            Some(base) => {
+                let made = base.made.get()?.as_deref()?;
+                Some(made.stages.first().is_none_or(|stage| stores(stage.translated())))
+            }
+            None => {
+                let shader = self.shaders.iter().find(|s| s.stage != "pixel")?;
+                if shader.translated.get().is_none() {
+                    let began = Instant::now();
+                    // A translator that panics leaves the cell empty: not
+                    // known here, and the wait that follows makes the
+                    // pipeline under its own guard ([`Pending::make_with`]).
+                    let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = shader.translated();
+                    }));
+                    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, began.elapsed().as_micros() as u64);
+                    translated.ok()?;
+                }
+                Some(stores(shader.translated.get()?.as_deref()?))
+            }
+        }
+    }
+
+    /// The title's name of the stage before the pixel stage (for the log).
+    fn geometry_name(&self) -> &str {
+        self.shaders.iter().find(|s| s.stage != "pixel").and_then(|s| entry_name(&s.container)).unwrap_or("?")
+    }
+
+    /// A draw went without this pipeline ([`ready`]): counted here and for
+    /// the line each second ([`take_late`]).
+    fn note_late(&self, asked: Instant) {
+        // The time before the count: [`made_late`] reads it once it sees one.
+        if self.late_at.load(Ordering::Relaxed) == 0 {
+            let _ = self.late_at.compare_exchange(0, late_ms(asked), Ordering::Relaxed, Ordering::Relaxed);
+        }
+        self.late.fetch_add(1, Ordering::Relaxed);
+        LATE[usize::from(self.base.is_some())].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether its geometry stage's name is a shadow caster's and whether
+    /// it is a particle effect's ([`casts_shadows`], [`draws_particles`]),
+    /// read from the container once: every draw asks while it is late.
+    fn late_names(&self) -> (bool, bool) {
+        *self.late_names.get_or_init(|| {
+            let name = self.geometry_name();
+            (casts_shadows(name), draws_particles(name))
+        })
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1056,7 +1171,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     metal_preload::hit(p.base.is_some());
                 }
                 if made.is_some() {
-                    lead::demand(p, frame, None);
+                    lead::demand(p, frame, None, false);
                     lookahead::first_use(p, frame, None);
                     companions::used(p);
                 }
@@ -1068,6 +1183,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     super::created::note_quad(&base.key);
                 }
             }
+        } else if p.late.load(Ordering::Relaxed) & !LATE_SAID != 0 {
+            // (never with `LARP_LATE_PIPELINES` off: nothing counts there)
+            made_late(p, made.is_some());
         }
         return made.as_deref();
     }
@@ -1089,15 +1207,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let started = (first && (arrival.is_some() || hints::trace() || lookahead::tracking()
         || companions::enabled())).then(Instant::now);
     start(p, REQUESTED);
+    let mut late = false;
     if p.shaders.iter().any(|shader| shader.cull) {
-        wait_for(p, frame);
+        wait_for(p, frame, "cull");
     } else if waits_for_all() {
         // Non-lasting quad mask variants seamlessly fall back to their base
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
         if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
+            if late_mode() != Late::Off {
+                // Before the question, which can stand behind a worker's
+                // translation of the first stage ([`Pending::geometry_stores`]):
+                // the worker gets the priority a waiting thread gives it.
+                boost_pipeline_owner(p);
+            }
+            match p.late_class() {
+                // Not made here ([`wait_for`] would): a driver's compile
+                // cannot be left. A worker has it ([`start`]).
+                Ok(()) => late = true,
+                Err(class) => wait_for(p, frame, class),
+            }
         }
     } else {
         wait(p, frame);
@@ -1106,10 +1236,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let result = p.made.get();
+    if late && result.is_none() {
+        p.note_late(arrival.or(started).unwrap_or_else(Instant::now));
+    }
     if let Some(started) = started {
         if matches!(result, Some(Some(_))) {
             let elapsed = started.elapsed();
-            lead::demand(p, frame, Some((arrival.unwrap_or(started), elapsed)));
+            lead::demand(p, frame, Some((arrival.unwrap_or(started), elapsed)), false);
             lookahead::first_use(p, frame, Some(elapsed));
             companions::used(p);
         }
@@ -1141,6 +1274,242 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn wait_all_graphics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
+}
+
+/// `LARP_LATE_PIPELINES`: which pipelines a draw goes without while they
+/// are being made, where it would otherwise wait for them however long
+/// ([`waits_for_all`] with `LARP_WAIT_PIPELINES=1` and
+/// `LARP_QUAD_VARIANT_WAIT=1`, as Optimized plays).
+///
+/// Why: on an RTX 2070 with an i7-8700 every frame interval of a second or
+/// more in 56 minutes of play (47 of them) and 66 of the 72 between a
+/// quarter of a second and a second was a draw waiting for a pipeline never
+/// drawn on that machine: 303 first demands, 279 of them 50 ms or more, a
+/// driver compile each (0.42 s at the median, 4.4 s at most, the title
+/// filling the processor), their state first seen 4 to 14 ms before the
+/// draw. Nine in ten were depth-tested geometry with colour targets, which
+/// the layer without those two switches never waits for. Nothing foresees
+/// such a state; the frame can only not stand still for it.
+///
+/// `variants`: a quad mask variant of such geometry may be late. Its draw
+/// runs with the base pipeline meanwhile, whole (`draw::State::quad_pipeline`):
+/// an object fading in or out is solid until the variant is made, and no
+/// draw is left out of any frame. `all`: a base pipeline may be late too,
+/// and its draws are left out until it is made (counted as dropped, or
+/// through an indirect execution as `indirect` with its warning, as
+/// without the switches): an object of a material new to this machine
+/// appears when its compile ends. What is never late: [`late_decision`].
+/// The two switches stay on, so hints, forecasts and the manifest's
+/// identity are as before. Off (unset, `0`, `off`): nothing changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Late {
+    Off,
+    Variants,
+    All,
+}
+
+fn late_mode_of(value: Option<&str>) -> Result<Late, ()> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off") => Ok(Late::Off),
+        Some("variants") => Ok(Late::Variants),
+        Some("all") => Ok(Late::All),
+        Some(_) => Err(()),
+    }
+}
+
+fn late_mode() -> Late {
+    static MODE: OnceLock<Late> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_LATE_PIPELINES").ok();
+        let mode = late_mode_of(value.as_deref()).unwrap_or_else(|()| {
+            tracing::warn!(?value, "pipelines: LARP_LATE_PIPELINES is none of off, variants and all: off");
+            Late::Off
+        });
+        if mode != Late::Off {
+            // Before any ask, so no ask is earlier than what its time counts from.
+            let _ = late_epoch();
+            tracing::info!(
+                ?mode,
+                test_delay_ms = test_delay().map_or(0, |d| d.as_millis() as u64),
+                "pipelines: draws of depth-tested geometry go without a pipeline that is being made, and are not \
+                 waited for (LARP_LATE_PIPELINES)"
+            );
+        }
+        mode
+    })
+}
+
+/// Whether a draw goes without a pipeline that is being made
+/// (`LARP_LATE_PIPELINES`), else why it waits for it:
+///
+/// - `off`: the switch is.
+/// - `bulk`: pipelines are being built in bulk (the menu hold, the render
+///   phases): the title stands on a loading screen then.
+/// - `strict`: not depth-tested geometry with a colour target and a depth
+///   format ([`Pending::is_async_geometry`]). Compute and bake work is done
+///   once and carried on (two cold runs that dropped it stayed wrong for
+///   minutes, [`waits_for_all`]); a shadow map or the shadow cache keeps a
+///   dropped caster out for as long as it is kept; the depth prepass,
+///   lighting, composition and the interface are the frame itself. A
+///   shadow caster with colour targets (the title's textured ones have
+///   two) is depth-tested geometry by its state and a caster by its
+///   name ([`casts_shadows`]), and waits as the others do.
+/// - `base`: a base pipeline with only variants allowed.
+/// - `shape`: its state (a variant's is its base's) is a pass over the
+///   screen's (`GraphicsState::late_shape`) and its name is not a particle
+///   effect's ([`draws_particles`]). A variant of such a pass, run with
+///   its base whole, lights or resolves pixels its mask turns off.
+/// - `stores`, `untranslated`: the stage before the pixel stage stores, or
+///   is not translated yet so that is not known. A store left out is lost
+///   to whatever reads it later; and a variant's base, drawn whole in the
+///   variant's place, would store for a draw whose mask enables no pixel.
+///
+/// A variant follows its base's state. Culling programs are waited for
+/// before this is asked ([`ready`]).
+///
+/// What a late variant costs: its draw runs with the base pipeline, so a
+/// draw whose mask enables no pixel is drawn solid for those frames
+/// (`draw::State::masked_out` cannot skip it before the base is made).
+/// The layer without the strict variant wait does the same for every
+/// variant.
+fn late_decision(
+    mode: Late,
+    bulk: bool,
+    variant: bool,
+    async_geometry: bool,
+    shape: impl FnOnce() -> bool,
+    stores: impl FnOnce() -> Option<bool>,
+) -> Result<(), &'static str> {
+    if mode == Late::Off {
+        return Err("off");
+    }
+    if bulk {
+        return Err("bulk");
+    }
+    if !async_geometry {
+        return Err("strict");
+    }
+    if !variant && mode != Late::All {
+        return Err("base");
+    }
+    if !shape() {
+        return Err("shape");
+    }
+    match stores() {
+        None => Err("untranslated"),
+        Some(true) => Err("stores"),
+        Some(false) => Ok(()),
+    }
+}
+
+/// Whether the title's name of a geometry stage says it draws into a
+/// shadow map (`MS_VS_CascadeShadows_drawTexture`): four such pipelines
+/// with two colour targets were late in the first runs of the switch.
+fn casts_shadows(name: &str) -> bool {
+    name.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"shadow"))
+}
+
+/// Whether the title's name of a vertex stage says it draws particles
+/// (`ptfx_VS`). Their vertices come from buffers by index, with no input
+/// layout, which is otherwise the shape of a pass over the screen
+/// (`GraphicsState::late_shape`); an effect that starts late is the
+/// mildest thing a late pipeline does. Nine waits in the first runs of
+/// the switch were for these. (The i7-8700's play of 18 and 19 December
+/// had 107 waits for depth-tested vertex-stage pipelines with one colour
+/// target; its log has no names, so how many were particles is unknown.)
+fn draws_particles(name: &str) -> bool {
+    name.as_bytes().get(..4).is_some_and(|start| start.eq_ignore_ascii_case(b"ptfx"))
+}
+
+/// Draws that went without a pipeline since [`take_late`]: of a base (left
+/// out) and of a variant (run with its base).
+static LATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Draws left out and draws run unmasked for a late pipeline since the
+/// last call (`crate::host`'s line each second).
+pub(super) fn take_late() -> [u64; 2] {
+    LATE.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
+/// What [`Pending::late_at`] counts from.
+fn late_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// `LARP_PIPELINE_TEST_DELAY_MS=N`, for a measurement: a pipeline a draw
+/// has asked for in play takes `N` ms longer to make, as a driver's
+/// compile does on a busy processor. A driver keeps what it compiled, so a
+/// second run of the same route loads in a few milliseconds what the first
+/// compiled in half a second, and shows nothing of a first run's waits.
+fn test_delay() -> Option<Duration> {
+    static DELAY: OnceLock<Option<Duration>> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let ms = std::env::var("LARP_PIPELINE_TEST_DELAY_MS").ok()?.trim().parse::<u64>().ok()?;
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "pipelines: asked-for pipelines are made this much later (LARP_PIPELINE_TEST_DELAY_MS, a measurement)");
+            Duration::from_millis(ms.min(10_000))
+        })
+    })
+}
+
+/// In [`Pending::late`]: [`made_late`] has said this pipeline.
+const LATE_SAID: u32 = 1 << 31;
+
+/// An instant as [`Pending::late_at`] keeps it: milliseconds after
+/// [`late_epoch`], plus one.
+fn late_ms(at: Instant) -> u32 {
+    at.saturating_duration_since(late_epoch()).as_millis().min(u128::from(u32::MAX - 2)) as u32 + 1
+}
+
+/// A pipeline that draws went without ([`Pending::note_late`]) is made:
+/// said once, with how long it was late and for how many draws, and
+/// counted as the first use it is (as the waited path does, [`ready`]),
+/// in the frame that first asked and for the time until it was made.
+///
+/// Said by the first draw that finds it made. A pipeline no draw asks for
+/// again (the object left the view while it compiled) is never said and
+/// has no first use in the lead and residency counts; it is in the draw
+/// history from its first ask all the same. A draw that counts itself
+/// late just as another says the pipeline adds to the second's line only.
+#[cold]
+#[inline(never)]
+fn made_late(p: &Arc<Pending>, made: bool) {
+    let draws = p.late.swap(LATE_SAID, Ordering::Relaxed);
+    if draws == 0 || draws & LATE_SAID != 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let first_frame = p.asked.load(Ordering::Relaxed);
+    let at = p.late_at.load(Ordering::Relaxed).max(1);
+    let since = late_epoch() + Duration::from_millis(u64::from(at - 1));
+    let late = match p.late_done.load(Ordering::Relaxed) {
+        // (a draw counted itself after it was made: until now)
+        0 => since.elapsed(),
+        done => Duration::from_millis(u64::from(done.saturating_sub(at))),
+    };
+    tracing::info!(
+        key = %p.key(),
+        quad = p.base.is_some(),
+        outcome = if p.base.is_some() { "unmasked" } else { "left_out" },
+        rts = p.graphics_state().map_or(0, |g| g.targets.NumRenderTargets),
+        first_frame,
+        frames = frame.saturating_sub(first_frame),
+        late_ms = late.as_millis() as u64,
+        draws,
+        make_us = p.make_us.load(Ordering::Relaxed),
+        succeeded = made,
+        tier = p.preload_tier(),
+        warmed = p.warmed.load(Ordering::Relaxed),
+        geometry = p.geometry_name(),
+        shaders = ?p.shaders,
+        "pipeline: made late"
+    );
+    if made {
+        lead::demand(p, first_frame, Some((since, late)), true);
+        lookahead::first_use(p, first_frame, Some(late));
+        companions::used(p);
+    }
 }
 
 /// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad
@@ -1254,7 +1623,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(p: &Arc<Pending>, frame: u64, late_class: &'static str) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1340,6 +1709,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             prior_draw = prior_draws().contains(p.key()),
             tier = p.preload_tier(),
             warmed = p.warmed.load(Ordering::Relaxed),
+            late_class,
+            geometry = p.geometry_name(),
             "pipeline: stall on draw/dispatch"
         );
     }
@@ -4697,6 +5068,136 @@ mod tests {
         for mode in [Off, Drawn, All, Force] {
             assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
         }
+    }
+
+    #[test]
+    fn late_pipelines_are_off_unless_asked_for_by_name() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" OFF ")] {
+            assert_eq!(late_mode_of(off), Ok(Late::Off), "{off:?}");
+        }
+        assert_eq!(late_mode_of(Some("variants")), Ok(Late::Variants));
+        assert_eq!(late_mode_of(Some(" All")), Ok(Late::All));
+        for unknown in ["1", "on", "true", "8", "base"] {
+            assert_eq!(late_mode_of(Some(unknown)), Err(()), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn only_depth_tested_geometry_that_stores_nothing_may_be_late() {
+        use Late::{All, Off, Variants};
+        // (mode, bulk, variant, async geometry, shape, stores) -> the answer.
+        let ask = |mode, bulk, variant, geometry, shape: bool, stores: Option<bool>| {
+            late_decision(mode, bulk, variant, geometry, || shape, || stores)
+        };
+        // Off: nothing, whatever it is.
+        for variant in [false, true] {
+            assert_eq!(ask(Off, false, variant, true, true, Some(false)), Err("off"));
+        }
+        // A variant of geometry in either mode; a base only in `all`.
+        assert_eq!(ask(Variants, false, true, true, true, Some(false)), Ok(()));
+        assert_eq!(ask(All, false, true, true, true, Some(false)), Ok(()));
+        assert_eq!(ask(Variants, false, false, true, true, Some(false)), Err("base"));
+        assert_eq!(ask(All, false, false, true, true, Some(false)), Ok(()));
+        // Never: in bulk, not geometry, a pass over the screen, a stage
+        // that stores or is not known not to.
+        for mode in [Variants, All] {
+            assert_eq!(ask(mode, true, true, true, true, Some(false)), Err("bulk"));
+            assert_eq!(ask(mode, false, true, false, true, Some(false)), Err("strict"));
+            assert_eq!(ask(mode, false, true, true, true, Some(true)), Err("stores"));
+            assert_eq!(ask(mode, false, true, true, true, None), Err("untranslated"));
+        }
+        // A pass over the screen is none, nor is its variant in either mode.
+        assert_eq!(ask(All, false, false, true, false, Some(false)), Err("shape"));
+        assert_eq!(ask(All, false, true, true, false, Some(false)), Err("shape"));
+        assert_eq!(ask(Variants, false, true, true, false, Some(false)), Err("shape"));
+        assert_eq!(ask(All, false, false, false, true, Some(false)), Err("strict"));
+        // A base with only variants allowed is not asked its shape, and the
+        // store is asked last.
+        let asked = std::cell::Cell::new(0);
+        let count = || {
+            asked.set(asked.get() + 1);
+            Some(false)
+        };
+        assert_eq!(late_decision(All, false, false, false, || true, count), Err("strict"));
+        assert_eq!(late_decision(Variants, false, false, true, || panic!("refused before its shape"), count), Err("base"));
+        assert_eq!(late_decision(All, false, false, true, || false, count), Err("shape"));
+        assert_eq!(asked.get(), 0);
+        assert_eq!(late_decision(Variants, false, true, true, || true, count), Ok(()));
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn a_pendings_late_class_follows_its_state_its_stages_and_its_base() {
+        use crate::pipeline::host::tests::depth_geometry;
+        let geometry = |stage: &'static str, inputs: bool| {
+            Pending::new(vec![test_shader(stage, "1111111111111111"), test_shader("pixel", "2222222222222222")],
+                Some(Arc::new(depth_geometry(inputs))))
+        };
+        // Not asked with the switch off (this process has it unset).
+        assert_eq!(geometry("mesh", false).late_class(), Err("off"));
+        // What the decision is given for each.
+        let mesh = geometry("mesh", false);
+        assert!(mesh.is_async_geometry());
+        assert!(mesh.graphics_state().unwrap().late_shape(true));
+        assert_eq!(mesh.geometry_name(), "?", "no container, no name");
+        // A caster into a shadow map is one by its name, whatever its targets.
+        for caster in ["MS_VS_CascadeShadows_drawTexture_62942e9b_Wrapped", "MSR_VS_CascadeShadows_drawskinnedTexture", "vs_shadowmap"] {
+            assert!(casts_shadows(caster), "{caster}");
+        }
+        for other in ["MS_VS_TransformD_c5fd36bb_Wrapped", "MSNC_VS_TransformSkin_AlphaPrepass", "?", "Shado"] {
+            assert!(!casts_shadows(other), "{other}");
+        }
+        // Particles by name, and nothing that only mentions them.
+        assert!(draws_particles("ptfx_VS_1a2b3c4d_Wrapped") && draws_particles("PTFX_vs"));
+        for other in ["VS_TiledLighting", "vs_ptfx", "ptf", "?", ""] {
+            assert!(!draws_particles(other), "{other}");
+        }
+        let screen = geometry("vertex", false);
+        assert!(!screen.graphics_state().unwrap().late_shape(false));
+        assert!(geometry("vertex", true).graphics_state().unwrap().late_shape(false));
+        // Compute and a pipeline without a depth-tested colour state are not geometry.
+        assert!(!Pending::new(vec![test_shader("compute", "3333333333333333")], None).is_async_geometry());
+        assert!(!Pending::new(vec![test_shader("vertex", "4444444444444444")], Some(Arc::new(GraphicsState::default())))
+            .is_async_geometry());
+        // A variant follows its base's state; its base is not made here, so
+        // what its first stage stores is not known.
+        let base = Arc::new(geometry("mesh", false));
+        let variant = Pending::quad_of(&base);
+        assert!(variant.is_async_geometry());
+        assert_eq!(variant.geometry_stores(), None);
+    }
+
+    #[test]
+    fn a_late_pipeline_is_counted_while_late_and_said_once_when_made() {
+        let p = Arc::new(Pending::new(vec![test_shader("mesh", "5555555555555555")], None));
+        let before = LATE[0].load(Ordering::Relaxed);
+        let asked = Instant::now();
+        p.note_late(asked);
+        p.note_late(Instant::now() + Duration::from_secs(9));
+        assert_eq!(p.late.load(Ordering::Relaxed), 2);
+        let at = p.late_at.load(Ordering::Relaxed);
+        assert_eq!(at, late_ms(asked), "the first ask's time, and it stays");
+        assert_ne!(at, 0);
+        assert!(LATE[0].load(Ordering::Relaxed) >= before + 2);
+        // Made (here: could not be, which is said too): said once.
+        made_late(&p, false);
+        assert_eq!(p.late.load(Ordering::Relaxed), LATE_SAID);
+        // A draw that counted itself late as that was said is not said again.
+        p.note_late(Instant::now());
+        assert_eq!(p.late.load(Ordering::Relaxed) & !LATE_SAID, 1, "what the fast path of `ready` sees");
+        made_late(&p, false);
+        assert_eq!(p.late.load(Ordering::Relaxed), LATE_SAID);
+        assert_eq!(p.late_at.load(Ordering::Relaxed), at);
+        // An instant before the epoch counts as the epoch, never as none.
+        assert_eq!(late_ms(late_epoch() - Duration::from_secs(1)), 1);
+        // A variant counts as run without its mask.
+        let variant = Pending::quad_of(&p);
+        let unmasked = LATE[1].load(Ordering::Relaxed);
+        variant.note_late(Instant::now());
+        assert!(LATE[1].load(Ordering::Relaxed) > unmasked);
+        // The names are read once and are the base's for its variant.
+        assert_eq!(p.late_names(), (false, false));
+        assert_eq!(variant.late_names(), (false, false));
     }
 
     #[test]

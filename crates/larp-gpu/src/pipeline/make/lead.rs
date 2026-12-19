@@ -236,7 +236,9 @@ fn leads(t: Option<&Timeline>, arrival: Instant) -> [Option<(u64, Outcome)>; SOU
     })
 }
 
-pub(super) fn demand(p: &Pending, frame: u64, wait: Option<(Instant, Duration)>) {
+/// `late`: no thread waited; `wait` is how long draws went without the
+/// pipeline (`LARP_LATE_PIPELINES`).
+pub(super) fn demand(p: &Pending, frame: u64, wait: Option<(Instant, Duration)>, late: bool) {
     super::route_history::used(p, wait.is_none());
     if !enabled() || p.computes() {
         return;
@@ -302,7 +304,7 @@ pub(super) fn demand(p: &Pending, frame: u64, wait: Option<(Instant, Duration)>)
     let desc = |i: usize| times[i].map_or("none", |s| s.1.label());
     let us = |i: usize| times[i].map_or(0, |s| s.0);
     tracing::info!(
-        frame, key=%p.key(), quad=p.base.is_some(), ready=wait.is_none(), title,
+        frame, key=%p.key(), quad=p.base.is_some(), ready=wait.is_none(), late, title,
         source=hint.map_or("none",|h| h.source), failed, accepted_us=accepted.map_or(0,micros),
         stream=desc(0), stream_us=us(0), bind=desc(1), bind_us=us(1),
         record=desc(2), record_us=us(2), history=desc(3), history_us=us(3),

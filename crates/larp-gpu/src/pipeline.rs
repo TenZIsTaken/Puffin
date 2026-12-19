@@ -1219,6 +1219,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// `LARP_LATE_PIPELINES`: draws left out, and draws run with the base
+/// pipeline in place of its quad mask variant, while their pipelines were
+/// being made, since the last call.
+pub(crate) fn take_late() -> [u64; 2] {
+    make::take_late()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

@@ -94,6 +94,8 @@ def read(root, offset, treatment):
     if (env["LARP_FRAME_GENERATION"] != "off" or env["LARP_PRESENT_INTERVALS"] != "1"
             or env["LARP_WAIT_PIPELINES"] != "1" or env["LARP_QUAD_VARIANT_WAIT"] != "1"):
         raise ValueError("require real frames, pipeline waits and ordered intervals")
+    if env.get("LARP_LATE_PIPELINES", "off") != "off" or "LARP_PIPELINE_TEST_DELAY_MS" in env:
+        raise ValueError("timing requires every draw and the driver's own pipeline times")
     setting = env.pop("LARP_" + treatment, None)
     expected = {"REPLAY_TABLE_DECODER": "blocks", "TEX_BLOCK_MB": "64"}.get(treatment, "1")
     if setting not in (None, expected):

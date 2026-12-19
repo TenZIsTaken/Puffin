@@ -242,6 +242,48 @@ The cumulative lines can repeat at saves and exit. Use the last snapshot per pro
 
 For direct engine ablations preserve the launcher's environment, paths, driver settings and starting cache. Set `LARP_PSO_EARLY=0` to remove early binds, `LARP_PSO_MASK_PRELOAD=0` to omit the startup selector and `LARP_PSO_STREAM_PRIME=0` to disable deferred forecasts and the independent route. Keep `LARP_PSO_COMPANIONS=0` for a baseline without live disk warming. With companions off, keep `LARP_PSO_LEAD=1` to observe base-to-mask lead. The disk paths require `LARP_PSO_ADAPTIVE=1` and automatic preload mode. Mask paths also require strict mask waits. Disable earlier sources before comparing legacy and adaptive admission. The switch `LARP_THIN_BALANCE` controls the independent list scheduler. These are runtime options, so changing them alone leaves the warm manifest identity intact.
 
+## Draws that do not wait
+
+`LARP_LATE_PIPELINES` is an opt-in switch of the Optimized engine. The strict waits stay on (`LARP_WAIT_PIPELINES=1`, `LARP_QUAD_VARIANT_WAIT=1`). With the switch, a draw that asks for a pipeline of the late class while it is being made does not wait for it:
+
+* `variants`: a quad-mask variant is drawn with its base pipeline, whole, until the variant is made.
+* `all`: also a base pipeline's draw is left out until the pipeline is made. The object is missing from the picture for that time.
+* Unset or `off`: every draw waits, as before. Any other value is refused with a warning and means off.
+
+The launcher manages the variable. Its setting **Keep playing while new objects load** sets `all` for Optimized play and it clears an inherited value otherwise, so `variants` needs a direct engine run.
+
+The decision is [`late_decision`](../crates/larp-gpu/src/pipeline/make.rs). A pipeline is of the late class only when all of these hold. Each refusal has a name, printed as `late_class` on the `pipeline: stall on draw/dispatch` line.
+
+| `late_class` | Waits because |
+| --- | --- |
+| `cull` | Culling programs are waited for before the question is asked. |
+| `bulk` | Pipelines are being built in bulk (the menu hold and the render phases). The title shows a loading screen then. |
+| `strict` | Not depth-tested geometry with a colour target. Compute and bake work is done once and carried on. A shadow map or the shadow cache keeps a dropped caster out for as long as it is kept, and a caster is also recognised by the title's name for its stage (`Shadow`), whatever its targets. The depth pass, lighting, composition and the interface are the frame itself. |
+| `base` | A base pipeline, with only variants allowed. |
+| `shape` | A pipeline, or a variant's base, whose state is a pass over the screen: the console's rectangle or quad topologies, or a vertex stage without an input layout (tiled lighting, water resolve, stars). Particle effects have that shape too and are let through by the title's name for their stage (`ptfx`): an effect that starts late is the mildest outcome. |
+| `stores`, `untranslated` | The stage before the pixel stage stores to a buffer or a texture, or its translation is not known. The asking thread translates it if nothing has. |
+
+The switch is runtime-only in the warm manifest, so it changes no cache identity. The worker that has a late pipeline gets the priority a waiting thread would give it. The pipeline enters the draw history at its first ask, left out or not, and is preloaded on later launches like any other.
+
+Known limits of what is counted and drawn:
+
+* A variant run with its base draws the pixels its mask turns off. A draw whose mask enables no pixel is drawn solid for the frames its variant is late. The engine's default profile, without the strict variant wait, does the same for every variant.
+* A late draw made through an indirect execution is counted as `indirect`, with that path's warning once per signature, and not as dropped.
+* The lead and residency counts of a late pipeline are written by the first draw that finds it made. A pipeline no draw asks for again has none.
+
+Log lines:
+
+| Log text | Interpretation |
+| --- | --- |
+| `pipelines: draws of depth-tested geometry go without a pipeline that is being made` | The mode at startup. |
+| `pipelines late: draws left out or run without their mask` | Once a second while it happens: `left_out`, `unmasked` and the number of pipelines being made. |
+| `pipeline: made late` | Once per pipeline, at the first draw that finds it made: `outcome` (`left_out` or `unmasked`), `late_ms` from the first draw that went without it to when it was made, `draws` that did, `geometry` and the shader hashes. |
+| `late=true` on `pipeline opportunity: first graphics demand` | The first demand was answered late, not waited for. |
+
+`LARP_PIPELINE_TEST_DELAY_MS=N` is for measurement only. A pipeline first asked for by a draw in play takes `N` ms longer to make. A driver keeps what it compiled, so a second run of a route loads in milliseconds what the first compiled in half a second. The delay stands in for the first run. [`scripts/translation_pairs.py`](../scripts/translation_pairs.py) refuses scored sessions with either variable.
+
+What is not established: how a missing object looks in play, since the captures so far fell on a fade or showed nothing missing; whether any left-out draw feeds something kept across frames that the guards do not name; and the depth-pass and shadow pipelines of a new object, which still wait. The measurements are in the [journal](windows-native-journal.md).
+
 ## Next experiment
 
 First verify exact draw-history replay under strict waits on a matched
