@@ -177,6 +177,7 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
     cfg.launch.subrender_workers = 6;
     cfg.launch.rain_fix = true;
     cfg.launch.adaptive_translators = true;
+    cfg.launch.late_objects = true;
 
     for choice in [Original, Optimized, Original] {
         cfg.launch.engine_build = choice;
@@ -220,6 +221,8 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
                 (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("1")));
             assert_eq!(child_env(&cmd, "LARP_THIN_ELASTIC"),
                 (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("1")));
+            assert_eq!(child_env(&cmd, "LARP_LATE_PIPELINES"),
+                (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("all")));
             assert_eq!(child_env(&cmd, "LARP_SUBRENDER_WORKERS"),
                 (choice == Original && kind == Kind::Play).then(|| OsStr::new("6")));
         }

@@ -90,6 +90,12 @@ test('individual changes clear the preset and the Settings shortcut remains limi
     else target[key] = previous
     assert.equal(s.graphicsPresets().find(s.matchesPreset).id, 'balanced')
   }
+  // The engine experiments are no part of a graphics preset.
+  for (const key of ['adaptiveTranslators', 'lateObjects']) {
+    s.config.launch[key] = true
+    assert.equal(s.graphicsPresets().find(s.matchesPreset).id, 'balanced', key)
+    delete s.config.launch[key]
+  }
   s.applyBestPreset()
   assert.deepEqual(s.writes.at(-1), {
     upscaler: 'dlss', upscaler_mode: 'quality', frame_generator: 'dlss', frame_generation: '2x', reflex: 'on',

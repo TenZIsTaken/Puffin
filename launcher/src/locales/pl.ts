@@ -36,6 +36,8 @@ export default {
   "Automatic rendering threads": "Automatyczna liczba wątków renderowania",
   "Adaptive translation threads (Experimental)": "Adaptacyjne wątki konwersji (eksperymentalne)",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "Podczas gry sprawdza mniejszą liczbę wątków konwersji i zostawia tę, która daje stabilniejsze klatki. Pomaga głównie wtedy, gdy gra już w pełni obciąża procesor.",
+  "Keep playing while new objects load (Experimental)": "Graj dalej podczas wczytywania nowych obiektów (eksperymentalne)",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "Gra toczy się dalej, gdy nowy obiekt jest przygotowywany dla karty graficznej. Obiekt pojawia się chwilę później, a obraz się nie zacina. Cienie i oświetlenie nadal czekają.",
   "Engine build": "Wersja silnika",
   "Legacy": "Legacy",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "Dla GTX 1080 wybierz Legacy. Zapisy są wspólne, a każda wersja ma własną pamięć podręczną.",

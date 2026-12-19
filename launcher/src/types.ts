@@ -51,6 +51,7 @@ export interface LaunchOptions {
   subrenderWorkers: number
   autoWorkers: boolean
   adaptiveTranslators: boolean
+  lateObjects: boolean
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean

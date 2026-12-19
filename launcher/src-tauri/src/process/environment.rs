@@ -82,6 +82,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_THIN_ELASTIC",
+    "LARP_LATE_PIPELINES",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -537,6 +538,12 @@ pub(super) fn build(
     // any other diagnostic override passes through.
     if optimized && kind == Kind::Play && launch.adaptive_translators {
         child.env("LARP_THIN_ELASTIC", "1");
+    }
+    // A world object whose pipeline is still being made is left out of the
+    // frames until it is made, where the frame would have stopped for it.
+    // Play only, and runtime-only in the warm manifest, as the switch above.
+    if optimized && kind == Kind::Play && launch.late_objects {
+        child.env("LARP_LATE_PIPELINES", "all");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).

@@ -38,6 +38,8 @@ export default {
   "Automatic rendering threads": "Nombre automatique de threads de rendu",
   "Adaptive translation threads (Experimental)": "Threads de traduction adaptatifs (expérimental)",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "Essaie moins de threads de traduction pendant que vous jouez et conserve le nombre qui donne les images les plus régulières. Surtout utile quand le jeu sature déjà votre processeur.",
+  "Keep playing while new objects load (Experimental)": "Continuer à jouer pendant le chargement des nouveaux objets (expérimental)",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "Le jeu continue pendant qu'un nouvel objet est préparé pour votre carte graphique. L'objet apparaît un instant plus tard au lieu de figer l'image. Les ombres et l'éclairage attendent toujours.",
   "Engine build": "Version du moteur",
   "Legacy": "Legacy",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "Choisissez Legacy pour la GTX 1080. Chaque version dispose de son propre cache et partage les sauvegardes.",

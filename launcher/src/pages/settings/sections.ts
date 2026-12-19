@@ -9,7 +9,7 @@ export type Section = { id: SettingsTab; label: string; keys: string[] }
 
 const optimizedFields = new Set([
   'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts', 'autoWorkers',
-  'adaptiveTranslators',
+  'adaptiveTranslators', 'lateObjects',
   'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
 ])
 

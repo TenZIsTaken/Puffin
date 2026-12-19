@@ -58,7 +58,7 @@ test('Original excludes every Optimized-only control from sections, search and r
   assert.deepEqual(keys(undefined), original)
   const optimized = keys('optimized')
   assert.deepEqual(optimized.filter(key => !original.includes(key)).sort(), [
-    'autoWorkers', 'adaptiveTranslators', 'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts',
+    'autoWorkers', 'adaptiveTranslators', 'lateObjects', 'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts',
     'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
   ].sort())
   assert.deepEqual(original.filter(key => !optimized.includes(key)), [])

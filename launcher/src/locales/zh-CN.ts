@@ -37,6 +37,8 @@ export default {
   "Automatic rendering threads": "自动选择渲染线程数",
   "Adaptive translation threads (Experimental)": "自适应转译线程（实验性）",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "游戏运行时尝试减少转译线程，并保留帧时间更稳定的线程数。在游戏已占满 CPU 时效果最明显。",
+  "Keep playing while new objects load (Experimental)": "新物体加载时继续游戏（实验性）",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "在为显卡准备新物体时让游戏继续运行。物体会稍后出现，而不是画面卡住。阴影和光照仍会等待。",
   "Engine build": "引擎版本",
   "Legacy": "兼容版",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "GTX 1080 请选兼容版。各版本共享存档，缓存相互独立。",

@@ -107,6 +107,9 @@ pub struct LaunchOptions {
     /// Optimized may try fewer translator threads against the frames while
     /// the game runs and keep the steadier count (`LARP_THIN_ELASTIC`).
     pub adaptive_translators: bool,
+    /// Optimized draws without a world object whose pipeline is still being
+    /// made, where it would stop the frame for it (`LARP_LATE_PIPELINES`).
+    pub late_objects: bool,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
@@ -152,6 +155,7 @@ impl Default for LaunchOptions {
             subrender_workers: 8,
             auto_workers: false,
             adaptive_translators: false,
+            late_objects: false,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,

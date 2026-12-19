@@ -36,6 +36,8 @@ export default {
   "Automatic rendering threads": "Otomatik işleme iş parçacığı sayısı",
   "Adaptive translation threads (Experimental)": "Uyarlanabilir dönüştürme iş parçacıkları (deneysel)",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "Oyun sırasında daha az dönüştürme iş parçacığı dener ve daha dengeli kareler veren sayıyı korur. En çok, oyun işlemcinizi zaten tamamen kullandığında yardımcı olur.",
+  "Keep playing while new objects load (Experimental)": "Yeni nesneler yüklenirken oynamaya devam et (deneysel)",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "Yeni bir nesne ekran kartınız için hazırlanırken oyun akmaya devam eder. Görüntü donmaz, nesne bir an sonra belirir. Gölgeler ve aydınlatma yine bekler.",
   "Engine build": "Motor sürümü",
   "Legacy": "Legacy",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "GTX 1080 için Legacy seçin. Kayıtlar ortaktır. Her sürümün kendi önbelleği vardır.",

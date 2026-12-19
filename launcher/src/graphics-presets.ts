@@ -61,7 +61,11 @@ function graphicsPresets() {
 // Preserve the player's output size, FPS cap and other independent choices.
 // Track them alongside the preset so changing any graphics row also clears it.
 function graphicsSnapshot(): string {
-  return JSON.stringify([...graphicsTabFields, ...postfxFields, ...upscalingTabFields, ...worldFields, ...advancedEngineFields]
+  // The engine experiments are not graphics choices. Leaving them out keeps a
+  // preset chosen before they existed, and switching one does not clear it.
+  const experiments = ['adaptiveTranslators', 'lateObjects']
+  return JSON.stringify([...graphicsTabFields, ...postfxFields, ...upscalingTabFields, ...worldFields,
+    ...advancedEngineFields.filter(key => !experiments.includes(key))]
     .map(key => key in state.config.launch ? state.config.launch[key as keyof LaunchOptions] : settingValue(key)))
 }
 

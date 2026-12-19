@@ -38,6 +38,8 @@ export default {
   "Automatic rendering threads": "렌더링 스레드 자동 설정",
   "Adaptive translation threads (Experimental)": "적응형 변환 스레드(실험적)",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "플레이 중에 변환 스레드 수를 줄여 보고 프레임이 더 고르게 나오는 수를 유지합니다. 게임이 이미 CPU를 가득 쓰고 있을 때 가장 도움이 됩니다.",
+  "Keep playing while new objects load (Experimental)": "새 오브젝트를 불러오는 동안 계속 플레이(실험적)",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "새 오브젝트를 GPU용으로 준비하는 동안 게임이 계속 진행됩니다. 화면이 멈추는 대신 오브젝트가 잠시 후에 나타납니다. 그림자와 조명은 계속 기다립니다.",
   "Engine build": "엔진 빌드",
   "Legacy": "레거시",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "GTX 1080에서는 레거시를 선택하세요. 저장 파일은 공유하지만 캐시는 빌드마다 별도로 관리합니다.",

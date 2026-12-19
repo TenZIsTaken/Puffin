@@ -268,6 +268,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'lateObjects',
+    label: 'Keep playing while new objects load (Experimental)',
+    description: 'Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.',
+    control: 'toggle',
+  },
+  {
     key: 'dlssPreset',
     label: 'DLSS model preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
@@ -552,6 +558,7 @@ export const advancedEngineFields: string[] = [
   'autoWorkers',
   'subrenderWorkers',
   'adaptiveTranslators',
+  'lateObjects',
   'mipBias',
   'streamBudget',
   'cardBudget',

@@ -36,6 +36,8 @@ export default {
   "Automatic rendering threads": "تحديد خيوط التصيير تلقائيًا",
   "Adaptive translation threads (Experimental)": "خيوط التحويل التكيفية (تجريبي)",
   "Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.": "يجرّب عددًا أقل من خيوط التحويل أثناء اللعب ويُبقي العدد الذي يعطي إطارات أكثر ثباتًا. يفيد خصوصًا عندما تستهلك اللعبة معالجك بالكامل.",
+  "Keep playing while new objects load (Experimental)": "متابعة اللعب أثناء تحميل الأجسام الجديدة (تجريبي)",
+  "Keeps the game moving while a new object is built for your GPU. The object appears a moment later instead of the picture freezing. Shadows and lighting still wait.": "يُبقي اللعبة متحركة أثناء تجهيز جسم جديد لبطاقة الرسومات. يظهر الجسم بعد لحظة بدلًا من تجمّد الصورة. الظلال والإضاءة تبقى في الانتظار.",
   "Engine build": "إصدار المحرك",
   "Legacy": "التوافق",
   "Choose Legacy for GTX 1080. Saves are shared. Each build has its own cache.": "اختر وضع التوافق لبطاقة GTX 1080. ملفات الحفظ مشتركة، ولكل إصدار ذاكرة تخزين مؤقت مستقلة.",
