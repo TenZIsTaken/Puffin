@@ -1151,6 +1151,13 @@ pub(crate) fn record_lookahead() -> bool {
     make::lookahead::enabled()
 }
 
+/// Whether pipelines are being built in bulk (the menu hold or the wait
+/// for the render phases, before gameplay): every processor is busy then
+/// for a reason that ends with it.
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
+}
+
 /// # Safety
 /// The producer must retain a live interface through this call.
 pub(crate) unsafe fn hint_binding(this: This) {

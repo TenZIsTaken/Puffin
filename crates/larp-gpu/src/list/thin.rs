@@ -94,6 +94,7 @@ pub(crate) fn on() -> bool {
 
 mod adapt;
 mod balance;
+mod elastic;
 #[cfg(all(windows, feature = "replay", not(feature = "diagnostics")))]
 mod packed;
 #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
@@ -114,6 +115,11 @@ static AUTO: OnceLock<bool> = OnceLock::new();
 /// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
 static DEFERRING: AtomicBool = AtomicBool::new(true);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
+/// The translating threads started (0: none yet).
+static TRANSLATORS: AtomicUsize = AtomicUsize::new(0);
+/// Chunks a queued or reserved list may fall behind before the title's
+/// thread takes it back although a seat is free ([`elastic`]).
+const ELASTIC_BEHIND: u64 = 3;
 
 fn deferring() -> bool {
     DEFERRING.load(Relaxed)
@@ -129,6 +135,13 @@ pub(crate) fn frame(now: std::time::Instant) {
     crate::draw::mesh_runs::frame();
     #[cfg(all(feature = "replay", not(feature = "diagnostics")))]
     plans::frame();
+    // Only once the translators exist: a frame before placement must not
+    // settle their number, nor ask whether the switch is on before
+    // `LARP_DEFER_LISTS=auto` is known (the answer is kept).
+    let translators = TRANSLATORS.load(Relaxed);
+    if translators != 0 && elastic::enabled() {
+        elastic::frame(now, translators, crate::draw::drawn(), crate::pipeline::bulk_building());
+    }
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -436,6 +449,21 @@ impl Front {
     }
 
     fn hand_over_for(&mut self, external: bool) {
+        // With fewer seats than translators ([`elastic`]) this thread does
+        // what no translator has a seat for. Never during a table rewrite
+        // on this thread, as with synchronous adapt mode. An external call
+        // settles its own prefix ([`for_external`]).
+        let seats = if external {
+            None
+        } else {
+            elastic::short(|| TRANSLATORS.load(Relaxed)).filter(|_| !REWRITING.get())
+        };
+        self.hand_over_seated(external, seats);
+    }
+
+    /// [`Self::hand_over_for`] with the seats this thread goes by (`None`:
+    /// every translator has one, the chunk is queued as ever).
+    fn hand_over_seated(&mut self, external: bool, seats: Option<usize>) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -475,6 +503,23 @@ impl Front {
             self.refs = Vec::new();
         }
         if !schedule {
+            if let Some(seats) = seats {
+                // Queued or reserved and not begun. Take it back only if
+                // no translator can reach it, or one had three chunks'
+                // time and did not come: a translator just woken for it is
+                // not late yet, and one that reserved it holds a seat.
+                let behind = recording.handed.load(Relaxed).saturating_sub(recording.translated.load(Relaxed));
+                let take = match unpack_owner(recording.owner.load(Acquire)) {
+                    None => seats == 0 || ACTIVE_WORKERS.load(Relaxed) >= seats || behind >= ELASTIC_BEHIND,
+                    Some((_, 0)) => seats == 0 || behind >= ELASTIC_BEHIND,
+                    Some(_) => false,
+                };
+                if take && recording.claim(&READY) {
+                    elastic::count(elastic::TAKEN_BACK);
+                    recording.clone().run_guarded();
+                    return;
+                }
+            }
             // A queued recording may just have crossed the backlog limit
             // without adding another entry or notifying another worker.
             if !self.closed && balance::elastic() && recording.owner.load(Relaxed) == 0 {
@@ -492,8 +537,23 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
+        if seats.is_some_and(|seats| ACTIVE_WORKERS.load(Relaxed) >= seats) {
+            elastic::count(elastic::INLINE);
+            recording.clone().run_guarded();
+            return;
+        }
         let wake = {
             let mut ready = held(&READY);
+            // Lists already waiting take the free seats first.
+            if seats.is_some_and(|seats| ACTIVE_WORKERS.load(Relaxed).saturating_add(ready.queue.len()) >= seats) {
+                drop(ready);
+                elastic::count(elastic::INLINE);
+                recording.clone().run_guarded();
+                return;
+            }
+            if seats.is_some() {
+                elastic::count(elastic::QUEUED);
+            }
             let required = recording.required.load(Acquire);
             if required {
                 ready.queue.push_front(recording.clone());
@@ -2028,8 +2088,9 @@ fn start() {
                             continue;
                         }
                         let active = ACTIVE_WORKERS.load(Acquire);
+                        // Seats ([`elastic`]) bound only work nobody waits for.
                         let capped = !ready.queue.is_empty() && !submitting
-                            && (active >= background_limit(n, stream_pressure())
+                            && (active >= background_limit(n, stream_pressure()).min(elastic::seats())
                                 || balance::storage_capped(pool, active));
                         let next = if capped {
                             None
@@ -2086,6 +2147,7 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
+    TRANSLATORS.store(n, Relaxed);
     tracing::info!(
         threads = n,
         early_priority = early_priority(),
@@ -4988,6 +5050,123 @@ mod chunk_tests {
         assert!(inner.closed && !inner.scheduled);
         assert!(inner.chunks.is_empty());
         assert_eq!(inner.finished, 0);
+    }
+
+    #[test]
+    fn with_no_seat_the_handing_thread_translates_each_chunk_at_once() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.handed.load(Acquire), 1);
+        assert_eq!(recording.translated.load(Acquire), 1, "translated here, never queued");
+        assert!(!held(&recording.inner).scheduled);
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.translated.load(Acquire), 2);
+        assert!(!recording.done());
+        front.words.push(CLOSE);
+        front.closed = true;
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.translated.load(Acquire), 3);
+        assert!(recording.done(), "the close is translated by the thread that handed it over");
+        assert!(held(&recording.inner).chunks.is_empty());
+    }
+
+    #[test]
+    fn a_queued_list_no_translator_began_is_taken_back_in_order() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // A free seat: queued for a translator. None runs in this test.
+        front.hand_over_seated(false, Some(usize::MAX));
+        assert_eq!(recording.handed.load(Acquire), 1);
+        assert_eq!(recording.translated.load(Acquire), 0);
+        assert!(held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+        // Every seat granted: the next chunk leaves the queued list alone.
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, None);
+        assert_eq!(recording.handed.load(Acquire), 2);
+        assert_eq!(recording.translated.load(Acquire), 0);
+        // Short of seats and still not begun a chunk later: both chunks
+        // are translated here, the older first, and the queue forgets it.
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.handed.load(Acquire), 3);
+        assert_eq!(recording.translated.load(Acquire), 3);
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+        let inner = held(&recording.inner);
+        assert!(!inner.scheduled && !inner.has_pending());
+        assert_eq!(inner.chunks[0][0] & 0xffff, RESET, "chunks stay in the order handed over");
+    }
+
+    #[test]
+    fn a_list_a_translator_holds_stays_with_it_whatever_the_seats() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // A translator that began it: scheduled, with an active owner.
+        held(&recording.inner).scheduled = true;
+        recording.owner.store(pack_owner(3, 1), Release);
+        front.hand_over_seated(false, Some(0));
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.handed.load(Acquire), 2);
+        assert_eq!(recording.translated.load(Acquire), 0, "its translator takes these chunks");
+        recording.owner.store(0, Release);
+        assert!(recording.run(false).is_none());
+        assert_eq!(recording.translated.load(Acquire), 2);
+    }
+
+    #[test]
+    fn with_a_seat_free_a_queued_list_is_left_until_it_is_three_chunks_behind() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        let free = Some(usize::MAX - 1);
+        front.hand_over_seated(false, free);
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, free);
+        assert_eq!(recording.handed.load(Acquire), 2);
+        assert_eq!(recording.translated.load(Acquire), 0, "a translator just woken for it is not late yet");
+        assert!(held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, free);
+        assert_eq!(recording.translated.load(Acquire), 3, "three behind: no translator came");
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &recording)));
+    }
+
+    #[test]
+    fn with_a_seat_free_a_reservation_stands_until_its_list_is_three_chunks_behind() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
+        recording.reserve(5);
+        let free = Some(usize::MAX - 1);
+        front.hand_over_seated(false, free);
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, free);
+        assert_eq!(recording.translated.load(Acquire), 0, "its translator holds a seat and may still come");
+        assert_eq!(unpack_owner(recording.owner.load(Acquire)), Some((5, 0)));
+        front.put(Plain::COMPUTE_CONSTANT as u64, &[3, 7, 2]);
+        front.hand_over_seated(false, free);
+        assert_eq!(recording.translated.load(Acquire), 3);
+        assert!(!recording.start_reserved(5, 1));
+    }
+
+    #[test]
+    fn a_reserved_list_is_taken_back_and_its_translator_stands_down() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // A translator left the queue with it and has not run since.
+        held(&recording.inner).scheduled = true;
+        recording.reserve(5);
+        front.hand_over_seated(false, Some(0));
+        assert_eq!(recording.translated.load(Acquire), 1);
+        assert!(!recording.start_reserved(5, 1), "the late translator finds its reservation gone");
     }
 }
 
