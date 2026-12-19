@@ -1,17 +1,18 @@
 import { setNotice } from '../feedback'
 import { renderMods, type ModChange, type ModList } from '../mods'
 import { saveConfig } from '../persistence'
-import { el, isBusyProcess } from '../render'
+import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { type Page, views } from '../views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
 function modsLocked(): boolean {
-  return state.modsBusy || isBusyProcess() || state.stopping || state.runtimeBusy || state.updateInstalling
+  return state.config.launch.engineBuild === 'legacy' || state.modsBusy || isBusyProcess() || state.stopping || state.runtimeBusy || state.updateInstalling
 }
 
 async function refreshMods(): Promise<void> {
+  if (state.config.launch.engineBuild === 'legacy') return
   const id = ++state.modsRequest
   const root = state.config.paths.larpExe
   const extra = state.config.paths.modsDir
@@ -73,6 +74,9 @@ async function chooseModFolder(clear: boolean): Promise<void> {
 }
 
 function renderModsPage(): string {
+  if (state.config.launch.engineBuild === 'legacy') {
+    return `<div class="empty-state">${tx('Legacy prepares shaders during play. DLSS, frame generation and native mods are disabled.')}</div>`
+  }
   return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked())
 }
 

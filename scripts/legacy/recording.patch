@@ -1,0 +1,126 @@
+diff --git a/proxy/proxy.cpp b/proxy/proxy.cpp
+index 6ab7d15..f44bd2c 100644
+--- a/proxy/proxy.cpp
++++ b/proxy/proxy.cpp
+@@ -609,11 +609,23 @@ static bool CornerFiltered(const EmuPso* e, bool indirect) {
+ static std::shared_mutex g_psoMu;
+ static std::unordered_map<ID3D12PipelineState*, EmuPso*> g_emuPso;
+ 
++// A lookup from the engine's corner query is usually repeated by the
++// command-list hook. Publish registration changes before returning the
++// object to its owner. EmuPso entries have process lifetime. Never reuse
++// a pointer match across a registration, including an address recycled by COM.
++static std::atomic<uint64_t> g_emuVersion{1};
+ static EmuPso* FindEmu(ID3D12PipelineState* pso) {
+     if (!pso) return nullptr;
++    struct Hit { ID3D12PipelineState* pso; EmuPso* emu; uint64_t version; };
++    static thread_local Hit recent[32] = {};
++    uintptr_t key = reinterpret_cast<uintptr_t>(pso);
++    Hit& hit = recent[((key >> 5) ^ (key >> 12)) & 31];
++    auto version = g_emuVersion.load(std::memory_order_acquire);
++    if (hit.pso == pso && hit.version == version) return hit.emu;
+     std::shared_lock<std::shared_mutex> lk(g_psoMu);
+     auto it = g_emuPso.find(pso);
+-    return it == g_emuPso.end() ? nullptr : it->second;
++    hit = {pso, it == g_emuPso.end() ? nullptr : it->second, version};
++    return hit.emu;
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -1713,6 +1725,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+             {
+                 std::unique_lock<std::shared_mutex> lk(g_psoMu);
+                 g_emuPso[state] = e;
++                g_emuVersion.fetch_add(1, std::memory_order_release);
+             }
+             *out = state;
+             static std::atomic<uint64_t> builds{0}, loads{0};
+@@ -1750,6 +1763,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+         if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&pso)))) {
+             std::unique_lock<std::shared_mutex> lk(g_psoMu);
+             g_emuPso[pso] = e;
++            g_emuVersion.fetch_add(1, std::memory_order_release);
+             pso->Release();
+         }
+     } else {
+@@ -1823,6 +1837,23 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineLibrary(ID3D12Device1* self, c
+ static std::shared_mutex g_sigMu;
+ // Mesh command signatures -> argument stride; 0 = layout we cannot emulate (skip).
+ static std::unordered_map<ID3D12CommandSignature*, UINT> g_meshSigs;
++static std::atomic<uint64_t> g_sigVersion{1};
++
++static bool MeshStride(ID3D12CommandSignature* sig, UINT& stride) {
++    struct Hit { ID3D12CommandSignature* sig; uint64_t version; bool mesh; UINT stride; };
++    static thread_local Hit recent[8] = {};
++    uintptr_t key = reinterpret_cast<uintptr_t>(sig);
++    Hit& hit = recent[((key >> 4) ^ (key >> 9)) & 7];
++    auto version = g_sigVersion.load(std::memory_order_acquire);
++    if (hit.sig != sig || hit.version != version) {
++        std::shared_lock<std::shared_mutex> lk(g_sigMu);
++        auto it = g_meshSigs.find(sig);
++        bool mesh = it != g_meshSigs.end();
++        hit = {sig, version, mesh, mesh ? it->second : 0u};
++    }
++    stride = hit.stride;
++    return hit.mesh; // A zero-stride mesh entry is distinct from a DRAW.
++}
+ 
+ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
+                                                            ID3D12RootSignature* rs, REFIID riid, void** out) {
+@@ -1843,16 +1874,19 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, c
+         LOG_N(5, "mesh command signature rejected (%08x); DISPATCH stand-in -> %08x", hr, hr2);
+         hr = hr2;
+     }
+-    if (mesh) {
+-        LOG_N(50, "mesh command signature: %u args, stride %u -> %08x", desc->NumArgumentDescs, desc->ByteStride, hr);
+-        if (SUCCEEDED(hr) && out && *out) {
+-            ID3D12CommandSignature* sig = nullptr;
+-            if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&sig)))) {
+-                bool simple = desc->NumArgumentDescs == 1;
++    if (mesh) LOG_N(50, "mesh command signature: %u args, stride %u -> %08x", desc->NumArgumentDescs, desc->ByteStride, hr);
++    if (SUCCEEDED(hr) && out && *out) {
++        ID3D12CommandSignature* sig = nullptr;
++        if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(IID_PPV_ARGS(&sig)))) {
++            {
+                 std::unique_lock<std::shared_mutex> lk(g_sigMu);
+-                g_meshSigs[sig] = simple ? desc->ByteStride : 0;
+-                sig->Release();
++                // Purge an old mesh mapping if a driver recycles its address
++                // for a native signature. Invalidate both hits and misses.
++                if (mesh) g_meshSigs[sig] = desc->NumArgumentDescs == 1 ? desc->ByteStride : 0;
++                if (mesh || g_meshSigs.erase(sig))
++                    g_sigVersion.fetch_add(1, std::memory_order_release);
+             }
++            sig->Release();
+         }
+     }
+     return hr;
+@@ -2023,7 +2057,9 @@ static void STDMETHODCALLTYPE Hk_ClClearState(List* self, ID3D12PipelineState* p
+ static void STDMETHODCALLTYPE Hk_ClSetPipelineState(List* self, ID3D12PipelineState* pso) {
+     ClState* s = Cl(self);
+     s->pso = pso;
+-    s->cornerBound = nullptr;
++    // The native call below binds the actual PSO. CornerBind compares
++    // exact pointers, so a dummy PSO still causes the late corner bind.
++    s->cornerBound = pso;
+     s->emuKnown = false;
+     if (s->cornerTopo && s->topo != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
+         // The game's topology again before anything of another pipeline draws.
+@@ -3214,16 +3250,8 @@ static void EmulateIndirect(List* self, ClState* s, EmuPso* e, UINT argStride, U
+ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSignature* sig, UINT maxCount,
+                                                    ID3D12Resource* args, UINT64 argsOff, ID3D12Resource* count,
+                                                    UINT64 countOff) {
+-    bool mesh = false;
+     UINT stride = 0;
+-    {
+-        std::shared_lock<std::shared_mutex> lk(g_sigMu);
+-        auto it = g_meshSigs.find(sig);
+-        if (it != g_meshSigs.end()) {
+-            mesh = true;
+-            stride = it->second;
+-        }
+-    }
++    bool mesh = MeshStride(sig, stride);
+     FlushIfPending(self, mesh ? kFlushMeshIndirect : 59);
+     if (!mesh) {
+         auto orig = ORIG(t_clExecuteIndirect, self, decltype(&Hk_ClExecuteIndirect));

@@ -176,6 +176,7 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
     cfg.launch.auto_workers = true;
     cfg.launch.subrender_workers = 6;
     cfg.launch.rain_fix = true;
+    cfg.launch.adaptive_translators = true;
 
     for choice in [Original, Optimized, Original] {
         cfg.launch.engine_build = choice;
@@ -186,6 +187,7 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
         let (exe, cache) = match choice {
             Original => (&original, root.join("cache")),
             Optimized => (&optimized, root.join("cache").join("optimized")),
+            config::EngineBuild::Legacy => unreachable!("Legacy uses its own runtime contract"),
         };
         for (kind, mode, translate) in [
             (Kind::Play, "full", false),
@@ -215,6 +217,8 @@ fn engine_switch_persists_and_routes_each_action_without_changing_saved_paths() 
             assert_eq!(child_env(&cmd, "LARP_THIN_DIRECT"), enabled.then(|| OsStr::new("1")));
             assert_eq!(child_env(&cmd, "LARP_STAGING_COPY_FENCE"), None);
             assert_eq!(child_env(&cmd, "LARP_RAIN_FIX"),
+                (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("1")));
+            assert_eq!(child_env(&cmd, "LARP_THIN_ELASTIC"),
                 (choice == Optimized && kind == Kind::Play).then(|| OsStr::new("1")));
             assert_eq!(child_env(&cmd, "LARP_SUBRENDER_WORKERS"),
                 (choice == Original && kind == Kind::Play).then(|| OsStr::new("6")));

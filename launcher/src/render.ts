@@ -107,6 +107,9 @@ function isIntelGpu(): boolean {
 }
 
 function selectedRuntimes() {
+  // Legacy loads its private runtime directory. Recommendations and installer
+  // buttons in System operate on the shared, non-Legacy directory.
+  if (state.config.launch.engineBuild === 'legacy') return { recommended: [], optional: [], pending: [], verified: 0 }
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),

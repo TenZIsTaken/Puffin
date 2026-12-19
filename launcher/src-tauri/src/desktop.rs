@@ -125,6 +125,17 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 }
 
 #[tauri::command]
+fn legacy_available(path: PathBuf) -> bool {
+    #[cfg(windows)]
+    return platform::legacy_core(&path).is_ok();
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[tauri::command]
 fn optimized_available(path: PathBuf) -> bool {
     #[cfg(windows)]
     return platform::optimized_core(&path).is_ok();
@@ -697,6 +708,7 @@ fn main() {
             hardware_info,
             check_path,
             optimized_available,
+            legacy_available,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,

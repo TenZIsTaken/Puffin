@@ -34,6 +34,7 @@ export function showFirstRun(): boolean {
 }
 
 export function firstRunReady(): boolean {
+  if (state.config.launch?.engineBuild === 'legacy' && !state.boot?.platform?.legacyAvailable) return false
   return state.ready && !state.boot?.platform?.importPath && !requiredSetupFailure()
 }
 
@@ -42,6 +43,9 @@ export function firstRunSubtitle(): string {
 }
 
 export function firstRunPlayHint(): string {
+  if (state.config.launch?.engineBuild === 'legacy' && !state.boot?.platform?.legacyAvailable) {
+    return t('Run Puffin Setup to restore the Legacy folder.')
+  }
   if (requiredSetupFailure()) return t('Check the runner in System before playing.')
   return t('Finish setup to play')
 }
@@ -184,6 +188,13 @@ function shaderStep(): string {
   const issue = pathIssue('cacheDir')
   const needsCache = !!issue && state.pathStates.gameDir.state === 'ok' &&
     state.pathStates.larpExe.state === 'ok' && state.pathStates.dataDir.state === 'ok'
+  if (state.config.launch?.engineBuild === 'legacy') {
+    const action = current ? `<button type="button" class="btn sm primary" id="setup-finish" data-onboard="finish"${setupBlocked('finish') ? ' disabled' : ''}>
+      ${tx('Finish setup')}
+    </button>` : ''
+    return step(4, current || needsCache ? 'now' : 'later', t('Legacy'), issue ||
+      `<small>${tx('Legacy prepares shaders during play. DLSS, frame generation and native mods are disabled.')}</small>`, action)
+  }
   const process = state.process?.kind === 'shaders' ? state.process : undefined
   const prepared = shadersReady()
   let detail = `<small>${tx('Recommended to reduce stutter in new areas.')}</small>`
@@ -284,9 +295,10 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
   }
   if (!state.ready) return
   const destination = state.config.paths.dataDir
+  const nextStep = state.config.launch?.engineBuild === 'legacy' ? 'setup-finish' : 'setup-prepare'
   if (action === 'skip') {
     saves = { destination, result: null }
-    redrawSetup('setup-prepare')
+    redrawSetup(nextStep)
   } else if (action === 'retry') {
     importError = undefined
     await refreshSaveSources()
@@ -306,7 +318,7 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
       const message = state.setupResults[key] === state.notice?.text ? takeStepError(before) : undefined
       if (message) importError = { destination, message }
     }
-    redrawSetup(result ? 'setup-prepare' : 'setup-import')
+    redrawSetup(result ? nextStep : 'setup-import')
   } else if (saves?.destination === destination) {
     if (action === 'finish') await finishSetup()
     if (action === 'prepare') {

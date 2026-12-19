@@ -17,12 +17,19 @@ use anyhow::Result;
 use std::{ffi::OsStr, path::Path};
 pub(crate) struct LaunchContext;
 impl LaunchContext {
-    pub(crate) fn new(config: &mut Config, _: Kind) -> Result<Self> {
-        // Only the runner's private copy is resolved. Play and every fallback
-        // shader pass use the same executable, runtime directory and cache.
+    pub(crate) fn new(config: &mut Config, kind: Kind) -> Result<Self> {
+        use crate::config::EngineBuild;
+        anyhow::ensure!(
+            config.launch.engine_build != EngineBuild::Legacy || kind == Kind::Play,
+            "Legacy prepares its own shaders during Play and has no separate NVIDIA profile."
+        );
+        // Only the runner's private copy is resolved. Legacy has no separate
+        // preparation mode. The regular engines share the preparation contract.
         config.paths.larp_exe = super::selected_core(config)?;
-        if config.launch.engine_build == crate::config::EngineBuild::Optimized {
-            config.paths.cache_dir.push("optimized");
+        match config.launch.engine_build {
+            EngineBuild::Original => {}
+            EngineBuild::Optimized => config.paths.cache_dir.push("optimized"),
+            EngineBuild::Legacy => config.paths.cache_dir.push("legacy"),
         }
         Ok(Self)
     }
@@ -30,7 +37,12 @@ impl LaunchContext {
         let mut cmd = command(&c.paths.larp_exe);
         cmd.current_dir(root);
         for (key, _) in std::env::vars_os() {
-            if crate::process::is_managed_larp_env(&key.to_string_lossy().to_ascii_uppercase()) {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            // Legacy has its own option set. No inherited plugin, shader, cache
+            // or draw-skipping flags from either of the regular engines.
+            if crate::process::is_managed_larp_env(&name)
+                || (c.launch.engine_build == crate::config::EngineBuild::Legacy && name.starts_with("LARP_"))
+            {
                 cmd.env_remove(key);
             }
         }

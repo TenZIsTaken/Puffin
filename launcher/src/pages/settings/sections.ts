@@ -9,11 +9,24 @@ export type Section = { id: SettingsTab; label: string; keys: string[] }
 
 const optimizedFields = new Set([
   'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts', 'autoWorkers',
+  'adaptiveTranslators',
   'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
 ])
 
+// Legacy uses its own graphics profile and settings file. This allowlist also
+// keeps ordinary settings out of search, reset and keyboard navigation.
+const legacySections: Partial<Record<SettingsTab, string[]>> = {
+  graphics: ['perfOverlay'],
+  game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut'],
+  folders: ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'importSaves'],
+}
+
 export function settingsSections(definitions: Iterable<Definition>, overrides: readonly string[] = [],
   engine: LaunchOptions['engineBuild'] = 'original'): Section[] {
+  if (engine === 'legacy') return settingsTabs.flatMap(tab => {
+    const keys = legacySections[tab.id]
+    return keys ? [{ ...tab, keys }] : []
+  })
   const sections: Record<SettingsTab, string[]> = {
     graphics: graphicsTabFields,
     upscaling: upscalingTabFields,

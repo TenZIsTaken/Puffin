@@ -81,6 +81,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_THIN_ELASTIC",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -231,6 +232,10 @@ pub(super) fn build(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    #[cfg(windows)]
+    if config.launch.engine_build == config::EngineBuild::Legacy {
+        return crate::platform::legacy_command(child, config, root, kind);
+    }
     #[cfg(windows)]
     if config.launch.engine_build == config::EngineBuild::Optimized {
         for &key in OPTIMIZED_ONLY_ENV {
@@ -524,6 +529,14 @@ pub(super) fn build(
     }
     if optimized && kind == Kind::Play && launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");
+    }
+    // The engine tries other translator counts against the frames and keeps
+    // the steadier one. Play only: the warm manifest ignores this switch, so
+    // shader preparation needs no matching value. `LARP_THIN_ELASTIC_SEATS`
+    // is not managed: set by hand it holds one count for a measurement, as
+    // any other diagnostic override passes through.
+    if optimized && kind == Kind::Play && launch.adaptive_translators {
+        child.env("LARP_THIN_ELASTIC", "1");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).

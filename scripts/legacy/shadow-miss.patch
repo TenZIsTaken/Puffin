@@ -1,0 +1,213 @@
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index a18e7ed..d7a6b89 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -1,11 +1,61 @@
+ //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+-//! `src/texheap.rs`. Only a Windows target has D3D12.
++//! `src/texheap.rs`, and the no-query shadow variants for Legacy.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++// These five compute programs have an interface, but no working translation
++// when the normal inline-query replacement cannot be used. Specialize only the
++// walk. No change to the shipped replacement folder or the excluded GI passes.
++fn compile_shadow_misses() {
++    println!("cargo:rerun-if-env-changed=DXC");
++    let compiler = std::env::var_os("DXC").unwrap_or_else(|| "dxc".into());
++    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
++    let sources = Path::new("../../shaders/replace");
++    for include in ["trace_shadow_rays.hlsli", "view_heap_layout.hlsli"] {
++        println!("cargo:rerun-if-changed={}", sources.join(include).display());
++    }
++    let mut table = String::from("&[\n");
++    for key in ["002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "96ccb14ef981fd85", "dbdbf36298727135"] {
++        let source = sources.join(format!("{key}.compute.hlsl"));
++        println!("cargo:rerun-if-changed={}", source.display());
++        table.push_str(&format!("    (\"{key}\", "));
++        for size in [1_000_000, 2_097_152] {
++            let name = format!("shadow-{key}-{size}.dxil");
++            let listing = out.join(format!("{name}.ll"));
++            let result = Command::new(&compiler)
++                .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
++                .arg("-DPUFFIN_LEGACY_SHADOW_MISS=1")
++                .arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"))
++                .arg(&source)
++                .arg("-Fo").arg(out.join(&name))
++                .arg("-Fc").arg(&listing)
++                .output()
++                .expect("run dxc for Legacy shadow variants (set DXC)");
++            assert!(result.status.success(), "dxc {name}: {}", String::from_utf8_lossy(&result.stderr));
++            // DXC must eliminate the fixed and heap acceleration structure
++            // accesses. A missing .views file alone would not make them safe.
++            let ir = std::fs::read_to_string(&listing).expect("DXIL listing").to_ascii_lowercase();
++            for forbidden in ["raytracing", "rayquery", "traceray", "accelerationstructure", "t248"] {
++                assert!(!ir.contains(forbidden), "{name} still requires {forbidden}");
++            }
++            for store in ["dx.op.texturestore", "dx.op.rawbufferstore", "dx.op.atomicbinop"] {
++                assert!(ir.contains(store), "{name} lost {store}");
++            }
++            table.push_str(&format!("include_bytes!(\"{name}\"), "));
++        }
++        table.push_str("),\n");
++    }
++    table.push_str("]\n");
++    std::fs::write(out.join("legacy_shadows.rs"), table).expect("write embedded shader table");
++}
+ 
+ fn main() {
+     println!("cargo:rerun-if-changed=d3d12ma");
+     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+         return;
+     }
++    compile_shadow_misses();
+     cc::Build::new()
+         .cpp(true)
+         .std("c++17")
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 516f46f..ee758ad 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -215,6 +215,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
+         hash.update(bytes);
+     };
+     part(dir.as_os_str().as_encoded_bytes());
++    // The warm manifest must also distinguish the embedded no-query code
++    // (and its opt-out). Per-PSO driver blobs already key the final DXIL.
++    for &(key, regular, wide) in legacy_shadow_misses() {
++        part(b"legacy-shadow-miss");
++        part(key.as_bytes());
++        part(regular);
++        part(wide);
++    }
+     for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+         let Ok(entries) = std::fs::read_dir(&at) else {
+@@ -456,6 +464,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+         }
+     }
+     attach_variants(dir, &mut files, &mut refused);
++    for &(hash, regular, wide) in legacy_shadow_misses() {
++        let Some(base) = files.get_mut(&(hash.to_owned(), "compute")) else { continue };
++        // Honor missing/disabled replacements, malformed declarations, and
++        // other layouts. This only replaces the known fixed+heap walk.
++        let Some(interface) = base.interface.as_ref() else { continue };
++        if !base.heap || base.views != [View { k: 0, slot: 1, dword: 24, positions: false }] {
++            continue;
++        }
++        match legacy_shadow_pair(hash, interface, regular, wide) {
++            Ok(pair) => {
++                *base = pair;
++                tracing::info!(hash, "Legacy shadow: no-query variant installed, light and mask writes retained");
++            }
++            Err(why) => {
++                refused += 1;
++                tracing::warn!(hash, %why, "Legacy shadow: no-query variant refused");
++            }
++        }
++    }
+     REFUSED.fetch_add(refused, Relaxed);
+     tracing::info!(
+         folder = %dir.display(),
+@@ -471,6 +498,56 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+     Ok(files)
+ }
+ 
++type LegacyShadow = (&'static str, &'static [u8], &'static [u8]);
++
++#[cfg(windows)]
++const LEGACY_SHADOWS: &[LegacyShadow] = include!(concat!(env!("OUT_DIR"), "/legacy_shadows.rs"));
++#[cfg(not(windows))]
++const LEGACY_SHADOWS: &[LegacyShadow] = &[];
++
++fn legacy_shadow_misses() -> &'static [LegacyShadow] {
++    if larp_shader::emit::sites::missed()
++        && !std::env::var("LARP_LEGACY_SHADOW_MISS").is_ok_and(|v| off_value(&v))
++    {
++        LEGACY_SHADOWS
++    } else {
++        &[]
++    }
++}
++
++// Validate the embedded pair as independent compute replacements. Only the
++// interface is shared with the RT version. In particular a normal variant
++// cannot accidentally inherit the embedded shaders' empty structure views.
++fn legacy_shadow_pair(hash: &str, interface: &Interface, regular: &[u8], wide: &[u8]) -> Result<File, String> {
++    let path = Path::new("embedded-shadow-miss").join(format!("{hash}.compute.dxil"));
++    let decode = |bytes: &[u8]| -> Result<File, String> {
++        let (_, mut file) = load_code(&path, Some(bytes))?;
++        if file.digest_set || file.bindings.iter().any(|b| b.structure) {
++            return Err("invalid DXIL digest or acceleration structure binding".to_owned());
++        }
++        file.interface = Some(interface.clone());
++        Ok(file)
++    };
++    let mut file = decode(regular)?;
++    file.wide = Some(Box::new(decode(wide)?));
++    Ok(file)
++}
++
++#[test]
++#[cfg(windows)]
++fn legacy_shadow_variants_are_independent_of_structure_views() {
++    assert_eq!(LEGACY_SHADOWS.len(), 5);
++    for &(hash, regular, wide) in LEGACY_SHADOWS {
++        assert!(!["f22a76fcb967ee59", "b58eb3ca6ee46427", "f607780aa8e502d0"].contains(&hash));
++        let pair = legacy_shadow_pair(hash, &Interface::default(), regular, wide).unwrap();
++        for file in [&pair, pair.wide.as_deref().unwrap()] {
++            assert!(!file.heap && file.views.is_empty() && file.interface.is_some());
++            assert!(!file.bindings.iter().any(|b| b.structure));
++        }
++        assert!(legacy_shadow_pair(hash, &Interface::default(), regular, b"bad").is_err());
++    }
++}
++
+ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+     if !path.is_file() {
+         return None;
+@@ -701,13 +778,20 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
+ /// A file of the folder: its key (hash, stage) and contents, or why it is
+ /// refused.
+ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
++    load_code(path, None)
++}
++
++fn load_code(path: &Path, embedded: Option<&[u8]>) -> Result<((String, &'static str), File), String> {
+     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+     let Some((hash, stage, kind)) = key(name, ".dxil") else {
+         return Err(
+             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+         );
+     };
+-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
++    let mut bytes = match embedded {
++        Some(code) => code.to_vec(),
++        None => std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?,
++    };
+     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
+     if c.size != bytes.len() {
+         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
+diff --git a/shaders/replace/trace_shadow_rays.hlsli b/shaders/replace/trace_shadow_rays.hlsli
+index 66af53d..d85f9ee 100644
+--- a/shaders/replace/trace_shadow_rays.hlsli
++++ b/shaders/replace/trace_shadow_rays.hlsli
+@@ -615,6 +615,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
+                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
+ {
+     ShadowRaysHit h = shadow_rays_miss(tmax);
++#if !defined(PUFFIN_LEGACY_SHADOW_MISS)
+     float t0 = max(tmin, 0.0f);
+     if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
+     {
+@@ -662,6 +663,9 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
+         h.primitive = q.CommittedPrimitiveIndex();
+         h.kind = q.CommittedTriangleFrontFace() ? 254u : 255u;
+     }
++#endif
++    // Legacy's no-query build takes the same path as a missing structure.
++    // Callers still execute their light classification, mask and counter writes.
+     return h;
+ }
+ 

@@ -157,10 +157,10 @@ function renderFactsBarInner(): string {
     </button>`
   return [
     fact('game', gameProblem ? 'warn' : 'ok', t('Game folder'), `data-jump-settings="game" data-focus-path="gameDir" title="${esc(state.config.paths.gameDir)}"`),
-    fact('runtimes', !checked ? 'hollow' : pending.length ? 'warn' : 'ok',
+    state.config.launch.engineBuild === 'legacy' ? '' : fact('runtimes', !checked ? 'hollow' : pending.length ? 'warn' : 'ok',
       !checked ? t('Runtimes') : pending.length ? t('Runtimes · {0} pending', pending.length) : t('Runtimes verified'),
       'data-tab="Runtimes"'),
-    fact('shaders', preparing ? 'live' : ready ? 'ok' : 'hollow',
+    state.config.launch.engineBuild === 'legacy' ? '' : fact('shaders', preparing ? 'live' : ready ? 'ok' : 'hollow',
       preparing ? t('Shaders · Preparing') : ready ? t('Shaders ready') : t('Shaders · Not checked'),
       preparing || ready ? 'data-tab="Logs"' : 'popovertarget="launch-menu"'),
     fact('pc', problems ? 'warn' : state.setupChecks.length ? 'ok' : 'hollow',
@@ -207,6 +207,14 @@ function generatorSelect(disabled: boolean): string {
 }
 
 function renderQuickGraphicsInner(): string {
+  if (state.config.launch.engineBuild === 'legacy') {
+    return `<div class="quick-item">
+      <div class="quick-copy">
+        <span class="quick-label">${tx('Series S · 1920×1080 · FSR 3.1 Performance. Press F10 in game for more settings.')}</span>
+        <small class="quick-hint">${tx('Legacy prepares shaders during play. DLSS, frame generation and native mods are disabled.')}</small>
+      </div>
+    </div>`
+  }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const gen = settingValue('frame_generator')

@@ -1,0 +1,699 @@
+diff --git a/conv/src/ir.rs b/conv/src/ir.rs
+index d6b066f..3da9dd7 100644
+--- a/conv/src/ir.rs
++++ b/conv/src/ir.rs
+@@ -1651,7 +1651,12 @@ pub fn lower_native16(ll: &str) -> R<String> {
+                 .into_owned();
+             // Resource struct type bodies: <N x half> / half -> float (the type names keep "half").
+             if let Some(c) = re!(r#"^(%"?class\.[^=]+ = type )(.*)$"#).captures(&l) {
+-                l = format!("{}{}", &c[1], re!(r"\bhalf\b").replace_all(&c[2], "float"));
++                // A resource body may reference a quoted nested type such as
++                // Texture2D<vector<half, 4> >::mips_type. Preserve that name.
++                let body = re!(r#""[^"]*"|\bhalf\b"#).replace_all(&c[2], |token: &regex::Captures| {
++                    if &token[0] == "half" { "float".to_owned() } else { token[0].to_owned() }
++                });
++                l = format!("{}{}", &c[1], body);
+             }
+             l
+         };
+diff --git a/conv/src/main.rs b/conv/src/main.rs
+index 904d8b1..26c3fe2 100644
+--- a/conv/src/main.rs
++++ b/conv/src/main.rs
+@@ -16,6 +16,7 @@
+ mod dxc;
+ mod ir;
+ mod pak;
++mod worker;
+ 
+ use dxc::Dxc;
+ use ir::ConvertError;
+@@ -72,7 +73,14 @@ fn vs_mode_why(e: &ConvertError) -> String {
+ // convert: the dumped pairs (convert.py main)
+ // ------------------------------------------------------------------------------------------------
+ 
+-fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir::R<String> {
++// The optional corner shader uses the same lowered IR. Pass it directly
++// between the two stages, then release it before receiving the next pair.
++struct PairIr {
++    mesh: String,
++    pixel: Option<String>,
++}
++
++fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str, ir_out: &mut Option<PairIr>) -> ir::R<String> {
+     let pair = format!("{ms}_{ps}");
+     let vs_out = cache.join(format!("{pair}.vs10.dxil"));
+     if vs_out.exists() && cache.join(format!("{pair}.cs10.dxil")).exists() && cache.join(format!("{pair}.meta10")).exists() {
+@@ -145,6 +153,9 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+     }
+     write(&cache.join(format!("{pair}.meta10")), meta.file())?;
+     fs::rename(&tmp, &vs_out).map_err(err)?; // last: its presence marks the pair as converted
++    if vs_mode {
++        *ir_out = Some(PairIr { mesh: ms_ll, pixel: ps_ll });
++    }
+     Ok(if vs_mode {
+         format!("  {pair}: VS mode (mesh shader as vertex shader, index-only CS), maxGroups {}{}", meta.max_groups,
+                 if taken { " [per-thread wave reads taken as uniform]" } else { "" })
+@@ -156,6 +167,10 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+ fn convert_main(dump: &Path, cache: &Path, one: Option<(&str, &str)>) -> Result<(), String> {
+     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+     let dxc = Dxc::load(&exe_dir())?;
++    convert_with(&dxc, dump, cache, one)
++}
++
++fn convert_with(dxc: &Dxc, dump: &Path, cache: &Path, one: Option<(&str, &str)>) -> Result<(), String> {
+     // One demand from a pipeline worker must never rescan the whole cache.
+     let mut pairs: Vec<String> = if let Some((ms, ps)) = one {
+         let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+@@ -179,14 +194,15 @@ fn convert_main(dump: &Path, cache: &Path, one: Option<(&str, &str)>) -> Result<
+             fail += 1;
+             continue;
+         }
+-        match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
++        let mut source = None;
++        match guarded(|| convert_pair(dxc, dump, cache, parts[0], parts[1], &mut source)) {
+             Ok(line) => {
+                 if !line.is_empty() {
+                     println!("{line}");
+                 }
+                 ok += 1;
+                 if corner {
+-                    match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
++                    match guarded(|| corner_pair(dxc, dump, cache, cache, parts[0], parts[1], source.as_ref())) {
+                         Ok(line) if line.is_empty() => {}
+                         Ok(line) => println!("{line}"),
+                         Err(e) => println!("FAIL corner {pair}: {e}"),
+@@ -214,7 +230,7 @@ const CORNER_REV: u32 = 3;
+ 
+ /// <pair>.cv11.dxil and <pair>.meta11 (in `out`) for a pair that `cache` holds a VS mode conversion of, or
+ /// <pair>.cv11.no with the reason. Empty when there was nothing to do.
+-fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &str) -> ir::R<String> {
++fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &str, source: Option<&PairIr>) -> ir::R<String> {
+     let pair = format!("{ms}_{ps}");
+     let cv = out.join(format!("{pair}.cv11.dxil"));
+     let no = out.join(format!("{pair}.cv11.no"));
+@@ -236,13 +252,19 @@ fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &
+     if meta.split_whitespace().nth(2) != Some("0") {
+         return refuse("not a VS mode pair".into());
+     }
+-    let ms_ll = ir::lower_native16(&disassemble(dxc, &read(&dump.join(format!("{ms}.ms.dxil")))?)?)?;
+-    let ms_ll = if env_set("MESHEMU_EXACT") { ir::unfuse_mad(&ms_ll) } else { ms_ll };
+-    if let Some(why) = ir::corner_blocker(&ms_ll)? {
++    let own;
++    let ms_ll = if let Some(src) = source {
++        &src.mesh
++    } else {
++        let ll = ir::lower_native16(&disassemble(dxc, &read(&dump.join(format!("{ms}.ms.dxil")))?)?)?;
++        own = if env_set("MESHEMU_EXACT") { ir::unfuse_mad(&ll) } else { ll };
++        &own
++    };
++    if let Some(why) = ir::corner_blocker(ms_ll)? {
+         return refuse(why);
+     }
+     let attempt = || -> ir::R<(Vec<u8>, ir::CornerMeta)> {
+-        let (ll, meta) = ir::convert_ms_to_corner_vs(&ms_ll)?;
++        let (ll, meta) = ir::convert_ms_to_corner_vs(ms_ll)?;
+         if env_set("MESHEMU_CORNER_LL") {
+             write(&out.join(format!("{pair}.cv11.ll")), &ll)?;
+         }
+@@ -255,8 +277,14 @@ fn corner_pair(dxc: &Dxc, dump: &Path, cache: &Path, out: &Path, ms: &str, ps: &
+             }
+         };
+         if ps != "none" {
+-            let ps_ll = ir::remove_barycentrics(&disassemble(dxc, &read(&dump.join(format!("{ps}.ps.dxil")))?)?)?;
+-            let problems = ir::check_linkage(&disassemble(dxc, &vs)?, &ps_ll);
++            let own;
++            let ps_ll = if let Some(pixel) = source.and_then(|s| s.pixel.as_ref()) {
++                pixel
++            } else {
++                own = ir::remove_barycentrics(&disassemble(dxc, &read(&dump.join(format!("{ps}.ps.dxil")))?)?)?;
++                &own
++            };
++            let problems = ir::check_linkage(&disassemble(dxc, &vs)?, ps_ll);
+             if !problems.is_empty() {
+                 return Err(ConvertError(format!("VS/PS linkage mismatch: {}", problems.join("; "))));
+             }
+@@ -306,7 +334,7 @@ fn corner_main(dump: &Path, cache: &Path, out: &Path, jobs: usize, limit: usize)
+                     let i = next.fetch_add(1, Ordering::Relaxed);
+                     let Some(pair) = pairs.get(i) else { return };
+                     let (ms, ps) = pair.split_once('_').unwrap();
+-                    match guarded(|| corner_pair(&dxc, dump, cache, out, ms, ps)) {
++                    match guarded(|| corner_pair(&dxc, dump, cache, out, ms, ps, None)) {
+                         Ok(line) if line.is_empty() => {}
+                         Ok(line) => {
+                             if line.contains(": corner VS") { &made } else { &refused }.fetch_add(1, Ordering::Relaxed);
+@@ -358,10 +386,11 @@ fn all_main(dump: &Path, out: &Path, jobs: usize, limit: usize) -> Result<(), St
+                     let i = next.fetch_add(1, Ordering::Relaxed);
+                     let Some(pair) = pairs.get(i) else { return };
+                     let (ms, ps) = pair.split_once('_').unwrap();
+-                    match guarded(|| convert_pair(&dxc, dump, out, ms, ps)) {
++                    let mut source = None;
++                    match guarded(|| convert_pair(&dxc, dump, out, ms, ps, &mut source)) {
+                         Ok(_) => {
+                             made.fetch_add(1, Ordering::Relaxed);
+-                            match guarded(|| corner_pair(&dxc, dump, out, out, ms, ps)) {
++                            match guarded(|| corner_pair(&dxc, dump, out, out, ms, ps, source.as_ref())) {
+                                 Ok(line) if line.contains(": corner VS") => {
+                                     corners.fetch_add(1, Ordering::Relaxed);
+                                 }
+@@ -624,6 +653,8 @@ fn main() {
+                  precache <game dir> <out dir> [--lower16] [--jobs N] | corner <dump> <cache> [--out <dir>] [--jobs N] [--limit N] | \
+                  all <dump> <new cache> [--jobs N] [--limit N]";
+     let r = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
++        ["--puffin-worker", ok, failed] => worker::serve(Some((ok, failed))),
++        ["--puffin-batch"] => worker::serve(None),
+         ["--opt", src, dst] => {
+             let name = Path::new(src).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+             let r = Dxc::load(&exe_dir()).map_err(ConvertError)
+diff --git a/conv/src/worker.rs b/conv/src/worker.rs
+new file mode 100644
+index 0000000..dd2fbde
+--- /dev/null
++++ b/conv/src/worker.rs
+@@ -0,0 +1,161 @@
++//! Private, process-isolated demand conversion. One DXC instance and one request
++//! at a time per process. All names come from shader digests, never caller paths.
++//! --puffin-batch accepts the same line format on stdin for offline comparisons.
++use super::*;
++use std::collections::HashMap;
++use std::io::{self, BufRead, Write};
++use std::sync::mpsc;
++use std::time::Duration;
++
++#[link(name = "kernel32")]
++extern "system" {
++    fn SetEvent(handle: *mut std::ffi::c_void) -> i32;
++}
++
++fn digest(s: &str) -> bool {
++    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++// VS-mode conversion depends solely on MS. Only the output linkage check uses
++// the PS. The older fallback packs a PS-specific vertex layout. Never borrow
++// its products. Only trust a source made by this worker with identical options.
++fn reuse(
++    dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str, old: &str, corner: bool,
++) -> ir::R<bool> {
++    let src = cache.join(format!("{ms}_{old}"));
++    let dst = cache.join(format!("{ms}_{ps}"));
++    if with_ext(&dst, ".vs10.dxil").exists() || with_ext(&dst, ".cv11.no").exists() {
++        return Ok(false);
++    }
++    let meta = read(&with_ext(&src, ".meta10"))?;
++    if std::str::from_utf8(&meta).map_err(err)?.split_whitespace().nth(2) != Some("0") {
++        return Ok(false);
++    }
++    let vs = read(&with_ext(&src, ".vs10.dxil"))?;
++    let cs = read(&with_ext(&src, ".cs10.dxil"))?;
++    let cv = if corner {
++        let meta11 = read(&with_ext(&src, ".meta11"))?;
++        if !std::str::from_utf8(&meta11).map_err(err)?.trim_end().ends_with(&format!("rev {CORNER_REV}")) {
++            return Ok(false);
++        }
++        Some((read(&with_ext(&src, ".cv11.dxil"))?, meta11))
++    } else {
++        None
++    };
++    if ps != "none" {
++        let ll = ir::remove_barycentrics(&disassemble(dxc, &read(&dump.join(format!("{ps}.ps.dxil")))?)?)?;
++        if !ir::check_linkage(&disassemble(dxc, &vs)?, &ll).is_empty() {
++            return Ok(false);
++        }
++        if let Some((code, _)) = &cv {
++            if !ir::check_linkage(&disassemble(dxc, code)?, &ll).is_empty() {
++                return Ok(false);
++            }
++        }
++    }
++
++    // Publish the vertex shader last, as in convert_pair. Nothing is reused
++    // when validation fails. Any incomplete write falls back to conversion.
++    let tmp = with_ext(&dst, ".vs10.dxil.tmp");
++    write(&tmp, &vs)?;
++    write(&with_ext(&dst, ".cs10.dxil"), &cs)?;
++    write(&with_ext(&dst, ".meta10"), &meta)?;
++    if let Some((code, info)) = cv {
++        write(&with_ext(&dst, ".cv11.dxil"), code)?;
++        write(&with_ext(&dst, ".meta11"), info)?;
++    }
++    fs::rename(tmp, with_ext(&dst, ".vs10.dxil")).map_err(err)?;
++    Ok(true)
++}
++
++fn handle(
++    dxc: &Dxc, dump: &Path, cache: &Path, sources: &mut HashMap<String, String>, request: &str,
++) -> Result<(), String> {
++    let parts = request.split_ascii_whitespace().collect::<Vec<_>>();
++    match parts.as_slice() {
++        ["pair", ms, ps] if digest(ms) && (*ps == "none" || digest(ps)) => {
++            let corner = exe_dir().join("..").join("corner.txt").exists() || env_set("MESHEMU_CORNER");
++            if let Some(old) = sources.get(*ms) {
++                if guarded(|| reuse(dxc, dump, cache, ms, ps, old, corner)).unwrap_or(false) {
++                    println!("  {ms}_{ps}: VS mode reused from {old} after linkage checks");
++                    println!("1 converted, 0 failed");
++                    return Ok(());
++                }
++            }
++            let fresh = !cache.join(format!("{ms}_{ps}.vs10.dxil")).exists();
++            convert_with(dxc, dump, cache, Some((ms, ps)))?;
++            if fresh && (!corner || cache.join(format!("{ms}_{ps}.cv11.dxil")).is_file())
++                && fs::read_to_string(cache.join(format!("{ms}_{ps}.meta10")))
++                    .is_ok_and(|meta| meta.split_whitespace().nth(2) == Some("0")) {
++                if sources.len() >= 512 {
++                    sources.clear();
++                }
++                sources.insert(ms.to_string(), ps.to_string());
++            }
++            Ok(())
++        }
++        [mode @ ("lower16" | "opt"), id] if digest(id) => {
++            let name = format!("{id}.dxil");
++            let src = dump.join(mode).join(&name);
++            let dst = cache.join(mode).join(&name);
++            let transform = if *mode == "opt" { opt } else { lower16 };
++            fs::create_dir_all(cache.join(mode)).map_err(|e| e.to_string())?;
++            guarded(|| transform(dxc, &read(&src)?, &dst)).map_err(|e| e.0)?;
++            println!("{} {name}", if *mode == "opt" { "optimized" } else { "lowered" });
++            Ok(())
++        }
++        _ => Err("unrecognized conversion request".into()),
++    }
++}
++
++pub(super) fn serve(events: Option<(&str, &str)>) -> Result<(), String> {
++    let parse = |s: &str| s.parse::<usize>().ok().filter(|&v| v != 0).ok_or("invalid completion event");
++    let signals = match events {
++        Some((ok, fail)) => Some([parse(ok)?, parse(fail)?]),
++        None => None,
++    };
++    let tools = exe_dir();
++    let root = tools.parent().ok_or("missing tool directory")?;
++    let (dump, cache) = (root.join("dump"), root.join("cache"));
++    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
++    let dxc = Dxc::load(&tools)?;
++    let mut sources = HashMap::new();
++    let (tx, rx) = mpsc::sync_channel(1);
++    std::thread::spawn(move || {
++        for line in io::stdin().lock().lines() {
++            let Ok(request) = line else { break };
++            if tx.send(request).is_err() { break; }
++        }
++    });
++    let mut failed = false;
++    // Reclaim DXC and allocator state after a burst. The caller retries on
++    // process exit, including the race between idle expiry and a new request.
++    while let Ok(line) = rx.recv_timeout(Duration::from_secs(30)) {
++        let result = handle(&dxc, &dump, &cache, &mut sources, &line);
++        if let Err(reason) = &result {
++            failed = true;
++            eprintln!("FAIL {line}: {reason}");
++        }
++        let _ = io::stdout().flush();
++        if let Some(signals) = signals {
++            // SAFETY: the launcher supplies two inherited event handles. The
++            // requested shader files are closed before signalling completion.
++            if unsafe { SetEvent(signals[usize::from(result.is_err())] as *mut _) } == 0 {
++                return Err("could not report conversion result".into());
++            }
++        }
++    }
++    if failed && signals.is_none() { Err("batch conversion failed".into()) } else { Ok(()) }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn digests_only() {
++        assert!(digest("0123456789abcdef0123456789abcdef"));
++        for bad in ["none", "0123456789abcdef", "../3456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0"] {
++            assert!(!digest(bad));
++        }
++    }
++}
+diff --git a/proxy/converter.h b/proxy/converter.h
+new file mode 100644
+index 0000000..76003a2
+--- /dev/null
++++ b/proxy/converter.h
+@@ -0,0 +1,175 @@
++// Private conversion workers for Puffin Legacy. Each process owns one DXC
++// instance and receives one exact job at a time. A converter fault cannot
++// bring down the graphics host. No named endpoints or global worker service.
++#pragma once
++
++namespace puffin_conv {
++struct Handle {
++    HANDLE h = nullptr;
++    Handle() = default;
++    Handle(const Handle&) = delete;
++    Handle& operator=(const Handle&) = delete;
++    ~Handle() { close(); }
++    void close() {
++        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
++        h = nullptr;
++    }
++};
++
++struct Worker {
++    Handle process, input, done, failed;
++    bool busy = false;
++    std::string lastMesh;
++
++    void reset() {
++        input.close();
++        done.close();
++        failed.close();
++        process.close();
++        lastMesh.clear();
++    }
++
++    bool start() {
++        reset();
++        SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
++        Handle reader, log;
++        if (!CreatePipe(&reader.h, &input.h, &sa, 4096) ||
++            !SetHandleInformation(input.h, HANDLE_FLAG_INHERIT, 0)) return false;
++        done.h = CreateEventW(&sa, FALSE, FALSE, nullptr);
++        failed.h = CreateEventW(&sa, FALSE, FALSE, nullptr);
++        log.h = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                            &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (!done.h || !failed.h || log.h == INVALID_HANDLE_VALUE) return false;
++
++        // Only inherit the work pipe, conversion log and completion signals.
++        HANDLE pass[] = {reader.h, log.h, done.h, failed.h};
++        STARTUPINFOEXW si = {};
++        si.StartupInfo.cb = sizeof(si);
++        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++        si.StartupInfo.hStdInput = reader.h;
++        si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = log.h;
++        SIZE_T size = 0;
++        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
++        if (!size) return false;
++        std::vector<BYTE> attr(size);
++        si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr.data());
++        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) return false;
++        const auto tools = g_dir + L"tools\\";
++        const auto exe = tools + L"meshemu-conv.exe";
++        std::wstring cmd = L"\"" + exe + L"\" --puffin-worker " +
++            std::to_wstring(reinterpret_cast<UINT_PTR>(done.h)) + L" " +
++            std::to_wstring(reinterpret_cast<UINT_PTR>(failed.h));
++        PROCESS_INFORMATION pi = {};
++        const bool ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                                  pass, sizeof(pass), nullptr, nullptr) &&
++            CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
++                           CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, tools.c_str(),
++                           &si.StartupInfo, &pi);
++        DeleteProcThreadAttributeList(si.lpAttributeList);
++        if (!ok) return false;
++        SetHandleInformation(done.h, HANDLE_FLAG_INHERIT, 0);
++        SetHandleInformation(failed.h, HANDLE_FLAG_INHERIT, 0);
++        CloseHandle(pi.hThread);
++        process.h = pi.hProcess;
++        Log("Puffin Legacy: converter worker started pid=%lu", pi.dwProcessId);
++        return true;
++    }
++
++    // A transport failure is distinct from a shader rejection. Never race a
++    // legacy retry against a still-running worker publishing the same files.
++    bool request(const std::string& line, DWORD& code) {
++        if (!process.h || WaitForSingleObject(process.h, 0) != WAIT_TIMEOUT) {
++            if (!start()) { reset(); return false; }
++        }
++        DWORD n = 0;
++        if (WriteFile(input.h, line.data(), (DWORD)line.size(), &n, nullptr) && n == line.size()) {
++            HANDLE wait[] = {done.h, failed.h, process.h};
++            const DWORD result = WaitForMultipleObjects(3, wait, FALSE, 120000);
++            if (result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1) {
++                code = result - WAIT_OBJECT_0;
++                return true;
++            }
++            if (result == WAIT_TIMEOUT) Log("Puffin Legacy: converter unresponsive, retrying isolated");
++        }
++        if (WaitForSingleObject(process.h, 0) == WAIT_TIMEOUT) {
++            // Only the child we launched for this slot can be terminated.
++            TerminateProcess(process.h, ERROR_TIMEOUT);
++            WaitForSingleObject(process.h, INFINITE);
++        }
++        reset();
++        return false;
++    }
++};
++
++static unsigned MaxWorkers() {
++    SYSTEM_INFO system;
++    GetSystemInfo(&system);
++    const unsigned cap = system.dwNumberOfProcessors >= 12 ? 3 : system.dwNumberOfProcessors >= 6 ? 2 : 1;
++    wchar_t setting[4] = {};
++    if (GetEnvironmentVariableW(L"LARP_MESH_CONVERTERS", setting, 4) == 1 &&
++        setting[0] >= L'0' && setting[0] <= L'3') {
++        unsigned asked = setting[0] - L'0';
++        return asked < cap ? asked : cap;
++    }
++    return cap;
++}
++
++struct Pool {
++    std::mutex mu;
++    std::condition_variable available;
++    Worker workers[3];
++    const unsigned configured = MaxWorkers();
++    unsigned active = 0;
++    std::atomic<bool> disabled{false};
++
++    Worker* acquire(const std::string& mesh) {
++        MEMORYSTATUSEX mem = {sizeof(mem)};
++        const bool low = GlobalMemoryStatusEx(&mem) &&
++            (mem.ullAvailPhys < (768ULL << 20) || mem.ullAvailPageFile < (1536ULL << 20));
++        unsigned limit = low || configured == 0 ? 1 : configured;
++        std::unique_lock<std::mutex> lock(mu);
++        available.wait(lock, [&] { return active < limit; });
++        Worker* slot = nullptr;
++        for (auto& w : workers) {
++            if (w.busy) continue;
++            if (!slot || (!slot->process.h && w.process.h)) slot = &w;
++            if (!mesh.empty() && w.lastMesh == mesh) { slot = &w; break; }
++        }
++        slot->busy = true;
++        ++active;
++        return slot;
++    }
++
++    void release(Worker* w) {
++        {
++            std::lock_guard<std::mutex> lock(mu);
++            w->busy = false;
++            --active;
++        }
++        available.notify_all();
++    }
++};
++
++static DWORD run(const std::string& request, const std::wstring& fallback, const std::string& mesh = {}) {
++    static Pool pool;
++    const auto t0 = GetTickCount64();
++    auto* w = pool.acquire(mesh);
++    const auto waited = GetTickCount64() - t0;
++    if (waited >= 10) Log("Puffin Legacy: converter admission waited %llu ms", (unsigned long long)waited);
++    DWORD code = ~0u;
++    bool handled = false;
++    if (pool.configured && !pool.disabled.load() && HaveConvExe()) {
++        handled = w->request(request + "\n", code);
++        if (!handled) {
++            // An idle expiry racing the first write should only cost a restart.
++            handled = w->request(request + "\n", code);
++            if (!handled && !pool.disabled.exchange(true))
++                Log("Puffin Legacy: converter protocol unavailable, using single-request conversion");
++        }
++    }
++    if (!handled) code = RunConvertTool(fallback, NORMAL_PRIORITY_CLASS);
++    if (!mesh.empty() && code == 0) w->lastMesh = mesh;
++    pool.release(w);
++    return code;
++}
++}  // namespace puffin_conv
+diff --git a/proxy/proxy.cpp b/proxy/proxy.cpp
+index 6db9df9..198d1c7 100644
+--- a/proxy/proxy.cpp
++++ b/proxy/proxy.cpp
+@@ -659,6 +659,8 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
+     return code;
+ }
+ 
++#include "converter.h"
++
+ // The converter publishes the vertex shader last by rename. Serialize
+ // duplicate requests but let distinct workers translate different pairs.
+ static void PreparePair(const std::string& ms, const std::string& ps) {
+@@ -670,8 +672,8 @@ static void PreparePair(const std::string& ms, const std::string& ps) {
+         GetFileAttributesW((path + L".cs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
+         GetFileAttributesW((path + L".meta10").c_str()) != INVALID_FILE_ATTRIBUTES) return;
+     const auto start = GetTickCount64();
+-    const auto code = RunConvertTool(L"pair \"" + g_dir + L"dump\" \"" + g_dir + L"cache\" " +
+-                                     Widen(ms) + L" " + Widen(ps), NORMAL_PRIORITY_CLASS);
++    const auto code = puffin_conv::run("pair " + ms + " " + ps,
++        L"pair \"" + g_dir + L"dump\" \"" + g_dir + L"cache\" " + Widen(ms) + L" " + Widen(ps), ms);
+     Log("Puffin Legacy: pair %s conversion exit %lu in %llu ms",
+         pair.c_str(), code, (unsigned long long)(GetTickCount64() - start));
+ }
+@@ -1050,7 +1052,6 @@ constexpr UINT64 kNeedsNative16 = 0x40000;  // D3D_SHADER_REQUIRES_NATIVE_16BIT_
+ constexpr UINT64 kNeedsBarycentrics = 0x20000;  // D3D_SHADER_REQUIRES_BARYCENTRICS
+ static std::atomic<int> g_native16{-1};       // device support (-1 unknown)
+ static std::atomic<int> g_bary{-1};           // device support for SV_Barycentrics (-1 unknown)
+-static std::mutex g_lower16Mu;
+ 
+ // Shaders that meshemu-conv --lower16 rewrites: native 16-bit ops (always lowered when a pipeline fails), and
+ // barycentrics on GPUs without them (the converter interpolates the per-corner inputs in hardware instead).
+@@ -1060,7 +1061,7 @@ static bool Needs16(const D3D12_SHADER_BYTECODE* bc) {
+     return (f & kNeedsNative16) || ((f & kNeedsBarycentrics) && g_bary.load() == 0);
+ }
+ 
+-// Up front, for the pixel shader of an emulated mesh pipeline: only what this GPU actually lacks.
++// Up front, only for features that this device explicitly lacks.
+ static bool LacksFeatureFor(const D3D12_SHADER_BYTECODE* bc) {
+     if (!bc || !bc->pShaderBytecode || !bc->BytecodeLength) return false;
+     UINT64 f = ShaderFeatureFlags(*bc);
+@@ -1068,17 +1069,21 @@ static bool LacksFeatureFor(const D3D12_SHADER_BYTECODE* bc) {
+ }
+ 
+ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+-    std::lock_guard<std::mutex> lk(g_lower16Mu);
+     std::string id = ShaderId(bc);
+     if (ReadFileBytes(g_dir + L"precache\\lower16\\" + Widen(id) + L".dxil", out)) return true;
+     std::wstring dst = g_dir + L"cache\\lower16\\" + Widen(id) + L".dxil";
+     if (ReadFileBytes(dst, out)) return true;
++    // The worker publishes this path by rename. Unrelated hits never queue
++    // behind conversion. On a cold key, one owner writes the dump and waits.
++    static std::mutex stripes[128];
++    std::lock_guard<std::mutex> lk(stripes[std::hash<std::string>{}(id) % 128]);
++    if (ReadFileBytes(dst, out)) return true;
+     CreateDirectoryW((g_dir + L"cache\\lower16").c_str(), nullptr);
+     CreateDirectoryW((g_dir + L"dump\\lower16").c_str(), nullptr);
+     std::wstring src = g_dir + L"dump\\lower16\\" + Widen(id) + L".dxil";
+     WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
+     ULONGLONG t0 = GetTickCount64();
+-    bool ok = RunConvertTool(L"--lower16 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
++    bool ok = puffin_conv::run("lower16 " + id, L"--lower16 \"" + src + L"\" \"" + dst + L"\"") == 0 &&
+               ReadFileBytes(dst, out);
+     Log("lowered shader %s (16-bit/barycentrics, flags %llx): %s (%llu ms)", id.c_str(),
+         (unsigned long long)ShaderFeatureFlags(bc), ok ? "ok" : "FAILED, see convert.log",
+@@ -1087,12 +1092,12 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+ }
+ 
+ // meshemu-conv --opt: the network layer with its dot products written out; cached in cache\opt\<id>.dxil.
+-static std::mutex g_optMu;
+ static bool OptShader(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+     std::string id = ShaderId(bc);
+     std::wstring dst = g_dir + L"cache\\opt\\" + Widen(id) + L".dxil";
+     if (ReadFileBytes(dst, out)) return true;
+-    std::lock_guard<std::mutex> lk(g_optMu);
++    static std::mutex stripes[64];
++    std::lock_guard<std::mutex> lk(stripes[std::hash<std::string>{}(id) % 64]);
+     if (ReadFileBytes(dst, out)) return true;
+     static std::atomic<int> failures{0};
+     if (failures.load() > 20 || !HaveConvExe()) return false;
+@@ -1103,7 +1108,7 @@ static bool OptShader(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+     std::wstring src = g_dir + L"dump\\opt\\" + Widen(id) + L".dxil";
+     WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
+     ULONGLONG t0 = GetTickCount64();
+-    bool ok = RunConvertTool(L"--opt \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
++    bool ok = puffin_conv::run("opt " + id, L"--opt \"" + src + L"\" \"" + dst + L"\"") == 0 &&
+               ReadFileBytes(dst, out);
+     if (!ok) failures++;
+     Log("network layer %s rewritten with integer-math dot products: %s (%llu ms)", id.c_str(),
+@@ -1486,8 +1491,11 @@ static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<st
+ static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
+                                                                 REFIID riid, void** out) {
+     auto orig = ORIG(t_devCreateGraphicsPipelineState, self, decltype(&Hk_CreateGraphicsPipelineState));
+-    HRESULT hr = orig(self, d, riid, out);
+-    if (SUCCEEDED(hr) && d && out) RegisterPso(*out, "gfx", &d->VS, &d->PS);
++    // On Pascal, unsupported bytecode always requires a retry. Try the same
++    // rewritten descriptor first. Retain the unmodified fallback on failure.
++    const bool first = d && (LacksFeatureFor(&d->VS) || LacksFeatureFor(&d->PS) || LacksFeatureFor(&d->GS) ||
++                             LacksFeatureFor(&d->DS) || LacksFeatureFor(&d->HS));
++    HRESULT hr = first ? E_FAIL : orig(self, d, riid, out);
+     if (FAILED(hr) && d) {
+         D3D12_GRAPHICS_PIPELINE_STATE_DESC nd = *d;
+         std::vector<char> low[5];
+@@ -1500,12 +1508,12 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateGraphicsPipelineState(ID3D12Device* se
+             }
+         if (any) {
+             hr = orig(self, &nd, riid, out);
+-            LOG_N(300, "game graphics pipeline retried with 16-bit-lowered shaders -> %08x", hr);
+-            if (SUCCEEDED(hr)) {
+-                if (out) RegisterPso(*out, "gfx", &d->VS, &d->PS);
+-                return hr;
+-            }
++            LOG_N(300, "game graphics pipeline with lowered shaders first=%u -> %08x", first, hr);
+         }
++        if (first && FAILED(hr)) hr = orig(self, d, riid, out);
++    }
++    if (SUCCEEDED(hr) && d && out) RegisterPso(*out, "gfx", &d->VS, &d->PS);
++    if (FAILED(hr) && d) {
+         std::string line;
+         ReportFailedShader(line, "vs", &d->VS);
+         ReportFailedShader(line, "hs", &d->HS);
+@@ -1533,20 +1541,20 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateComputePipelineState(ID3D12Device* sel
+             }
+         }
+     }
+-    HRESULT hr = orig(self, d, riid, out);
+-    if (SUCCEEDED(hr) && d && out) RegisterPso(*out, "cs", &d->CS, nullptr);
++    const bool first = d && LacksFeatureFor(&d->CS);
++    HRESULT hr = first ? E_FAIL : orig(self, d, riid, out);
+     if (FAILED(hr) && d) {
+         std::vector<char> low;
+         if (Needs16(&d->CS) && Lower16(d->CS, low)) {
+             D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
+             nd.CS = {low.data(), low.size()};
+             hr = orig(self, &nd, riid, out);
+-            LOG_N(300, "compute pipeline retried with a 16-bit-lowered shader -> %08x", hr);
+-            if (SUCCEEDED(hr)) {
+-                if (out) RegisterPso(*out, "cs", &d->CS, nullptr);
+-                return hr;
+-            }
++            LOG_N(300, "compute pipeline with lowered shader first=%u -> %08x", first, hr);
+         }
++        if (first && FAILED(hr)) hr = orig(self, d, riid, out);
++    }
++    if (SUCCEEDED(hr) && d && out) RegisterPso(*out, "cs", &d->CS, nullptr);
++    if (FAILED(hr) && d) {
+         std::string line;
+         ReportFailedShader(line, "cs", &d->CS);
+         LOG_N(300, "compute pipeline creation failed %08x:%s", hr, line.c_str());
+@@ -1628,22 +1636,26 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+                 }
+             }
+         }
+-        HRESULT hr = orig(self, desc, riid, out);
+-        if (SUCCEEDED(hr) && out) RegisterStream(*out, sv);
++        const bool first = LacksFeatureFor(csBc) ||
++            LacksFeatureFor(sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS)) ||
++            LacksFeatureFor(sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) ||
++            LacksFeatureFor(sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS)) ||
++            LacksFeatureFor(sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS)) ||
++            LacksFeatureFor(sv.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS));
++        HRESULT hr = first ? E_FAIL : orig(self, desc, riid, out);
+         if (FAILED(hr)) {
+             StreamBuilder b;
+             std::vector<std::vector<char>> keep;
+             if (LowerStream16(sv, b, keep)) {
+                 auto nd = b.desc();
+                 HRESULT hr2 = orig(self, &nd, riid, out);
+-                LOG_N(300, "game pipeline retried with 16-bit-lowered shaders -> %08x", hr2);
+-                if (SUCCEEDED(hr2)) {
+-                    if (out) RegisterStream(*out, sv);
+-                    return hr2;
+-                }
++                LOG_N(300, "game pipeline with lowered shaders first=%u -> %08x", first, hr2);
++                if (SUCCEEDED(hr2)) hr = hr2;
+             }
+-            ReportFailedStream(sv, hr);
++            if (first && FAILED(hr)) hr = orig(self, desc, riid, out);
+         }
++        if (SUCCEEDED(hr) && out) RegisterStream(*out, sv);
++        if (FAILED(hr)) ReportFailedStream(sv, hr);
+         return hr;
+     }
+ 

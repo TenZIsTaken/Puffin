@@ -81,6 +81,7 @@ pub enum EngineBuild {
     #[default]
     Original,
     Optimized,
+    Legacy,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -103,6 +104,9 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     /// Optimized may select its worker count without changing Original's count.
     pub auto_workers: bool,
+    /// Optimized may try fewer translator threads against the frames while
+    /// the game runs and keep the steadier count (`LARP_THIN_ELASTIC`).
+    pub adaptive_translators: bool,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
@@ -147,6 +151,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 8,
             auto_workers: false,
+            adaptive_translators: false,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,

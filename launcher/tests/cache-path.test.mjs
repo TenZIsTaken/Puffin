@@ -75,7 +75,7 @@ function fixture() {
 test('Use bundled builds changes only the core path and ignores a late availability result for the old folder', async () => {
   const s = fixture()
   const previous = 'F:/existing/puffin.exe', bundled = 'F:/bundle/puffin.exe'
-  const platform = { optimizedAvailable: false, bundledCore: bundled }
+  const platform = { optimizedAvailable: false, legacyAvailable: false, bundledCore: bundled }
   const oldProbe = Promise.withResolvers()
   const writes = []
   Object.assign(s, {
@@ -83,6 +83,7 @@ test('Use bundled builds changes only the core path and ignores a late availabil
     runtimeRequest: 0, refreshRuntimes() {}, renderPane() {}, updateFactsBar() {},
     async invoke(command, { path, config }) {
       if (command === 'optimized_available') return path === previous ? oldProbe.promise : path === bundled
+      if (command === 'legacy_available') return path === bundled
       if (command === 'save_config') writes.push(config)
     },
   })
@@ -105,6 +106,7 @@ test('Use bundled builds changes only the core path and ignores a late availabil
   oldProbe.resolve(false)
   await pending
   assert.equal(platform.optimizedAvailable, true)
+  assert.equal(platform.legacyAvailable, true)
 })
 
 test('Open uses the active Windows build cache without changing the configured folder', async () => {
@@ -112,10 +114,12 @@ test('Open uses the active Windows build cache without changing the configured f
   s.config.paths.cacheDir = 'F:\\cache\\'
   s.config.launch = { engineBuild: 'optimized' }
   await s.click()
+  s.config.launch.engineBuild = 'legacy'
+  await s.click()
   assert.equal(s.config.paths.cacheDir, 'F:\\cache\\')
   s.config.launch.engineBuild = 'original'
   await s.click()
-  assert.deepEqual(s.opened, ['F:\\cache\\optimized', 'F:\\cache\\'])
+  assert.deepEqual(s.opened, ['F:\\cache\\optimized', 'F:\\cache\\legacy', 'F:\\cache\\'])
   assert.deepEqual(s.saves, [])
 })
 

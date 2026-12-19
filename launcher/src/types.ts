@@ -35,7 +35,7 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
-  engineBuild: 'original' | 'optimized'
+  engineBuild: 'original' | 'optimized' | 'legacy'
   console: string
   resolution: string
   skipIntro: boolean
@@ -50,6 +50,7 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   autoWorkers: boolean
+  adaptiveTranslators: boolean
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
@@ -93,6 +94,7 @@ export interface LinuxOptions {
 
 export interface PlatformFacts {
   optimizedAvailable: boolean | null
+  legacyAvailable: boolean | null
   bundledCore: string | null
   updateMode: 'automatic' | 'manual'
   archive: string

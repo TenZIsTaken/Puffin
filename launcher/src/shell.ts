@@ -342,6 +342,7 @@ function renderPane(): void {
 }
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
+  if (state.config.launch?.engineBuild === 'legacy' && (kind !== 'play' || !state.boot?.platform?.legacyAvailable)) return
   if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
   if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
@@ -603,8 +604,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       if (triggerBtn?.isConnected === false) return
       const base = state.config.paths.cacheDir
-      const optimized = !state.config.linux && state.config.launch?.engineBuild === 'optimized'
-      const path = base && optimized ? base.replace(/[\\/]+$/, '') + '\\optimized' : base
+      const build = !state.config.linux && state.config.launch?.engineBuild
+      const path = base && (build === 'optimized' || build === 'legacy') ? base.replace(/[\\/]+$/, '') + '\\' + build : base
       await invoke<void>('open_cache', { path })
       break
     }

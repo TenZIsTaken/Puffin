@@ -23,18 +23,22 @@ async function refreshReady(): Promise<void> {
   const platform = state.boot?.platform
   const availability = !state.config.linux && platform?.optimizedAvailable != null
     ? invoke<boolean>('optimized_available', { path: state.config.paths.larpExe }).catch(() => false) : undefined
+  const legacyAvailability = !state.config.linux && platform?.legacyAvailable != null
+    ? invoke<boolean>('legacy_available', { path: state.config.paths.larpExe }).catch(() => false) : undefined
   const results = await Promise.allSettled(
     allKeys.map((key, i) => key === 'gameDir' && snapshot[i] && (!state.ready || state.firstRunPending)
       ? invoke<string | null>('inspect_game_dir', { path: game })
       : invoke<void>('check_path', { key, path: key === 'gameDir' ? game : snapshot[i] })),
   )
 
-  const optimized = await availability
+  const [optimized, legacy] = await Promise.all([availability, legacyAvailability])
   if (game !== (state.config.linux?.gameFile || state.config.paths.gameDir)) return
   if (allKeys.some((k, i) => state.config.paths[k] !== snapshot[i])) return
 
-  const buildChanged = optimized != null && platform.optimizedAvailable !== optimized
-  if (buildChanged) platform.optimizedAvailable = optimized
+  const buildChanged = (optimized != null && platform.optimizedAvailable !== optimized) ||
+    (legacy != null && platform.legacyAvailable !== legacy)
+  if (optimized != null) platform.optimizedAvailable = optimized
+  if (legacy != null) platform.legacyAvailable = legacy
   const wasReady = state.ready
   allKeys.forEach((key, i) => {
     const field = pathFields.find(f => f.key === key)!

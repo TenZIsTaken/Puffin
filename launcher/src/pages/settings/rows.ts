@@ -116,9 +116,9 @@ function gameRows(section: Section): string {
     </div>`
 }
 
-function folderRows(): string {
+function folderRows(section: Section): string {
   return `<div class="flat-rows">
-      ${gameTabPathKeys.map(renderPathSettingRow).join('')}
+      ${gameTabPathKeys.filter(key => section.keys.includes(key)).map(renderPathSettingRow).join('')}
       <div class="setting-row" data-row-key="importSaves">
         <div class="setting-info">
           <span class="setting-label">${tx('Saves')}</span>
@@ -129,7 +129,7 @@ function folderRows(): string {
           </button>
         </div>
       </div>
-      ${state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
+      ${section.keys.includes('driverProfile') && state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
@@ -153,6 +153,9 @@ function group(label: string, contents: string): string {
 
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
+    case 'graphics':
+      return (state.config.launch.engineBuild === 'legacy' && !filtering
+        ? `<p class="setting-desc">${tx('Series S · 1920×1080 · FSR 3.1 Performance. Press F10 in game for more settings.')}</p>` : '') + fields(section.keys)
     case 'upscaling':
       return (filtering ? '' : renderUpscalingPreset() + renderDlssRuntimeCallouts()) + fields(section.keys)
     case 'keybinds':
@@ -160,7 +163,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'game':
       return gameRows(section)
     case 'folders':
-      return folderRows()
+      return folderRows(section)
     case 'advanced':
       return `${filtering ? '' : `<button type="button" class="btn sm ghost reload-ini" data-action="reload-settings"
           title="${tx('Reload settings.ini from disk')}">${icons.refresh}<span>${tx('Reload INI')}</span></button>`}

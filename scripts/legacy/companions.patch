@@ -1,0 +1,960 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -77,6 +77,17 @@
+     _flags: u32,
+ ) -> HRESULT {
+     S_OK
++}
++
++/// Explicit diagnostic only. It reports process focus and the game's
++/// mapped forward action, without logging key codes or sampled text.
++pub fn legacy_motion_trace() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| match std::env::var("LARP_LEGACY_MOTION_TRACE") {
++        Ok(v) => v == "1",
++        Err(_) => std::env::var_os("LARP_ROOT").is_some_and(|root|
++            std::path::Path::new(&root).join("trace-movement.txt").is_file()),
++    })
+ }
+ 
+ /// Frames begun so far (frame waits that ended).
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -162,6 +162,15 @@
+ }
+ 
+ impl GraphicsState {
++    /// Restrict the Legacy experiment to read-only depth passes without
++    /// color targets. Every remaining state field still has to match.
++    pub(super) fn companion_pass(&self) -> bool {
++        self.depth.DepthEnable.as_bool()
++            && self.depth_format != DXGI_FORMAT_UNKNOWN
++            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
++            && self.targets.NumRenderTargets == 0
++    }
++
+     /// Whether a draw can set the quad sample mask with this pipeline (the
+     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
+     /// depth format 20, triangles, one sample. Every quad mask variant seen
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -34,6 +34,8 @@
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
++
++mod companions;
+ 
+ use super::Shader;
+ use super::host::{GraphicsState, HostPipeline};
+@@ -156,8 +158,14 @@
+     /// ([`start`]): an ask before the choice is seen by it, and one after
+     /// finds the pipeline not queued.
+     fn make(&self) {
++        self.make_inner(false);
++    }
++
++    /// True only if this attempt published a live object. Do not sample
++    /// made afterwards: another owner can win the race after a release.
++    fn make_inner(&self, companion: bool) -> bool {
+         if self.made.get().is_some() {
+-            return;
++            return false;
+         }
+         if let Some(why) = left_out(&self.shaders) {
+             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
+@@ -165,7 +173,7 @@
+             let (lock, done) = &DONE;
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+-            return;
++            return false;
+         }
+         let host = || match &self.base {
+             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+@@ -204,7 +212,7 @@
+         // commit guard as the drawn ones and the quad mask variants.
+         let world = !compute
+             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
++        let keep_resident = companion || compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+         let warming = self.needs_blob_only(keep_resident);
+         // A pipeline made only for its blob, whose blob the warm manifest
+         // names and is on disk, is passed over without being described
+@@ -259,9 +267,21 @@
+             let (lock, done) = &DONE;
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+-            return;
++            return false;
+         };
+-        if made.is_none() || !self.release_if_unasked(keep_resident) {
++        if companion && made.is_none() {
++            // A speculative refusal is not a permanent negative cache entry.
++            // If demand has joined this maker it must see a terminal result.
++            if !companions::cancel_unasked(self) {
++                self.make();
++            }
++            return false;
++        }
++        // Recheck after the driver returns. If headroom fell during creation
++        // keep only the disk blob, unless a real draw is already waiting.
++        let retain = keep_resident && (!companion || companions::headroom().is_ok());
++        let published;
++        if made.is_none() || !self.release_if_unasked(retain) {
+             if world && made.is_some() {
+                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+             }
+@@ -270,8 +290,10 @@
+             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                 refresh_drawn_commit_guard();
+             }
+-            let _ = self.made.set(made);
++            let live = made.is_some();
++            published = self.made.set(made).is_ok() && live;
+         } else {
++            published = false;
+             RELEASED.fetch_add(1, Ordering::Relaxed);
+             drop(made);
+         }
+@@ -290,6 +312,7 @@
+                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
+             );
+         }
++        published
+     }
+ 
+     /// Leaves a disk-warmed pipeline available to be queued by its first
+@@ -644,6 +667,7 @@
+     if p.asked.load(Ordering::Relaxed) == u64::MAX
+         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+     {
++        companions::first_ask(p, frame);
+         if let Some(base) = &p.base {
+             // The next start makes the variant with its pipeline ([`listed`]).
+             super::created::note_quad(&base.key);
+@@ -948,12 +972,15 @@
+     }
+     let waited = started.elapsed();
+     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+-    if long_in_play(waited, holding_input()) {
+-        // Said for the first 16 and then at each power of two: which pipeline
++    let held = holding_input();
++    let trace = !held && waited >= Duration::from_millis(50) && crate::frame::legacy_motion_trace();
++    if trace || long_in_play(waited, held) {
++        // Keep every long Legacy wait so a burst can be reconstructed.
++        // Other modes report the first 16 and powers of two: which pipeline
+         // a frame of the world stood for, and whether this thread made it.
+         static SAID: AtomicU64 = AtomicU64::new(0);
+         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+-        if nth <= 16 || nth.is_power_of_two() {
++        if trace || nth <= 16 || nth.is_power_of_two() || legacy_lazy() {
+             let (from_blob, compiled) = super::blobs::in_play_counts();
+             tracing::info!(
+                 ms = waited.as_millis() as u64,
+@@ -1386,6 +1413,7 @@
+     // keys. Keep a Pending for every state so ready() can still claim a cold
+     // state with REQUESTED priority and the normal watchdog-backed strict wait.
+     if legacy_lazy() {
++        companions::remember(&p);
+         let lasting = p.lasting();
+         let drawn = !lasting && keep_drawn_pipeline(p.key());
+         let quad = p.graphics.is_some() && legacy_quads().contains(p.key());
+@@ -1687,6 +1715,7 @@
+     }
+     AT_PHASES.store(false, Ordering::Relaxed);
+     PHASES_DONE.store(true, Ordering::Relaxed);
++    companions::signal("render-phases");
+     tracing::info!(
+         queued_at_its_start = waiting,
+         ms = began.elapsed().as_millis() as u64,
+@@ -1760,6 +1789,7 @@
+                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                     note_hold_ended();
+                     HOLD.store(false, Ordering::Relaxed);
++                    companions::signal("input-released");
+                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                     // The `_s` times are thread-seconds summed over every
+                     // thread since the start, as in the "host pipelines: all
+@@ -1932,6 +1962,7 @@
+     compute_queued: VecDeque<Arc<Pending>>,
+     queued: VecDeque<Arc<Pending>>,
+     requested: VecDeque<Arc<Pending>>,
++    inspection: Option<(&'static str, Instant)>,
+ }
+ 
+ impl Queue {
+@@ -1940,6 +1971,7 @@
+             compute_queued: VecDeque::new(),
+             queued: VecDeque::new(),
+             requested: VecDeque::new(),
++            inspection: None,
+         }
+     }
+ 
+@@ -2007,16 +2039,6 @@
+             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+         }
+         AVAILABLE.notify_one();
+-    }
+-}
+-
+-fn next(worker: usize) -> Arc<Pending> {
+-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+-    loop {
+-        if let Some(p) = queue.pop(worker) {
+-            return p;
+-        }
+-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+     }
+ }
+ 
+@@ -2187,6 +2209,7 @@
+                     };
+                     let mut raised: Option<bool> = None;
+                     let mut parked = false;
++                    let mut plan = companions::Plan::default();
+                     loop {
+                         // Those only the hold has wait aside in play and come
+                         // back for the second batch ([`extra_wanted`]).
+@@ -2203,13 +2226,13 @@
+                             WORKERS.fetch_add(1, Ordering::Relaxed);
+                         }
+                         let asked = Instant::now();
+-                        let p = if i >= steady {
++                        let (p, companion) = if i >= steady {
+                             match next_extra(i) {
+-                                Some(p) => p,
++                                Some(p) => (p, false),
+                                 None => continue,
+                             }
+                         } else {
+-                            next(i)
++                            plan.next(i, steady)
+                         };
+                         // A draw asked for it before this worker took it: a
+                         // title thread may be waiting for it since it was
+@@ -2230,12 +2253,12 @@
+                         });
+                         let began = Instant::now();
+                         BUSY.fetch_add(1, Ordering::Relaxed);
+-                        {
++                        let published = {
+                             // Cleared however `make` ends: no stale maker
+                             // for a waiter to raise.
+                             let _making = Making::new(&p.maker, worker_id(i));
+-                            p.make();
+-                        }
++                            p.make_inner(companion)
++                        };
+                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                         // Raised by a waiter: only the worker sets itself
+                         // back, at its next pipeline ([`after_made`]).
+@@ -2243,7 +2266,11 @@
+                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+-                        finished();
++                        if companion {
++                            plan.completed(&p, began.elapsed(), published);
++                        } else {
++                            finished();
++                        }
+                     }
+                 });
+             if let Err(e) = spawned {
+diff --git a/crates/larp-gpu/src/pipeline/make/companions.rs b/crates/larp-gpu/src/pipeline/make/companions.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/companions.rs
+@@ -0,0 +1,419 @@
++//! Legacy-only experiment. Keep exact paired depth passes out of the two
++//! queues the title waits to drain. One existing steady worker may take a
++//! single object under QUEUE when no regular work remains. A racing ask
++//! either takes normal ownership or joins the same boostable maker.
++mod select;
++
++use super::{
++    AVAILABLE, DRAWN_COMMIT_LOW, DRAWN_LOW_COMMIT_HEADROOM_BYTES, IN_WAIT, MAKING, NOT_QUEUED,
++    PHASES_DONE, QUEUE, SystemCommit, holding_input, legacy_lazy, making_now, waiting, worker_id,
++};
++use super::{
++    Arc, AtomicU64, Duration, HashMap, Instant, Mutex, OnceLock, Ordering, Pending, Queue,
++};
++
++const WINDOW: Duration = Duration::from_secs(45);
++const RETRY: Duration = Duration::from_millis(100);
++const COMPILE_MARGIN: u64 = 512 << 20;
++const RAM_MIN: u64 = 2 << 30;
++static CANDIDATES: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
++static FORECAST: OnceLock<(Instant, HashMap<String, AtomicU64>)> = OnceLock::new();
++
++fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        // Launcher sanitizes inherited LARP_* flags. A marker beside this
++        // experimental engine gives the launcher the same opt-in as direct runs.
++        match std::env::var("LARP_LEGACY_COMPANIONS") {
++            Ok(v) => v == "1",
++            Err(_) => std::env::var_os("LARP_ROOT").is_some_and(|root| {
++                std::path::Path::new(&root)
++                    .join("prepare-companions.txt")
++                    .is_file()
++            }),
++        }
++    })
++}
++
++/// A narrow index at registration avoids another walk of SHARED and keeps
++/// description formatting off the title thread. Duplicate calls share p.
++pub(super) fn remember(p: &Arc<Pending>) {
++    if !p.graphics.as_deref().is_some_and(|g| g.companion_pass())
++        || PHASES_DONE.load(Ordering::Relaxed)
++        || !enabled()
++        || FORECAST.get().is_some()
++    {
++        return;
++    }
++    let mut index = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
++    // Stop collecting when the pass has closed, including a racing insert.
++    if !PHASES_DONE.load(Ordering::Relaxed) && FORECAST.get().is_none() {
++        index
++            .get_or_insert_with(HashMap::new)
++            .entry(p.key().to_owned())
++            .or_insert_with(|| p.clone());
++    }
++}
++
++pub(super) fn signal(phase: &'static str) {
++    if !legacy_lazy() || !enabled() || holding_input() || FORECAST.get().is_some() {
++        return;
++    }
++    if !super::keep_drawn_pipelines_enabled()
++        || super::pipeline_wait_budget().is_some()
++        || super::HEARTBEAT.load(Ordering::Relaxed) == 0
++        || !super::waits_for_all()
++    {
++        tracing::info!(
++            phase,
++            "Puffin Legacy: companion preparation requires strict waits and prior draw retention"
++        );
++        return;
++    }
++    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    q.inspection = Some((phase, Instant::now()));
++    AVAILABLE.notify_all();
++}
++
++fn room(
++    commit: Option<u64>,
++    ram: Option<u64>,
++    card: Option<(u64, u64)>,
++    sticky: bool,
++    ram_ok: bool,
++) -> Result<(), &'static str> {
++    if sticky || !commit.is_some_and(|n| n >= DRAWN_LOW_COMMIT_HEADROOM_BYTES + COMPILE_MARGIN) {
++        return Err("commit");
++    }
++    if !ram_ok || !ram.is_some_and(|n| n >= RAM_MIN) {
++        return Err("ram");
++    }
++    if !card.is_some_and(|(used, target)| used < target) {
++        return Err("vram");
++    }
++    Ok(())
++}
++
++pub(super) fn headroom() -> Result<(), &'static str> {
++    room(
++        SystemCommit::sample().map(|s| s.headroom()),
++        crate::host::available_physical_ram(),
++        crate::cardmem::figures().map(|f| (f.used, f.target())),
++        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
++        crate::host::host_ram_ok(),
++    )
++}
++
++fn idle() -> bool {
++    waiting() == 0
++        && making_now() == 0
++        && IN_WAIT.load(Ordering::Relaxed) == 0
++        && !holding_input()
++        && !super::AT_PHASES.load(Ordering::Relaxed)
++}
++
++/// Requires the queue lock. No increment of WAITING. Any later start()
++/// sees MAKING so it cannot add a second copy of this object.
++fn take(_locked: &mut Queue, p: &Pending, worker: usize) -> bool {
++    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
++        || p.asked.load(Ordering::Relaxed) != u64::MAX
++        || p.made.get().is_some()
++        || p.warmed.load(Ordering::Relaxed)
++    {
++        return false;
++    }
++    p.queue_state.store(MAKING, Ordering::Relaxed);
++    p.maker.store(worker_id(worker), Ordering::Release);
++    true
++}
++
++/// A real first ask marks asked before checking the queue. If it arrived
++/// first, the maker must finish the normal demand path and notify DONE.
++/// Otherwise the ask will see NOT_QUEUED and claim as usual.
++pub(super) fn cancel_unasked(p: &Pending) -> bool {
++    let _held = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    if p.asked.load(Ordering::Relaxed) != u64::MAX {
++        return false;
++    }
++    p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++    true
++}
++
++pub(super) fn first_ask(p: &Pending, frame: u64) {
++    if let Some((start, entries)) = FORECAST.get()
++        && let Some(finished) = entries.get(p.key())
++    {
++        let ready = matches!(p.made.get(), Some(Some(_)));
++        let elapsed = start.elapsed().as_micros() as u64;
++        let at = finished.load(Ordering::Acquire);
++        tracing::info!(frame, pso = %p.key(), ready, since_selection_us = elapsed,
++            lead_us = if at != 0 { elapsed.saturating_sub(at) } else { 0 },
++            "Puffin Legacy: companion first use");
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Plan {
++    window: Option<(&'static str, Instant)>,
++    pending: Vec<Arc<Pending>>,
++    pause: Option<&'static str>,
++    attempts: usize,
++    ready: usize,
++}
++
++impl Plan {
++    fn close(&mut self, why: &'static str) {
++        if let Some((phase, start)) = self.window.take() {
++            tracing::info!(
++                phase,
++                why,
++                attempted = self.attempts,
++                ready = self.ready,
++                remaining = self.pending.len(),
++                elapsed_ms = start.elapsed().as_millis() as u64,
++                "Puffin Legacy: companion window ended"
++            );
++        }
++        self.pause = None;
++        self.pending.clear();
++    }
++
++    // Never run the memory queries or grouping while holding QUEUE.
++    fn prepare(&mut self) -> bool {
++        if let Err(reason) = headroom() {
++            if self.pause != Some(reason) {
++                self.pause = Some(reason);
++                tracing::info!(
++                    reason,
++                    remaining = self.pending.len(),
++                    "Puffin Legacy: companion admission paused"
++                );
++            }
++            return false;
++        }
++        self.pause = None;
++        if self.pending.is_empty() {
++            let snapshot: Vec<_> = {
++                let index = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
++                index
++                    .as_ref()
++                    .map(|i| i.values().cloned().collect())
++                    .unwrap_or_default()
++            };
++            let phase = self.window.map(|e| e.0).unwrap_or_default();
++            let inspected = snapshot.len();
++            let now = Instant::now();
++            self.pending = select::select(snapshot);
++            tracing::info!(
++                phase,
++                inspected,
++                selected = self.pending.len(),
++                scan_us = now.elapsed().as_micros() as u64,
++                "Puffin Legacy: paired depth passes"
++            );
++            if self.pending.is_empty() {
++                if phase == "render-phases" {
++                    CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()).take();
++                }
++                self.close("no pairs");
++                return false;
++            }
++            let keys = self
++                .pending
++                .iter()
++                .map(|p| (p.key().to_owned(), AtomicU64::new(0)))
++                .collect();
++            let _ = FORECAST.set((Instant::now(), keys));
++            CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()).take();
++            self.pending.reverse();
++        }
++        true
++    }
++
++    pub(super) fn next(&mut self, worker: usize, steady: usize) -> (Arc<Pending>, bool) {
++        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        loop {
++            if let Some(p) = queue.pop(worker) {
++                return (p, false);
++            }
++            if worker == 0
++                && steady >= 2
++                && let Some(event) = queue.inspection.take()
++                && FORECAST.get().is_none()
++            {
++                self.window = Some(event);
++            }
++            let Some((_, began)) = self.window else {
++                queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
++                continue;
++            };
++            if began.elapsed() >= WINDOW || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
++                self.close(if began.elapsed() >= WINDOW {
++                    "expired"
++                } else {
++                    "commit guard"
++                });
++                continue;
++            }
++            if idle() {
++                drop(queue);
++                let prepared = self.prepare();
++                queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++                // There could be work or a new phase signal since the unlock.
++                // Do not sleep on a notification that already happened.
++                if self.window.is_none() || queue.inspection.is_some() || waiting() != 0 {
++                    continue;
++                }
++                if prepared && idle() && began.elapsed() < WINDOW {
++                    while let Some(p) = self.pending.pop() {
++                        if take(&mut queue, &p, worker) {
++                            self.attempts += 1;
++                            return (p, true);
++                        }
++                    }
++                    self.close("already claimed");
++                    continue;
++                }
++            }
++            // Only this worker polls while its window is active. A newly
++            // enqueued job can wake it immediately. No idle polling in play.
++            queue = AVAILABLE
++                .wait_timeout(queue, RETRY)
++                .unwrap_or_else(|e| e.into_inner())
++                .0;
++        }
++    }
++
++    pub(super) fn completed(&mut self, p: &Pending, elapsed: Duration, ready: bool) {
++        self.ready += usize::from(ready);
++        if ready
++            && let Some((start, entries)) = FORECAST.get()
++            && let Some(finished) = entries.get(p.key())
++        {
++            finished.store(start.elapsed().as_micros() as u64, Ordering::Release);
++        }
++        tracing::info!(pso = %p.key(), ready, joined = p.asked.load(Ordering::Relaxed) != u64::MAX,
++            us = elapsed.as_micros() as u64, "Puffin Legacy: companion build");
++        if self.pending.is_empty() {
++            self.close("drained");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::pipeline::make::{Making, QUEUED, REQUESTED};
++
++    #[test]
++    fn each_resource_has_an_independent_floor_and_unknowns_defer() {
++        let c = DRAWN_LOW_COMMIT_HEADROOM_BYTES + COMPILE_MARGIN;
++        let allowed = |commit, ram, card| room(commit, ram, card, false, true);
++        let v = Some((7, 8));
++        assert_eq!(allowed(Some(c), Some(RAM_MIN), v), Ok(()));
++        for commit in [None, Some(c - 1)] {
++            assert_eq!(allowed(commit, Some(RAM_MIN), v), Err("commit"));
++        }
++        for ram in [None, Some(RAM_MIN - 1)] {
++            assert_eq!(allowed(Some(c), ram, v), Err("ram"));
++        }
++        for card in [None, Some((8, 8)), Some((9, 8))] {
++            assert_eq!(allowed(Some(c), Some(RAM_MIN), card), Err("vram"));
++        }
++        assert_eq!(room(Some(c), Some(RAM_MIN), v, true, true), Err("commit"));
++        assert_eq!(room(Some(c), Some(RAM_MIN), v, false, false), Err("ram"));
++    }
++
++    fn pending() -> Arc<Pending> {
++        Arc::new(Pending::new(Vec::new(), None))
++    }
++
++    #[test]
++    fn real_work_wins_before_claim_and_shares_an_existing_maker() {
++        for state in [QUEUED, REQUESTED] {
++            let mut q = Queue::new();
++            let p = pending();
++            assert_eq!(q.push(&p, state), Some(true));
++            assert!(!take(&mut q, &p, 0));
++            assert!(Arc::ptr_eq(&q.pop(1).unwrap(), &p));
++        }
++        let p = pending();
++        let mut q = Queue::new();
++        assert!(take(&mut q, &p, 0));
++        p.asked.store(123, Ordering::Relaxed);
++        assert_eq!(q.push(&p, REQUESTED), None);
++        assert!(!cancel_unasked(&p));
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
++        assert_eq!(p.maker.load(Ordering::Acquire), worker_id(0));
++        assert!(q.pop(1).is_none());
++    }
++
++    #[test]
++    fn failed_unasked_build_retries_without_overwriting_new_owner() {
++        let mut q = Queue::new();
++        let p = pending();
++        assert!(take(&mut q, &p, 0));
++        let guard = Making::new(&p.maker, worker_id(0));
++        assert!(cancel_unasked(&p));
++        assert!(p.made.get().is_none());
++        assert!(!p.warmed.load(Ordering::Relaxed));
++        p.asked.store(44, Ordering::Relaxed);
++        assert!(!take(&mut q, &p, 0));
++        assert_eq!(q.push(&p, REQUESTED), Some(true));
++        assert!(q.pop(1).is_some());
++        drop(guard);
++        assert_eq!(p.maker.load(Ordering::Acquire), worker_id(1));
++    }
++
++    #[test]
++    fn demand_and_failed_speculation_never_leave_an_unowned_request() {
++        // Simultaneous cancellation and demand. Either the maker retries,
++        // or the queue now owns exactly one ordinary job.
++        let list: Vec<_> = (0..1024).map(|_| pending()).collect();
++        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        for p in &list {
++            assert!(take(&mut q, p, 0));
++        }
++        drop(q);
++        let start = std::sync::Barrier::new(2);
++        std::thread::scope(|scope| {
++            let job = scope.spawn(|| {
++                start.wait();
++                list.iter().map(|p| cancel_unasked(p)).collect::<Vec<_>>()
++            });
++            start.wait();
++            let count: Vec<_> = list
++                .iter()
++                .map(|p| {
++                    p.asked.store(12, Ordering::Relaxed);
++                    // Same serialization as start(), with a private queue so
++                    // this test cannot start device workers.
++                    let _held = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++                    let mut local = Queue::new();
++                    let pushed = local.push(p, REQUESTED);
++                    assert_eq!(local.pop(1).is_some(), pushed.is_some());
++                    pushed
++                })
++                .collect();
++            for ((p, reset), added) in list.iter().zip(job.join().unwrap()).zip(count) {
++                assert_eq!(added, reset.then_some(true));
++                assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
++                assert_eq!(
++                    p.maker.load(Ordering::Acquire),
++                    worker_id(usize::from(reset))
++                );
++            }
++        });
++    }
++
++    #[test]
++    fn previously_warmed_and_terminal_objects_are_not_rebuilt() {
++        let mut q = Queue::new();
++        let p = pending();
++        p.warmed.store(true, Ordering::Relaxed);
++        assert!(!take(&mut q, &p, 0));
++        let p = pending();
++        assert!(p.made.set(None).is_ok());
++        assert!(!take(&mut q, &p, 0));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make/companions/select.rs b/crates/larp-gpu/src/pipeline/make/companions/select.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/companions/select.rs
+@@ -0,0 +1,228 @@
++//! Look for whole families of depth-only passes with paired pixel programs.
++//! Only the title's existing Pending objects can be offered to the workers.
++//! History here is the frozen previous-run history, never this run's asks.
++
++use super::super::{Pending, drawn_before, left_out, legacy_quads};
++use crate::pipeline::skipped_shader;
++use std::collections::HashMap;
++use std::sync::Arc;
++
++const MIN_PRODUCERS: usize = 8;
++const LIMIT: usize = 64;
++
++pub(super) fn select(snapshot: Vec<Arc<Pending>>) -> Vec<Arc<Pending>> {
++    let masks = legacy_quads();
++    choose(snapshot, drawn_before, |p| {
++        !masks.contains(p.key())
++            && skipped_shader(&p.shaders).is_none()
++            && left_out(&p.shaders).is_none()
++    })
++}
++
++fn choose(
++    snapshot: Vec<Arc<Pending>>,
++    drawn: impl Fn(&str) -> bool,
++    allowed: impl Fn(&Pending) -> bool,
++) -> Vec<Arc<Pending>> {
++    // Group on the complete state used for the pipeline key. Different title
++    // calls can have equal state at different addresses. Discard the text as
++    // soon as it is hashed. Only this small pass needs formatting.
++    let mut groups: HashMap<blake3::Hash, Vec<Arc<Pending>>> = HashMap::new();
++    for p in snapshot {
++        let Some(g) = p.graphics.as_deref() else {
++            continue;
++        };
++        if g.companion_pass() {
++            groups
++                .entry(blake3::hash(g.describe().as_bytes()))
++                .or_default()
++                .push(p);
++        }
++    }
++
++    let mut selected = Vec::new();
++    for mut rows in groups.into_values() {
++        // Do not filter individual records out of a class. That could make
++        // a three-way choice look like a pair, or conceal an excluded pass.
++        if rows.len() < 2 * MIN_PRODUCERS
++            || !rows.len().is_multiple_of(2)
++            || !rows.iter().all(|p| {
++                matches!(p.shaders.as_slice(), [v, f] if v.stage == "vertex" && f.stage == "pixel")
++                    && p.base.is_none()
++                    && !p.lasting()
++                    && allowed(p)
++            })
++        {
++            continue;
++        }
++        rows.sort_unstable_by(|a, b| a.shaders[0].hash.cmp(&b.shaders[0].hash));
++        let start = selected.len();
++        let mut previous = None;
++        for pair in rows.chunks_exact(2) {
++            let (a, b) = (&pair[0], &pair[1]);
++            let vertex = a.shaders[0].hash.as_str();
++            let seen = drawn(a.key());
++            if previous == Some(vertex)
++                || vertex != b.shaders[0].hash
++                || a.shaders[1].hash == b.shaders[1].hash
++                || seen == drawn(b.key())
++            {
++                selected.truncate(start);
++                break;
++            }
++            previous = Some(vertex);
++            selected.push(Arc::clone(if seen { b } else { a }));
++        }
++    }
++    // Snapshot order depends on SHARED's random seed and creation races.
++    selected.sort_unstable_by(|a, b| a.key().cmp(b.key()));
++    selected.truncate(LIMIT);
++    selected
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::pipeline::{Shader, created, host::GraphicsState};
++    use std::collections::HashSet;
++    use std::path::PathBuf;
++    use windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC;
++
++    fn shader(stage: &'static str, hash: u64) -> Arc<Shader> {
++        Arc::new(Shader {
++            stage,
++            hash: format!("{hash:016x}"),
++            container: Vec::new(),
++            translated: Default::default(),
++            quad: Default::default(),
++            ambient: None,
++        })
++    }
++
++    fn state(format: u32) -> Arc<GraphicsState> {
++        // Decode a real depth subobject layout. Depth enabled, writes off.
++        let mut depth = [0u8; size_of::<D3D12_DEPTH_STENCIL_DESC>()];
++        depth[0] = 1;
++        let mut raw = Vec::new();
++        for (kind, data) in [(11u32, depth.as_slice()), (16, &format.to_le_bytes()[..])] {
++            raw.extend(kind.to_le_bytes());
++            raw.extend((data.len() as u32).to_le_bytes());
++            raw.extend(data);
++        }
++        created::GraphicsStates::default().get(&raw).0
++    }
++
++    fn family(n: u64, format: u32) -> (Vec<Arc<Pending>>, HashSet<String>) {
++        let mut rows = Vec::new();
++        let mut drawn = HashSet::new();
++        for vertex in 1..=n {
++            for pixel in [101, 102] {
++                let p = Arc::new(Pending::new(
++                    vec![shader("vertex", vertex), shader("pixel", pixel)],
++                    Some(state(format)),
++                ));
++                if pixel == 101 {
++                    drawn.insert(p.key().to_owned());
++                }
++                rows.push(p);
++            }
++        }
++        (rows, drawn)
++    }
++
++    #[test]
++    fn selects_exact_unseen_objects_and_limits_in_key_order() {
++        let (mut rows, drawn) = family(72, 20);
++        let pick = |v| choose(v, |k| drawn.contains(k), |_| true);
++        let first = pick(rows.clone());
++        rows.reverse();
++        let second = pick(rows);
++        assert_eq!(first.len(), LIMIT);
++        assert_eq!(second.len(), LIMIT);
++        assert!(first.windows(2).all(|p| p[0].key() < p[1].key()));
++        for (a, b) in first.iter().zip(&second) {
++            assert!(Arc::ptr_eq(a, b) && !drawn.contains(a.key()));
++        }
++    }
++
++    #[test]
++    fn requires_a_complete_family_with_exactly_one_seen_per_pair() {
++        let (mut rows, mut drawn) = family(8, 20);
++        let count = |v, d: &HashSet<String>| choose(v, |k| d.contains(k), |_| true).len();
++        assert_eq!(count(rows.clone(), &drawn), 8);
++        assert_eq!(count(rows[..14].to_vec(), &drawn), 0);
++        assert_eq!(count(rows[..15].to_vec(), &drawn), 0);
++        let excluded = rows[2].key();
++        assert!(choose(rows.clone(), |k| drawn.contains(k), |p| p.key() != excluded).is_empty());
++        drawn.insert(rows[1].key().to_owned());
++        assert_eq!(count(rows.clone(), &drawn), 0);
++        drawn.remove(rows[1].key());
++        drawn.remove(rows[0].key());
++        assert_eq!(count(rows.clone(), &drawn), 0);
++        drawn.insert(rows[0].key().to_owned());
++        rows.extend_from_within(..2);
++        assert_eq!(count(rows, &drawn), 0);
++    }
++
++    #[test]
++    fn rejects_mixed_stage_and_cross_state_lookalikes() {
++        let (mut rows, mut drawn) = family(8, 20);
++        let (other, history) = family(8, 40);
++        drawn.extend(history);
++        let count = |v| choose(v, |k| drawn.contains(k), |_| true).len();
++        rows[1] = other[1].clone();
++        assert_eq!(count(rows.clone()), 0);
++        rows[1] = Arc::new(Pending::new(
++            vec![shader("mesh", 1), shader("pixel", 102)],
++            Some(state(20)),
++        ));
++        assert_eq!(count(rows.clone()), 0);
++        rows.extend(other);
++        assert_eq!(count(rows), 8);
++        let (unknown, history) = family(8, 0);
++        assert!(choose(unknown, |k| history.contains(k), |_| true).is_empty());
++    }
++
++    #[test]
++    #[ignore = "requires a private frozen creation catalogue, history and expected key file"]
++    fn frozen_catalog() {
++        let dir = PathBuf::from(std::env::var_os("LARP_TEST_PSO_CACHE").expect("pipeline seed"));
++        let keys = |path| {
++            std::fs::read_to_string(path)
++                .unwrap()
++                .trim_start_matches('\u{feff}')
++                .lines()
++                .map(|s| s.trim().to_owned())
++                .collect::<HashSet<_>>()
++        };
++        let drawn = keys(dir.join("drawn-pipelines.txt"));
++        let masks = keys(dir.join("quad-pipelines.txt"));
++        let catalog = std::fs::read(dir.join("created-pipelines.bin")).unwrap();
++        let mut states = created::GraphicsStates::default();
++        let mut snapshot = HashMap::new();
++        let end = created::visit_listed(&catalog, |row| {
++            let (g, desc) = row.graphics_cached(&mut states);
++            if !g.as_ref().is_some_and(|g| g.companion_pass()) {
++                return;
++            }
++            let shaders = row.shaders().iter().map(|&(s, h)| shader(s, h)).collect();
++            let p = Pending::new_described(shaders, g, desc);
++            snapshot
++                .entry(p.key().to_owned())
++                .or_insert_with(|| Arc::new(p));
++        });
++        assert_eq!(end, catalog.len() as u64);
++        // No device, driver or shader containers are needed for this replay.
++        let chosen = choose(
++            snapshot.into_values().collect(),
++            |k| drawn.contains(k),
++            |p| !masks.contains(p.key()),
++        );
++        let expected = keys(PathBuf::from(
++            std::env::var_os("LARP_TEST_PSO_EXPECTED").expect("expected keys"),
++        ));
++        assert!(expected.is_empty() || expected.len() == LIMIT);
++        assert_eq!(chosen.len(), expected.len());
++        assert!(chosen.iter().all(|p| expected.contains(p.key())));
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1014,6 +1014,15 @@
+             mouse::discard_motion();
+         }
+         let typed = if mapped { fallback(&keys) } else { PadState::default() };
++        if larp_gpu::frame::legacy_motion_trace() {
++            // Observe only the game's fallback forward action, after input
++            // suppression and mapping. No additional host input polling.
++            static FORWARD: AtomicU32 = AtomicU32::new(0);
++            let forward = typed.left_y > 0.25;
++            if FORWARD.swap(u32::from(forward), Ordering::Relaxed) != u32::from(forward) {
++                tracing::info!(frame = larp_gpu::frame::current(), forward, "Puffin Legacy: mapped forward");
++            }
++        }
+         let capture = mapped && mouse::mouse_captured();
+         let fallback = (!any_pad).then(PadState::default);
+         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+@@ -1867,7 +1876,14 @@
+ 
+     /// Keys held down while our process has focus, none without it.
+     pub(super) fn keys() -> Vec<KeyState> {
+-        if !focused() {
++        let active = focused();
++        if larp_gpu::frame::legacy_motion_trace() {
++            static FOCUS: super::AtomicU32 = super::AtomicU32::new(2);
++            if FOCUS.swap(u32::from(active), super::Ordering::Relaxed) != u32::from(active) {
++                tracing::info!(frame = larp_gpu::frame::current(), active, "Puffin Legacy: process focus");
++            }
++        }
++        if !active {
+             return Vec::new();
+         }
+         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).

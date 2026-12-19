@@ -125,7 +125,7 @@ impl Runner {
         self.check_cancelled()?;
         let first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;
-        if kind == Kind::Play {
+        if kind == Kind::Play && config.launch.engine_build != config::EngineBuild::Legacy {
             let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
@@ -257,6 +257,12 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        // Legacy owns its shaders, controls and settings. The standard profile
+        // probe and shader repair would target a different runtime's files.
+        if config.launch.engine_build == config::EngineBuild::Legacy {
+            output.note("Legacy • Series S • 1920×1080 • FSR Performance • approximate lighting • no frame generation");
+            return self.execute(first, output, config.launch.auto_minimize);
+        }
         if apply_truekeys_compat(
             &mut first,
             kind,

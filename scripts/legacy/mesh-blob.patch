@@ -1,0 +1,15 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index dc86cdf..16f7e94 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -929,7 +929,9 @@ impl HostPipeline {
+         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+         if mesh.is_some() {
+             // "triangles": the stream names its topology (`mesh_pipeline`).
+-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
++            // The v11 proxy returns the emulated corner pipeline where possible.
++            // Separate these driver blobs from the old null vertex shaders.
++            let name = super::blobs::name("legacy corner v11 triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+             // Before the host compiles it: a crash in the driver's compiler
+             // leaves this line without the "made" line after it.
+             tracing::trace!(?shaders, "host pipeline: creating");

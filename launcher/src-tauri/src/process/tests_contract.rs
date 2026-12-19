@@ -458,7 +458,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
-    DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+    DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS THIN_ELASTIC LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
@@ -605,6 +605,7 @@ fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
                         (Original, _) => None,
                         (Optimized, Kind::Profile) => Some(None),
                         (Optimized, _) => Some(Some("1")),
+                        (config::EngineBuild::Legacy, _) => unreachable!("Legacy uses its own runtime contract"),
                     };
                     for key in FLAGS {
                         assert_eq!(std::env::var(key).unwrap(), "0");
@@ -617,6 +618,116 @@ fn optimized_pipeline_and_command_flags_are_scoped_to_the_selected_engine() {
                     assert_eq!(change("LARP_LAZY_PIPELINES"), Some(lazy_value));
                 }
             }
+        },
+    );
+}
+
+#[test]
+fn legacy_has_a_separate_play_contract_and_preserves_the_saved_installation() {
+    use config::EngineBuild::{Legacy, Optimized, Original};
+
+    isolated(
+        |child, _| {
+            child.env("larp_leave_out", "drop")
+                .env("LARP_ASYNC_MESH", "20")
+                .env("LARP_AGILITY", "0")
+                .env("LARP_PSO_EARLY", "1")
+                .env("LARP_SHADER_REPLACE", "stale")
+                .env("LARP_DLSS_PATH", "stale")
+                .env("LARP_PIPELINE_CACHE_DIR", "stale");
+        },
+        |root| {
+            let mut cfg = fixture(root);
+            fs::write(root.join("puffin-optimized.exe"), "optimized").unwrap();
+            let dir = root.join("legacy");
+            let exe = dir.join("puffin-legacy.exe");
+            for name in [
+                "puffin-legacy.exe", "d3d12.dll", "D3D12/D3D12Core.dll",
+                "meshemu/tools/dxcompiler.dll", "meshemu/tools/meshemu-conv.exe",
+                "fsr/amd_fidelityfx_loader_dx12.dll", "fsr/amd_fidelityfx_upscaler_dx12.dll",
+                "ambient.txt", "controls-qwerty.ini", "shader-replace/002e93a6cc2aa355.compute.dxil",
+            ] {
+                let path = dir.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, name).unwrap();
+            }
+            cfg.launch.console = "series-x".into();
+            cfg.launch.resolution = "3840x2160".into();
+            cfg.launch.dlss_preset = "M".into();
+            cfg.launch.perf_overlay = true;
+            cfg.paths.shader_replace = root.join("shader-replace");
+            cfg.launch.engine_build = Legacy;
+            cfg.save(root).unwrap();
+            let loaded = Config::load(root).unwrap();
+            assert_eq!(loaded, cfg);
+            assert_eq!(to_value(crate::platform::capabilities(root, &loaded)).unwrap()["legacyAvailable"], true);
+            let controls = loaded.paths.data_dir.join("legacy-controls.ini");
+            let cache = loaded.paths.cache_dir.join("legacy");
+            let settings = settings::path(&loaded.paths.data_dir);
+            settings::atomic_write(&settings, b"[picture]\nupscaler = dlss\n").unwrap();
+            for action in [Kind::Shaders, Kind::Profile] {
+                assert!(LaunchContext::new(&mut loaded.clone(), action).is_err());
+            }
+            for (index, engine) in [Legacy, Original, Optimized, Legacy].into_iter().enumerate() {
+                let mut run = loaded.clone();
+                run.launch.engine_build = engine;
+                let ctx = LaunchContext::new(&mut run, Kind::Play).unwrap();
+                let cwd = runtime_dir(&run.paths.larp_exe).unwrap();
+                let child = planned(&ctx, &run, &cwd, Kind::Play, false).unwrap();
+                let env = |key: &str| child.get_envs().find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v.map(std::path::Path::new));
+                if engine != Legacy {
+                    assert_eq!(child.get_current_dir(), Some(root));
+                    assert_eq!(env("LARP_AMBIENT_LIVE"), None);
+                    assert_eq!(env("LARP_RESOLUTION"), Some(Some(Path::new("3840x2160"))));
+                    continue;
+                }
+                assert_eq!(child.get_program(), exe.as_os_str());
+                assert_eq!(child.get_current_dir(), Some(dir.as_path()));
+                let game = cfg.paths.game_dir.join(GAME_EXE);
+                assert_eq!(child.get_args().map(|s| s.to_str().unwrap()).collect::<Vec<_>>(),
+                    ["run", game.to_str().unwrap(), "--console", "series-s", "--execute"]);
+                for (key, value) in [
+                    ("LARP_DATA_DIR", loaded.paths.data_dir.clone()),
+                    ("LARP_CACHE_DIR", cache.clone()),
+                    ("LARP_PIPELINE_CACHE_DIR", cache.join("pipelines")),
+                    ("LARP_SHADER_REPLACE", dir.join("shader-replace")),
+                    ("LARP_FSR_PATH", dir.join("fsr")),
+                    ("LARP_CONTROLS_INI", controls.clone()),
+                    ("LARP_AMBIENT_LIVE", dir.join("ambient.txt")),
+                ] {
+                    assert_eq!(env(key), Some(Some(value.as_path())), "{key}");
+                }
+                for (key, value) in [
+                    ("LARP_UPSCALER", "fsr"), ("LARP_UPSCALER_SCALE", "performance"),
+                    ("LARP_RESOLUTION", "1920x1080"), ("LARP_FRAME_GENERATION", "off"),
+                    ("LARP_LAZY_PIPELINES", "1"), ("LARP_NO_MODS", "1"),
+                    ("LARP_SUBRENDER_WORKERS", "5"), ("LARP_PERF_OVERLAY", "1"),
+                    ("LARP_RT_MISS", "1"), ("LARP_PIPELINE_WAIT_MS", "0"),
+                ] {
+                    assert_eq!(env(key), Some(Some(Path::new(value))), "{key}");
+                }
+                for key in ["LARP_LEAVE_OUT", "LARP_ASYNC_MESH", "LARP_AGILITY", "LARP_PSO_EARLY", "LARP_DLSS_PATH"] {
+                    assert_eq!(env(key), Some(None), "{key}");
+                }
+                assert!(cache.join("pipelines").is_dir() && cache.join("shaders").is_dir());
+                assert_eq!(fs::read(&settings).unwrap(), b"[picture]\nupscaler = dlss\n");
+                if index == 0 {
+                    assert_eq!(fs::read(&controls).unwrap(), b"controls-qwerty.ini");
+                    fs::write(&controls, b"edited").unwrap();
+                } else {
+                    assert_eq!(fs::read(&controls).unwrap(), b"edited");
+                }
+            }
+            // Missing assets, aliases and direct selection must never run another engine.
+            assert!(crate::platform::check_path("larpExe", &exe).is_err());
+            fs::remove_file(dir.join("d3d12.dll")).unwrap();
+            assert!(LaunchContext::new(&mut loaded.clone(), Kind::Play).is_err());
+            fs::write(dir.join("d3d12.dll"), "proxy").unwrap();
+            fs::remove_file(&exe).unwrap();
+            assert!(LaunchContext::new(&mut loaded.clone(), Kind::Play).is_err());
+            fs::hard_link(&cfg.paths.larp_exe, exe).unwrap();
+            assert!(LaunchContext::new(&mut loaded.clone(), Kind::Play).is_err());
         },
     );
 }

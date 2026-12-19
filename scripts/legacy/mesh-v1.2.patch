@@ -1,0 +1,192 @@
+diff --git a/conv/src/main.rs b/conv/src/main.rs
+index cc59bc2..904d8b1 100644
+--- a/conv/src/main.rs
++++ b/conv/src/main.rs
+@@ -75,7 +75,7 @@ fn vs_mode_why(e: &ConvertError) -> String {
+ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir::R<String> {
+     let pair = format!("{ms}_{ps}");
+     let vs_out = cache.join(format!("{pair}.vs10.dxil"));
+-    if vs_out.exists() {
++    if vs_out.exists() && cache.join(format!("{pair}.cs10.dxil")).exists() && cache.join(format!("{pair}.meta10")).exists() {
+         return Ok(String::new());
+     }
+     let (ps_inputs, ps_ll) = if ps != "none" {
+@@ -153,12 +153,21 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+     })
+ }
+ 
+-fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
++fn convert_main(dump: &Path, cache: &Path, one: Option<(&str, &str)>) -> Result<(), String> {
+     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+     let dxc = Dxc::load(&exe_dir())?;
+-    let mut pairs: Vec<String> = fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?
+-        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pair").map(String::from))
+-        .collect();
++    // One demand from a pipeline worker must never rescan the whole cache.
++    let mut pairs: Vec<String> = if let Some((ms, ps)) = one {
++        let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
++        if !valid(ms) || !(ps == "none" || valid(ps)) {
++            return Err("invalid shader pair".into());
++        }
++        vec![format!("{ms}_{ps}")]
++    } else {
++        fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?
++            .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pair").map(String::from))
++            .collect()
++    };
+     pairs.sort();
+     // meshemu\corner.txt (next to tools\): the corner VS of each pair too (ABI v11).
+     let corner = exe_dir().join("..").join("corner.txt").exists() || env_set("MESHEMU_CORNER");
+@@ -190,6 +199,7 @@ fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
+             }
+         }
+     }
++    if one.is_some() && fail != 0 { return Err("pair conversion failed".into()); }
+     println!("{ok} converted, {fail} failed");
+     Ok(())
+ }
+@@ -696,7 +706,8 @@ fn main() {
+             }
+             if bad { Err(usage.to_string()) } else { all_main(Path::new(dump), Path::new(out), jobs, limit) }
+         }
+-        ["convert", dump, cache] | [dump, cache] => convert_main(Path::new(dump), Path::new(cache)),
++        ["pair", dump, cache, ms, ps] => convert_main(Path::new(dump), Path::new(cache), Some((ms, ps))),
++        ["convert", dump, cache] | [dump, cache] => convert_main(Path::new(dump), Path::new(cache), None),
+         _ => Err(usage.to_string()),
+     };
+     if let Err(e) = r {
+diff --git a/proxy/proxy.cpp b/proxy/proxy.cpp
+index 1462570..6db9df9 100644
+--- a/proxy/proxy.cpp
++++ b/proxy/proxy.cpp
+@@ -617,12 +617,7 @@ static EmuPso* FindEmu(ID3D12PipelineState* pso) {
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+-// Background shader conversion: meshemu\tools\meshemu-conv.exe (or convert.py) dump -> cache whenever a new
+-// pipeline is dumped, after a once-per-session precache of the game's pak (precache\).
+-// ---------------------------------------------------------------------------------------------
+-
+-static std::mutex g_convMu;
+-static bool g_convRunning = false, g_convPending = false;
++// Puffin Legacy: convert only the exact shader pair required by the pipeline worker.
+ 
+ static bool HaveConvExe() {
+     return GetFileAttributesW((g_dir + L"tools\\meshemu-conv.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+@@ -664,11 +659,21 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
+     return code;
+ }
+ 
+-static void RunConverter() {
+-    ULONGLONG t0 = GetTickCount64();
+-    DWORD code = RunConvertTool(L"\"" + g_dir + L"dump\" \"" + g_dir + L"cache\"", BELOW_NORMAL_PRIORITY_CLASS);
+-    if (code != ~0u)
+-        Log("converter finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
++// The converter publishes the vertex shader last by rename. Serialize
++// duplicate requests but let distinct workers translate different pairs.
++static void PreparePair(const std::string& ms, const std::string& ps) {
++    static std::mutex stripes[64];
++    const auto pair = ms + "_" + ps;
++    std::lock_guard<std::mutex> lk(stripes[std::hash<std::string>{}(pair) % 64]);
++    const auto path = g_dir + L"cache\\" + Widen(pair);
++    if (GetFileAttributesW((path + L".vs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
++        GetFileAttributesW((path + L".cs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES &&
++        GetFileAttributesW((path + L".meta10").c_str()) != INVALID_FILE_ATTRIBUTES) return;
++    const auto start = GetTickCount64();
++    const auto code = RunConvertTool(L"pair \"" + g_dir + L"dump\" \"" + g_dir + L"cache\" " +
++                                     Widen(ms) + L" " + Widen(ps), NORMAL_PRIORITY_CLASS);
++    Log("Puffin Legacy: pair %s conversion exit %lu in %llu ms",
++        pair.c_str(), code, (unsigned long long)(GetTickCount64() - start));
+ }
+ 
+ // --- Pipeline labels and the skip list ------------------------------------------------------------
+@@ -1106,56 +1111,22 @@ static bool OptShader(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+     return ok;
+ }
+ 
+-// Precache (meshemu-conv.exe only): every mesh shader in the game's pak that runs in VS mode is converted
+-// ahead of time into precache\<ms>.cs10.dxil/.vs10.dxil/.meta10, which do not depend on the pixel shader, so
+-// BuildEmu finds pipelines the game has never created before. --lower16 on GPUs without native 16-bit ops
+-// also fills precache\lower16\. The exe skips the scan when the pak and the exe are unchanged (stamp.txt).
+-static void RunPrecache() {
+-    if (!HaveConvExe()) return;
+-    ULONGLONG t0 = GetTickCount64();
+-    std::wstring meshemu = g_dir.substr(0, g_dir.size() - 1);  // no trailing '\' before the quote; the exe walks up
+-    DWORD code = RunConvertTool(L"precache \"" + meshemu + L"\" \"" + g_dir + L"precache\"" +
+-                                    (g_native16.load() == 0 ? L" --lower16" : L""),
+-                                BELOW_NORMAL_PRIORITY_CLASS);
+-    if (code != ~0u)
+-        Log("precache finished (exit %lu, %llu ms)", code, (unsigned long long)(GetTickCount64() - t0));
+-}
+-
+-static void RequestConvert() {
+-    std::lock_guard<std::mutex> lk(g_convMu);
+-    if (g_convRunning) {
+-        g_convPending = true;
+-        return;
+-    }
+-    g_convRunning = true;
+-    std::thread([] {
+-        static std::once_flag precache;
+-        std::call_once(precache, RunPrecache);
+-        for (;;) {
+-            RunConverter();
+-            std::lock_guard<std::mutex> lk(g_convMu);
+-            if (!g_convPending) {
+-                g_convRunning = false;
+-                return;
+-            }
+-            g_convPending = false;
+-        }
+-    }).detach();
+-}
+-
++// Never publish an emulation PSO while conversion is still in flight.
++// Only the short file publication is serialized across different pairs
++// since two pairs can have a shader in common.
+ static void DumpMeshPipeline(const StreamView& sv, const std::string& ms, const std::string& ps, const std::string& as) {
+-    std::wstring dump = g_dir + L"dump\\";
+-    auto save = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const std::string& id, const wchar_t* ext) {
+-        if (auto bc = sv.shader(t)) WriteFileBytes(dump + Widen(id) + ext, bc->pShaderBytecode, bc->BytecodeLength);
+-    };
+-    save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms, L".ms.dxil");
+-    save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps, L".ps.dxil");
+-    save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, as, L".as.dxil");
+-    // A precached mesh shader needs no per-pair conversion; BuildEmu writes the .pair if its pipeline fails.
+-    if (as == "none" && GetFileAttributesW((g_dir + L"precache\\" + Widen(ms) + L".vs10.dxil").c_str()) != INVALID_FILE_ATTRIBUTES)
+-        return;
+-    std::string pair = ms + "_" + ps + (as != "none" ? "_" + as : "") + ".pair";
+-    if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
++    {
++        static std::mutex publish;
++        std::lock_guard<std::mutex> lk(publish);
++        const std::wstring dump = g_dir + L"dump\\";
++        auto save = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t, const std::string& id, const wchar_t* ext) {
++            if (auto bc = sv.shader(t)) WriteFileBytes(dump + Widen(id) + ext, bc->pShaderBytecode, bc->BytecodeLength);
++        };
++        save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms, L".ms.dxil");
++        save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps, L".ps.dxil");
++        save(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, as, L".as.dxil");
++    }
++    if (as == "none") PreparePair(ms, ps);
+ }
+ 
+ // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
+@@ -1181,7 +1152,7 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
+     auto precacheFailed = [&] {
+         if (!precached) return;
+         e->noPrecache = true;
+-        if (WriteFileBytes(g_dir + L"dump\\" + Widen(e->ms + "_" + e->ps) + L".pair", "", 0)) RequestConvert();
++        PreparePair(e->ms, e->ps);
+     };
+     RsInfo* ri = e->rs ? FindRs(e->rs) : nullptr;
+     if (!ri || ri->emuUav < 0 || !ri->compute) { *why = "root signature has no emulation params"; return false; }
+@@ -3431,8 +3402,6 @@ extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE
+     LOG_N(20, "D3D12CreateDevice(fl=%x, out=%p) -> %08x", fl, out, hr);
+     if (SUCCEEDED(hr) && out && *out) {
+         HookDevice(*out);
+-        static std::once_flag once;
+-        std::call_once(once, RequestConvert);  // convert anything dumped by earlier sessions
+     }
+     return hr;
+ }

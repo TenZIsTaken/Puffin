@@ -1,6 +1,6 @@
 import { pinKeys } from '../runner-settings'
 import { presetAdvice } from '../budget'
-import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
+import { fitBadges, icons, launchFields } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { engineBuildLocked, invalidateEngineChecks } from '../engine-build'
 import { setNotice, updateSyncPill } from '../feedback'
@@ -72,8 +72,9 @@ function refreshSettingsViewPreservingFocus(): void {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   if (key === 'engineBuild') {
     if (state.config.linux || engineBuildLocked() || state.config.launch.engineBuild === value) return
-    if (value !== 'original' && (value !== 'optimized' || !state.boot.platform.optimizedAvailable)) return
-    invalidateEngineChecks()
+    const { optimizedAvailable, legacyAvailable } = state.boot.platform
+    if (value !== 'original' && !(value === 'optimized' && optimizedAvailable) && !(value === 'legacy' && legacyAvailable)) return
+    invalidateEngineChecks(value === 'legacy' || state.config.launch.engineBuild === 'legacy')
   }
   Object.assign(state.config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
@@ -129,7 +130,7 @@ function renderSettings(): string {
     </div>
     <div class="settings-layout">
       <div class="settings-sections" role="tablist" aria-orientation="vertical" aria-label="${tx('Settings categories')}">
-        ${settingsTabs.map(({ id, label }) => `<button type="button" role="tab" id="category-${id}"
+        ${settingsSections([], [], state.config.launch.engineBuild).map(({ id, label }) => `<button type="button" role="tab" id="category-${id}"
           aria-controls="settings-content" data-settings-tab="${id}">
           <span>${tx(label)}${id === 'experimental' ? ' <small id="experimental-count"></small>' : ''}</span>
           <b id="changed-${id}"></b>
@@ -193,6 +194,7 @@ function drawSettingsTabContent(): void {
   const terms = searchTerms(state.search)
   const filtering = terms.length > 0 || state.changedOnly
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [], state.config.launch.engineBuild)
+  if (!sections.some(section => section.id === state.settingsTab)) state.settingsTab = 'graphics'
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const fragment = document.createDocumentFragment()
   const fit = state.config.launch.engineBuild === 'optimized' ? currentFit() : undefined

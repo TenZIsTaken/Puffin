@@ -1,0 +1,813 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f5f7b55..f04a8da 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2480,8 +2480,15 @@ impl State {
+     /// As [`State::corner_close`] if the bound pipeline's shaders can store
+     /// to buffers (asked only while a batch is open).
+     fn corner_close_if_stores(&mut self) {
++        if self.corner.is_some() {
++            self.corner_close_for(crate::pipeline::host_pipeline(self.pipeline as This));
++        }
++    }
++
++    /// Indirect execution has already resolved the title pipeline.
++    fn corner_close_for(&mut self, pipeline: Option<&HostPipeline>) {
+         if self.corner.is_some()
+-            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
++            && pipeline.is_none_or(|p| {
+                 p.stages.iter().any(|stage| {
+                     let t = stage.translated();
+                     t.stores || t.stores_by_address
+@@ -7315,18 +7322,23 @@ impl State {
+     pub(crate) fn execute_indirect(
+         &mut self,
+         list: &HostList,
+-        (kind, stride, max): (u32, u32, u32),
++        kind: u32,
++        command: crate::list::indirect_drops::Command,
+         arguments: u64,
+         count: Option<u64>,
+     ) -> bool {
++        use crate::list::indirect_drops::Reason;
++        let (stride, max) = (command.stride, command.max);
++        let pipeline = self.pipeline as This;
++        let reject = |reason| command.rejected(reason, pipeline);
+         // Skip before the argument clamp can mutate the indirect buffer.
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+-            return false;
++            return reject(Reason::SkippedShader);
+         }
+         if crate::pipeline::is_builder(self.pipeline as This) {
+-            return false;
++            return reject(Reason::StructureBuilder);
+         }
+         const DRAW: u32 = 0;
+         const INDEXED: u32 = 1;
+@@ -7343,7 +7355,7 @@ impl State {
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+-            return false;
++            return reject(Reason::HostPipeline);
+         };
+         // Indirect rectangles (the title's tiled lighting, 256
+         // indirect draws a frame, makes their corners from the vertex
+@@ -7373,23 +7385,23 @@ impl State {
+                 "pipeline mismatch (compute {}, mesh {}, topology {})",
+                 p.compute, p.mesh, self.topology
+             ));
+-            return false;
++            return reject(Reason::PipelineMismatch);
+         }
+         if kind == DISPATCH && self.sky_miss_left_out(p) {
+             once!("reflections' miss program left out for opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)");
+-            return false;
++            return reject(Reason::SkyMissPolicy);
+         }
+         let len = u64::from(stride) * u64::from(max.max(1));
+         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+             why("arguments outside title buffers");
+-            return false;
++            return reject(Reason::ArgumentRange);
+         };
+         let counter = match count {
+             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+                 Some(s) => Some((s, at)),
+                 None => {
+                     why("count outside title buffers");
+-                    return false;
++                    return reject(Reason::CountRange);
+                 }
+             },
+             None => None,
+@@ -7397,20 +7409,7 @@ impl State {
+         if kind == MESH && self.far_shadow_mesh() {
+             return true;
+         }
+-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+-            .then(|| host_signature(kind, stride))
+-            .flatten()
+-        else {
+-            why("no host signature");
+-            return false;
+-        };
+         let offset = args.offset(arguments);
+-        // What may write arguments ends the open batch of corner records.
+-        if kind == DISPATCH {
+-            self.corner = None;
+-        } else {
+-            self.corner_close_if_stores();
+-        }
+         // A mesh record whose pipeline the mesh shader patch draws as corners
+         // (`crate::meshemu`): converted on the card with the others of its
+         // batch into a draw record, and executed with a draw signature while
+@@ -7419,25 +7418,42 @@ impl State {
+         if kind == MESH && max == 1 && count.is_none() {
+             let vertices = crate::meshemu::corner(&p.pso);
+             if vertices != 0
+-                && let Some(draw) = host_signature(DRAW, crate::meshemu::SLOT)
++                && let Some(draw) = corner_draw_signature()
+             {
++                self.corner_close_for(Some(p));
+                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                 if let Some((scratch, at, _opened)) = self.corner_place(list, &args, offset, vertices) {
+                     if !self.prepare_for(list, false, true) {
+                         why("prepare failed");
+-                        return false;
++                        return reject(Reason::CornerPrepare);
+                     }
+                     #[cfg(not(feature = "diagnostics"))]
+                     list.note_program(|| self.program_text("indirect corner"));
+                     // SAFETY: an open list with everything set; the scratch
+                     // buffer is the list's, the signature cached.
+-                    unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
++                    unsafe { list.list.ExecuteIndirect(draw, 1, &scratch, at, None, 0) };
+                     crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                     return true;
+                 }
+             }
+         }
++        // A converted mesh execution only uses the draw signature. Ask
++        // for the original signature on the normal path or after a failed
++        // conversion, never as a prerequisite for that draw.
++        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
++            .then(|| host_signature(kind, stride))
++            .flatten()
++        else {
++            why("no host signature");
++            return reject(Reason::HostSignature);
++        };
++        // What may write arguments ends the open batch of corner records.
++        if kind == DISPATCH {
++            self.corner = None;
++        } else {
++            self.corner_close_for(Some(p));
++        }
+         // A dispatch by a program that takes the number of its first group,
+         // which may have more groups than the host runs in one dimension:
+         // in parts if its program's record can pass that
+@@ -7452,7 +7468,9 @@ impl State {
+             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+         let parts = based
+             .filter(|_| exempt.is_none())
+-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
++            .and_then(|base| {
++                host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|s| (base, s))
++            });
+         let (bounded, at) = {
+             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+             if let Some((s, at)) = &counter {
+@@ -7478,7 +7496,7 @@ impl State {
+             };
+             let Some((bounded, at)) = bounded else {
+                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+-                return false;
++                return reject(Reason::SplitClamp);
+             };
+             #[cfg(feature = "diagnostics")]
+             note_based(exempt, parts.is_some().then_some(p));
+@@ -7508,7 +7526,7 @@ impl State {
+         };
+         if !ran {
+             why("prepare failed");
+-            return false;
++            return reject(if kind == DISPATCH { Reason::ComputeBind } else { Reason::GraphicsPrepare });
+         }
+         if kind == DISPATCH && self.miss_replaced_here(list, p) {
+             return true;
+@@ -7704,6 +7722,19 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+     Some(signature)
+ }
+ 
++/// All corner jobs use a single DRAW/16 layout. The existing shared
++/// signature cache already retains this object for the host lifetime.
++/// Borrow a stable reference without a COM refcount pair on each draw.
++/// Creation failures remain retryable, as they are for the ordinary path.
++fn corner_draw_signature() -> Option<&'static ID3D12CommandSignature> {
++    static DRAW: std::sync::OnceLock<ID3D12CommandSignature> = std::sync::OnceLock::new();
++    if let Some(sig) = DRAW.get() {
++        return Some(sig);
++    }
++    let sig = host_signature_made(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32, crate::meshemu::SLOT)?;
++    Some(DRAW.get_or_init(|| sig))
++}
++
+ /// [`host_signature`], from the signatures every thread shares.
+ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+diff --git b/crates/larp-gpu/src/list/indirect_drops.rs b/crates/larp-gpu/src/list/indirect_drops.rs
+new file mode 100644
+index 0000000..5f7557d
+--- /dev/null
++++ b/crates/larp-gpu/src/list/indirect_drops.rs
+@@ -0,0 +1,219 @@
++//! Legacy ExecuteIndirect failures. The standard frame counter and every
++//! attributed row come from the same snapshot, even with concurrent lists.
++//! Successful calls never touch the lock. Copy names only for a new row.
++
++use crate::object::This;
++use std::sync::Mutex;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Reason {
++    SignatureLayout,
++    ArgumentBuffer,
++    CountBuffer,
++    HostList,
++    SkippedShader,
++    StructureBuilder,
++    HostPipeline,
++    PipelineMismatch,
++    SkyMissPolicy,
++    ArgumentRange,
++    CountRange,
++    HostSignature,
++    CornerPrepare,
++    SplitClamp,
++    ComputeBind,
++    GraphicsPrepare,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Command {
++    pub kind: Option<u32>,
++    pub stride: u32,
++    pub max: u32,
++    pub counted: bool,
++}
++
++impl Command {
++    #[cold]
++    pub(crate) fn rejected(self, reason: Reason, pipeline: This) -> bool {
++        crate::pipeline::indirect_failure(
++            pipeline,
++            reason == Reason::HostPipeline,
++            |key, shaders, status| {
++                lock().record(self, reason, key, status, || format!("{shaders:?}"));
++            },
++        );
++        false
++    }
++}
++
++struct Row {
++    command: Command,
++    reason: Reason,
++    key: String,
++    status: &'static str,
++    shaders: String,
++    count: u64,
++}
++
++const MAX_ROWS: usize = 32;
++
++#[derive(Default)]
++struct Report {
++    rows: Vec<Row>,
++    overflow: u64,
++    null_signatures: u64,
++}
++
++impl Report {
++    fn record(
++        &mut self,
++        command: Command,
++        reason: Reason,
++        key: &str,
++        status: &'static str,
++        shaders: impl FnOnce() -> String,
++    ) {
++        if let Some(row) = self.rows.iter_mut().find(|row| {
++            row.command == command && row.reason == reason && row.key == key && row.status == status
++        }) {
++            row.count += 1;
++        } else if self.rows.len() < MAX_ROWS {
++            self.rows.push(Row {
++                command,
++                reason,
++                key: key.into(),
++                status,
++                shaders: shaders(),
++                count: 1,
++            });
++        } else {
++            self.overflow += 1;
++        }
++    }
++
++    fn total(&self) -> u64 {
++        self.rows.iter().map(|row| row.count).sum::<u64>() + self.overflow
++    }
++}
++
++fn lock() -> std::sync::MutexGuard<'static, Report> {
++    static REPORT: Mutex<Report> = Mutex::new(Report {
++        rows: Vec::new(),
++        overflow: 0,
++        null_signatures: 0,
++    });
++    REPORT.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Null signatures returned before the historical drop counter. Keep them
++/// visible separately so comparisons to old field logs remain meaningful.
++pub(super) fn null_signature() {
++    lock().null_signatures += 1;
++}
++
++pub(super) fn take() -> u64 {
++    let report = std::mem::take(&mut *lock());
++    let total = report.total();
++    for row in report.rows {
++        let Command {
++            kind,
++            stride,
++            max,
++            counted,
++        } = row.command;
++        tracing::info!(
++            count = row.count,
++            total,
++            reason = ?row.reason,
++            host = row.status,
++            pipeline = %row.key,
++            shaders = %row.shaders,
++            ?kind, stride, max, counted,
++            "Legacy: indirect drops this interval"
++        );
++    }
++    if report.overflow != 0 || report.null_signatures != 0 {
++        tracing::warn!(
++            total,
++            overflow_in_total = report.overflow,
++            null_signatures_outside_total = report.null_signatures,
++            "Legacy: indirect drops beyond attribution"
++        );
++    }
++    total
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const DISPATCH: Command = Command {
++        kind: Some(2),
++        stride: 12,
++        max: 1,
++        counted: false,
++    };
++
++    #[test]
++    fn same_dispatch_signature_retains_each_pipeline_reason_and_status() {
++        let mut report = Report::default();
++        for (key, reason, status) in [
++            ("p", Reason::HostPipeline, "pending"),
++            ("p", Reason::HostPipeline, "translation_failed"),
++            ("q", Reason::HostPipeline, "translation_failed"),
++            ("q", Reason::SkippedShader, "-"),
++        ] {
++            report.record(DISPATCH, reason, key, status, || "compute original".into());
++            report.record(DISPATCH, reason, key, status, || {
++                panic!("duplicate formatted")
++            });
++        }
++        assert_eq!(report.total(), 8);
++        assert_eq!(report.rows.len(), 4);
++        assert!(
++            report
++                .rows
++                .iter()
++                .all(|r| r.count == 2 && r.shaders == "compute original")
++        );
++        let previous = std::mem::take(&mut report);
++        assert_eq!(previous.total(), 8);
++        assert_eq!(report.total(), 0);
++    }
++
++    #[test]
++    fn title_layout_and_count_buffer_separate_rows_and_overflow_is_counted() {
++        let mut report = Report::default();
++        for max in 1..=MAX_ROWS as u32 + 1 {
++            let cmd = Command { max, ..DISPATCH };
++            report.record(cmd, Reason::HostList, "-", "-", String::new);
++        }
++        report.record(DISPATCH, Reason::HostList, "-", "-", String::new);
++        report.record(
++            Command {
++                counted: true,
++                ..DISPATCH
++            },
++            Reason::HostList,
++            "-",
++            "-",
++            String::new,
++        );
++        report.record(
++            Command {
++                kind: Some(105),
++                ..DISPATCH
++            },
++            Reason::HostList,
++            "-",
++            "-",
++            String::new,
++        );
++        report.null_signatures += 1;
++        assert_eq!(report.rows.len(), MAX_ROWS);
++        assert_eq!(report.rows[0].count, 2);
++        assert_eq!(report.overflow, 3);
++        assert_eq!(report.total(), MAX_ROWS as u64 + 4);
++    }
++}
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 721d344..92dabce 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -18,6 +18,8 @@ use crate::object::{
+ use crate::queue::Written;
+ use crate::resource::PAGEABLE_IIDS;
+ 
++pub(crate) mod indirect_drops;
++
+ const ALLOCATOR_IIDS: [Iid; 4] = [
+     guid(
+         0x6102dee4,
+@@ -2422,21 +2424,29 @@ extern "system" fn execute_indirect(
+     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+     count_draw();
+     let Some((stride, args)) = crate::signature::layout(signature) else {
++        indirect_drops::null_signature();
+         return;
+     };
+     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+-    let mut ran = false;
+-    if let ([[kind, ..]], Some(address)) = (args, address)
++    let command = indirect_drops::Command {
++        kind: match args { [[kind, ..]] => Some(*kind), _ => None },
++        stride,
++        max,
++        counted: !count.is_null(),
++    };
++    let mut ran = None;
++    if let (Some(kind), Some(address)) = (command.kind, address)
+         && (count.is_null() || counter.is_some())
+     {
+         const DISPATCH: u32 = 2;
+         const DISPATCH_SINGLE: u32 = 105;
+-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
++        let kind = if kind == DISPATCH_SINGLE { DISPATCH } else { kind };
+         with_state(this, |list, s| {
+-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
++            let executed = s.execute_indirect(list, kind, command, address, counter);
++            ran = Some(executed);
+             if kind != DISPATCH {
+-                s.queried(list, ran);
++                s.queried(list, executed);
+             }
+         });
+     } else {
+@@ -2447,10 +2457,24 @@ extern "system" fn execute_indirect(
+             count.is_null() || counter.is_some()
+         ));
+     }
+-    if ran {
++    if ran == Some(true) {
+         return;
+     }
+-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    // Failures within State are attributed while the title pipeline is
++    // still bound. Preserve the pre-State failures in the same total.
++    if ran.is_none() {
++        use indirect_drops::Reason;
++        let reason = if command.kind.is_none() {
++            Reason::SignatureLayout
++        } else if address.is_none() {
++            Reason::ArgumentBuffer
++        } else if command.counted && counter.is_none() {
++            Reason::CountBuffer
++        } else {
++            Reason::HostList
++        };
++        command.rejected(reason, std::ptr::null());
++    }
+     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+     if !seen.contains(&(signature as usize)) {
+@@ -2468,9 +2492,8 @@ extern "system" fn execute_indirect(
+ 
+ /// Indirect executions dropped since the last call.
+ pub(crate) fn take_indirect() -> u64 {
+-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
++    indirect_drops::take()
+ }
+-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ fn count_dispatch() {
+     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+ }
+diff --git a/crates/larp-gpu/src/meshemu.rs b/crates/larp-gpu/src/meshemu.rs
+index 7036db9..049f23e 100644
+--- a/crates/larp-gpu/src/meshemu.rs
++++ b/crates/larp-gpu/src/meshemu.rs
+@@ -263,15 +263,121 @@ fn make() -> windows::core::Result<Pass> {
+ /// after it may read theirs from another one.
+ static RECENT: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+ 
+-/// [`RECENT`] that live, `first` put in front of them; the others.
+-fn recent(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
++/// Keep the same most-recent order and retain the resource until list.keep.
++/// No transient Vecs or COM calls under the shared lock.
++fn recent(
++    first: &std::sync::Arc<crate::shadow::Shadow>,
++) -> [Option<std::sync::Arc<crate::shadow::Shadow>>; SOURCES - 1] {
++    let mut live = [const { None }; SOURCES - 1];
++    let mut n = 0;
+     let mut copies = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+-    let live: Vec<_> =
+-        copies.iter().filter_map(std::sync::Weak::upgrade).filter(|c| c.id() != first.id()).collect();
+-    *copies = std::iter::once(first).chain(&live).take(SOURCES).map(std::sync::Arc::downgrade).collect();
+-    live.iter().map(|c| (c.id(), c.buffer.clone())).collect()
++    let head = std::sync::Arc::downgrade(first);
++    copies.retain(|weak| {
++        if n < live.len()
++            && !weak.ptr_eq(&head)
++            && let Some(copy) = weak.upgrade()
++            && copy.id() != first.id()
++        {
++            live[n] = Some(copy);
++            n += 1;
++            return true;
++        }
++        false
++    });
++    copies.insert(0, head);
++    live
++}
++
++// The table's job order is also its GPU slot order. Keep the CPU index
++// separate from the write-combined upload. At most half the buckets can
++// be occupied, including when all 256 jobs hash to one starting bucket.
++type Key = (u32, u32, u32);
++const BUCKETS: usize = 2 * JOBS as usize;
++
++struct IndexedJobs {
++    slots: [u16; BUCKETS],
++    keys: [Key; JOBS as usize],
++    len: u16,
++}
++
++impl IndexedJobs {
++    fn new() -> Box<Self> {
++        Box::new(Self { slots: [0; BUCKETS], keys: [(0, 0, 0); JOBS as usize], len: 0 })
++    }
++
++    #[inline]
++    fn bucket((source, word, vertices): Key) -> usize {
++        let v = word ^ vertices.rotate_left(11) ^ source.rotate_left(23);
++        (v.wrapping_mul(0x9e37_79b9) >> (32 - BUCKETS.ilog2())) as usize
++    }
++
++    /// Resolve duplicates even in a full pass. An exact match never writes
++    /// the CPU upload again. A collision must never alias a different job.
++    #[inline]
++    fn place(&mut self, key: Key) -> Option<(usize, bool)> {
++        let mut b = Self::bucket(key);
++        loop {
++            let entry = self.slots[b];
++            if entry == 0 {
++                let slot = self.len as usize;
++                if slot == self.keys.len() {
++                    return None;
++                }
++                self.keys[slot] = key;
++                self.len += 1;
++                self.slots[b] = self.len;
++                return Some((slot, true));
++            }
++            let slot = (entry - 1) as usize;
++            if self.keys[slot] == key {
++                return Some((slot, false));
++            }
++            b = (b + 1) & (BUCKETS - 1);
++        }
++    }
++}
++
++// Tiny passes need neither an allocation nor initialization of 512 slots.
++const INLINE: usize = 8;
++enum JobIndex {
++    Small { keys: [Key; INLINE], len: usize },
++    Large(Box<IndexedJobs>),
++}
++
++impl JobIndex {
++    fn new() -> Self {
++        Self::Small { keys: [(0, 0, 0); INLINE], len: 0 }
++    }
++
++    #[inline]
++    fn place(&mut self, key: Key) -> Option<(usize, bool)> {
++        let (keys, len) = match self {
++            Self::Small { keys, len } => (keys, len),
++            Self::Large(jobs) => return jobs.place(key),
++        };
++        if let Some(i) = keys[..*len].iter().position(|k| *k == key) {
++            return Some((i, false));
++        }
++        if *len < INLINE {
++            let i = *len;
++            keys[i] = key;
++            *len += 1;
++            return Some((i, true));
++        }
++        let mut jobs = IndexedJobs::new();
++        for &old in keys.iter() {
++            jobs.place(old)?;
++        }
++        let placed = jobs.place(key);
++        *self = Self::Large(jobs);
++        placed
++    }
+ }
+ 
++static LARGE_PASSES: AtomicU64 = AtomicU64::new(0);
++static SMALL_PASSES: AtomicU64 = AtomicU64::new(0);
++static UNIQUE_JOBS: AtomicU64 = AtomicU64::new(0);
++
+ /// The records converted by one pass: its table in upload memory, which the
+ /// CPU goes on filling while the list is recorded (the pass is as wide as
+ /// the table, its threads past the count do nothing), and where the
+@@ -286,7 +392,18 @@ pub(crate) struct Batch {
+     /// The host copies the pass reads, by number (0: none).
+     sources: [u64; SOURCES],
+     /// The jobs so far: (source, word, vertices).
+-    known: Vec<(u32, u32, u32)>,
++    known: JobIndex,
++}
++
++impl Drop for Batch {
++    fn drop(&mut self) {
++        let (counter, jobs) = match &self.known {
++            JobIndex::Small { len, .. } => (&SMALL_PASSES, *len as u64),
++            JobIndex::Large(index) => (&LARGE_PASSES, u64::from(index.len)),
++        };
++        counter.fetch_add(1, Ordering::Relaxed);
++        UNIQUE_JOBS.fetch_add(jobs, Ordering::Relaxed);
++    }
+ }
+ 
+ // SAFETY: the table is the list's own upload memory; D3D12 objects are
+@@ -311,11 +428,12 @@ impl Batch {
+         let mut ids = [0u64; SOURCES];
+         let mut sources = [gpu(&first.buffer)?; SOURCES];
+         ids[0] = first.id();
+-        for (i, (id, buffer)) in recent(first).iter().take(SOURCES - 1).enumerate() {
++        for (i, copy) in recent(first).iter().flatten().enumerate() {
++            let buffer = &copy.buffer;
+             if let Some(at) = gpu(buffer) {
+                 // Read only if a job names it; kept alive for the list.
+                 list.keep(buffer);
+-                (ids[i + 1], sources[i + 1]) = (*id, at);
++                (ids[i + 1], sources[i + 1]) = (copy.id(), at);
+             }
+         }
+         // SAFETY: the list's own upload memory, written before it runs.
+@@ -345,11 +463,14 @@ impl Batch {
+             tracing::info!(
+                 passes,
+                 drawn,
++                small_done = SMALL_PASSES.load(Ordering::Relaxed),
++                indexed_done = LARGE_PASSES.load(Ordering::Relaxed),
++                unique_jobs = UNIQUE_JOBS.load(Ordering::Relaxed),
+                 per_pass = %format!("{:.1}", drawn as f64 / passes as f64),
+                 "corner draws: indirect mesh records converted on the card, one wait a pass"
+             );
+         }
+-        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Vec::with_capacity(32) })
++        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: JobIndex::new() })
+     }
+ 
+     /// Where, in [`Batch::scratch`], the draw record of the mesh record at
+@@ -363,15 +484,11 @@ impl Batch {
+         word.checked_add(3)?;
+         let key = (source, word, vertices);
+         let place = |i: usize| self.base + i as u64 * u64::from(SLOT);
+-        if let Some(i) = self.known.iter().position(|k| *k == key) {
++        let (i, fresh) = self.known.place(key)?;
++        if !fresh {
+             return Some(place(i));
+         }
+-        let i = self.known.len();
+-        if i == JOBS as usize {
+-            return None;
+-        }
+-        let out_word = u32::try_from(i as u64 * u64::from(SLOT) / 4).ok()?;
+-        self.known.push(key);
++        let out_word = i as u32 * (SLOT / 4);
+         let table = self.table as *mut u32;
+         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
+         // ([`Batch::open`]).
+@@ -391,6 +508,47 @@ impl Batch {
+ mod tests {
+     use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
+ 
++    #[test]
++    fn indexed_placement_matches_linear_reference_including_overflow_and_aliases() {
++        assert!(super::BUCKETS.is_power_of_two());
++        let mut reference = Vec::new();
++        let mut jobs = super::JobIndex::new();
++        let mut stream = Vec::new();
++        for n in 0..400u32 {
++            let key = (n % 4, n.wrapping_mul(3), 384);
++            stream.extend([key, (0, key.1, 384), (key.0, key.1, 288), key]);
++        }
++        stream.extend_from_within(..300);
++        for key in stream {
++            let want = if let Some(i) = reference.iter().position(|k| *k == key) {
++                Some((i, false))
++            } else if reference.len() == JOBS as usize {
++                None
++            } else {
++                reference.push(key);
++                Some((reference.len() - 1, true))
++            };
++            assert_eq!(jobs.place(key), want);
++        }
++    }
++
++    #[test]
++    fn colliding_jobs_wrap_and_remain_distinct_through_capacity() {
++        let mut jobs = super::JobIndex::new();
++        let keys: Vec<_> = (0u32..)
++            .map(|i| (1, i, 384))
++            .filter(|key| super::IndexedJobs::bucket(*key) == super::BUCKETS - 1)
++            .take(JOBS as usize + 1)
++            .collect();
++        for (i, &key) in keys.iter().take(JOBS as usize).enumerate() {
++            assert_eq!(jobs.place(key), Some((i, true)));
++        }
++        assert!(jobs.place(keys[JOBS as usize]).is_none());
++        for (i, &key) in keys.iter().take(JOBS as usize).enumerate().rev() {
++            assert_eq!(jobs.place(key), Some((i, false)));
++        }
++    }
++
+     #[test]
+     fn the_hangs_are_shader_hashes() {
+         for h in PASCAL_HANGS {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 35ae64d..e8eaee6 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -135,6 +135,19 @@ impl Pending {
+         &self.key
+     }
+ 
++    /// Non-blocking snapshot for an indirect execution that already failed.
++    /// A worker may have finished since ready() returned None.
++    pub(crate) fn indirect_status(&self) -> &'static str {
++        match self.made.get() {
++            None => "pending",
++            Some(Some(_)) => "ready_after_miss",
++            Some(None) if self.shaders.iter().any(|s| matches!(s.translated.get(), Some(None))) => {
++                "translation_failed"
++            }
++            Some(None) => "no_host_object",
++        }
++    }
++
+     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
+     /// if a draw has asked for it or if it cannot be made (which is kept
+     /// as the answer); a graphics pipeline nothing has asked for is
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index bab2c28..141169b 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -585,6 +585,22 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+     make::ready(&pipeline(this).host)
+ }
+ 
++/// Inspect the original title stages even if the host rejected the PSO or a
++/// replacement shader was used. Never queue, wait or start a translation.
++pub(crate) fn indirect_failure(
++    this: This,
++    missing: bool,
++    inspect: impl FnOnce(&str, &[Arc<Shader>], &'static str),
++) {
++    if this.is_null() {
++        inspect("-", &[], "no_pipeline");
++        return;
++    }
++    let p = pipeline(this);
++    let status = if missing { p.host.indirect_status() } else { "-" };
++    inspect(p.host.key(), &p.shaders, status);
++}
++
+ /// The quad mask variant of a title pipeline's host pipeline: its pixel
+ /// program's variant in place of the program (`Shader::quad_translated`), or a
+ /// pixel stage that kills by the mask where it has none, and the sample mask

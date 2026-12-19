@@ -1,0 +1,209 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 0a9bd71..0a8fc89 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -59,9 +59,9 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
+ 
+ #[derive(Parser)]
+ #[command(
+-    name = "larp",
++    name = "puffin-legacy",
+     version,
+-    about = "Run an Xbox Series title natively on Windows"
++    about = "Puffin Legacy - GTX 10 compatibility based on pascal-gtx10 v1.2"
+ )]
+ struct Cli {
+     /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
+@@ -212,6 +212,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
+ }
+ 
+ fn main() -> Result<()> {
++    std::hint::black_box("PUFFIN-CPU:x86-64-v3;");
+     agility::choose();
+     larp_core::logging::init();
+     larp_tracy::thread_name("larp-main");
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 5c11556..f90f624 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -36,7 +36,18 @@ pub fn run(
+     let manifest =
+         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+     let title = larp_hle::runtime::Title::from_manifest(&manifest);
+-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
++    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("legacy-settings.ini");
++    if execute {
++        // Use the existing title saves. Only this engine sees the Legacy defaults
++        // and F10 changes. Never overwrite either an existing preset or a save.
++        use std::io::{ErrorKind, Write};
++        std::fs::create_dir_all(settings.parent().unwrap())?;
++        match std::fs::File::create_new(&settings) {
++            Ok(mut out) => out.write_all(include_bytes!("legacy-defaults.ini"))?,
++            Err(err) if err.kind() == ErrorKind::AlreadyExists && settings.is_file() => {}
++            Err(err) => return Err(err).context("opening the Legacy graphics preset"),
++        }
++    }
+     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
+     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
+     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
+@@ -844,7 +855,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+     let title = larp_hle::runtime::Title::from_manifest(&manifest);
+     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+-    let settings = storage.with_file_name("settings.ini");
++    let settings = storage.with_file_name("legacy-settings.ini");
+     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+         ("controls", "LARP_CONTROLS", |v| match v {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 5f7f478..112b77a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18726,13 +18726,19 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+             bottom: height as i32,
+         };
+         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
++        // Optional lab placement in virtual desktop coordinates. Windows
++        // chooses the display normally if no explicit origin was requested.
++        let (x, y) = std::env::var("LARP_WINDOW_ORIGIN").ok().and_then(|value| {
++            let (x, y) = value.split_once(',')?;
++            Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?))
++        }).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+         CreateWindowExW(
+             WINDOW_EX_STYLE(0),
+             CLASS,
+             w!("larp"),
+             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+-            CW_USEDEFAULT,
+-            CW_USEDEFAULT,
++            x,
++            y,
+             rect.right - rect.left,
+             rect.bottom - rect.top,
+             None,
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 4377435..35ae64d 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1311,6 +1311,31 @@ fn quad_key(key: &str) -> String {
+ /// the same.
+ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+ 
++fn legacy_targets(lasting: bool, drawn: bool, mask: bool, low_commit: bool) -> (bool, bool) {
++    (lasting || (drawn && !low_commit), mask && !low_commit)
++}
++
++#[test]
++fn legacy_only_prepares_observed_graphics_and_required_work() {
++    assert_eq!(legacy_targets(false, false, false, false), (false, false));
++    assert_eq!(legacy_targets(false, true, false, false), (true, false));
++    assert_eq!(legacy_targets(false, false, true, false), (false, true));
++    assert_eq!(legacy_targets(false, true, true, false), (true, true));
++    assert_eq!(legacy_targets(false, true, true, true), (false, false));
++    assert_eq!(legacy_targets(true, false, true, true), (true, false));
++}
++
++fn legacy_lazy() -> bool {
++    static LAZY: OnceLock<bool> = OnceLock::new();
++    *LAZY.get_or_init(|| std::env::var("LARP_LAZY_PIPELINES").as_deref() == Ok("1")
++        && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
++}
++
++fn legacy_quads() -> &'static std::collections::HashSet<String> {
++    static QUADS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
++    QUADS.get_or_init(super::created::quads)
++}
++
+ /// The one pipeline with `p`'s key.
+ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1344,6 +1369,22 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     LISTED.call_once(listed);
+     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+     let p = shared(p);
++    // Puffin Legacy. Use the title's actual creations and exact prior draw/mask
++    // keys. Keep a Pending for every state so ready() can still claim a cold
++    // state with REQUESTED priority and the normal watchdog-backed strict wait.
++    if legacy_lazy() {
++        let lasting = p.lasting();
++        let drawn = !lasting && keep_drawn_pipeline(p.key());
++        let quad = p.graphics.is_some() && legacy_quads().contains(p.key());
++        let (base, mask) = legacy_targets(lasting, drawn, quad, DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
++        if base {
++            queue(&p);
++        }
++        if mask {
++            queue(&shared(Pending::quad_of(&p)));
++        }
++        return p;
++    }
+     // The world's load (after the menu's hold, before the render phases):
+     // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+     // are made and let go with nothing asking, and the world's first frames
+@@ -1479,6 +1520,16 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
+ /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
+ /// pipeline that can take the mask.
+ fn listed() {
++    if legacy_lazy() {
++        HOLD.store(true, Ordering::Relaxed);
++        tracing::info!(
++            variants = legacy_quads().len(),
++            "Puffin Legacy: selective pipeline warmup, full waits for cold draws"
++        );
++        LISTED_QUEUED.store(true, Ordering::Relaxed);
++        progress();
++        return;
++    }
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
+@@ -2753,6 +2804,7 @@ mod tests {
+         let shader = Arc::new(Shader {
+             stage,
+             hash: name.to_owned(),
++            ambient: None,
+             container: Default::default(),
+             translated: OnceLock::new(),
+             quad: OnceLock::new(),
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index b7991cd..9d37388 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -226,6 +226,11 @@ fn make_ready() -> Option<Ready> {
+     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+     TIER.store(tier as u64, Ordering::Relaxed);
+     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
++    // Keep compatibility tests on newer cards on the same no-BVH path.
++    if larp_shader::emit::sites::missed() {
++        tracing::info!("Puffin Legacy: host ray structures disabled, ray-miss lighting enabled");
++        return None;
++    }
+     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+         return None;
+diff --git a/crates/larp-hle/src/runtime.rs b/crates/larp-hle/src/runtime.rs
+index 4d6ce34..dd142e1 100644
+--- a/crates/larp-hle/src/runtime.rs
++++ b/crates/larp-hle/src/runtime.rs
+@@ -124,7 +124,7 @@ impl Title {
+     /// The layer's settings file for the title (`crate::settings`): beside
+     /// the saves.
+     pub fn settings_file(&self) -> PathBuf {
+-        self.storage.with_file_name("settings.ini")
++        self.storage.with_file_name("legacy-settings.ini")
+     }
+ }
+ 
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 57fdc55..bf46cca 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -403,7 +403,7 @@ pub use extra::{set_by_menu, shader_heap_is};
+ 
+ /// The menu's own file beside the settings file (`menu::menu_file`).
+ fn menu_path(settings: &Path) -> PathBuf {
+-    settings.with_file_name("menu_style.ini")
++    settings.with_file_name("legacy-menu.ini")
+ }
+ 
+ /// A settings file's text, decoded as `controls.ini` is

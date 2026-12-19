@@ -503,22 +503,36 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let facts = facts();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
-    checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    let legacy = config.launch.engine_build == crate::config::EngineBuild::Legacy;
+    if !legacy {
+        checks.extend(check_driver(&facts));
+        checks.extend(check_preset(&facts, console, texture));
+    }
     checks.push(check_pagefile(&facts));
-    if let Ok(core) = super::selected_core(config)
-        && let Ok(exe) = setup_runner(&core)
+    let core = super::selected_core(config);
+    if let Ok(path) = &core
+        && let Ok(exe) = setup_runner(path)
     {
         if let Some(reason) = crate::cpu::incompatibility(exe) {
             checks.push(cpu_check(reason));
-        } else {
+        } else if !legacy {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
         checks.extend(check_gpu_preference(&facts, exe));
     }
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_shader_replace(config, root));
+    checks.push(if legacy {
+        // Pascal has a different pack. The standard cleanup tool must never
+        // classify its replacement shaders as foreign files.
+        match core {
+            Ok(_) => Check::new("shaders", "Legacy runtime", Status::Ok,
+                "Legacy executable, mesh converter, graphics runtimes and shader folder found."),
+            Err(error) => Check::new("shaders", "Legacy runtime", Status::Bad, error.to_string()),
+        }
+    } else {
+        check_shader_replace(config, root)
+    });
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
@@ -547,6 +561,11 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
 
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+    if config.launch.engine_build == crate::config::EngineBuild::Legacy
+        && matches!(id, "shaders" | "nvprofile")
+    {
+        bail!("This operation does not apply to the self-contained Legacy engine.")
+    }
     let _installation = crate::instance::lock_setup(id, root, config)?;
     let core = if matches!(id, "nvprofile" | "gpupref") {
         super::selected_core(config)?

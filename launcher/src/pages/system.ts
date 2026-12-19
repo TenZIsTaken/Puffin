@@ -76,6 +76,11 @@ function renderRuntimeRow(pkg: Package): string {
 }
 
 function renderRuntimes(): string {
+  if (state.config.launch?.engineBuild === 'legacy') {
+    return `<div id="runtime-section" class="runtimes-stack">
+      <p class="setting-desc">${tx('Legacy uses its own runtime files.')}</p>
+    </div>`
+  }
   const root = larpRootDir()
   const { recommended, optional, pending, verified } = selectedRuntimes()
   const ready = !!root && state.runtimesChecked && !state.runtimeLoading
@@ -249,6 +254,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
 }
 
 async function runRuntimeAction(act: string, id?: string): Promise<void> {
+  if (state.config.launch?.engineBuild === 'legacy') return
   if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe) return
   if (act === 'all') {
     await installRuntimeIds(selectedRuntimes().pending.map(pkg => pkg.id))
@@ -328,7 +334,7 @@ async function refreshPcChecks(): Promise<void> {
     const snapshot = JSON.stringify(state.config)
     const checks = await invoke<SetupCheck[]>('pc_checks', {
       config: state.config,
-      console: state.config.launch.console,
+      console: state.config.launch.engineBuild === 'legacy' ? 'series-s' : state.config.launch.console,
       texture: settingValue('texture_detail'),
     })
     if (snapshot === JSON.stringify(state.config) && revision === state.setupRevision) {
@@ -357,6 +363,7 @@ async function applySetupFix(id: string): Promise<boolean> {
   state.setupBusy = id
   if (state.tab === 'System') views.renderPane()
   try {
+    if (id === 'preset' && state.config.launch.engineBuild === 'legacy') return false
     if (id === 'preset') {
       const preset = recommendedPreset()
       if (preset) {

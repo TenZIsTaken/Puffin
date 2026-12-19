@@ -13,7 +13,7 @@ const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGr
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
-  'requestPlayAfterFocus', 'renderFactsBarInner']
+  'requestPlayAfterFocus', 'renderFactsBarInner', 'renderQuickGraphicsInner', 'renderModsPage']
 const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
@@ -141,6 +141,51 @@ test('Windows builds use separate readiness, persist explicitly and can recover 
   s.config.linux = {}
   platform.optimizedAvailable = true
   assert.equal(s.renderEngineBuild(), '')
+})
+
+test('Legacy is explicit, keeps the other builds intact and presents only its own graphics profile', () => {
+  const s = fixture()
+  const platform = { optimizedAvailable: true, legacyAvailable: false, bundledCore: 'F:/app/puffin.exe' }
+  Object.assign(s, {
+    boot: { platform }, launchFields: [], renderPane() {}, setupRevision: 0,
+    setupChecks: [{ id: 'preset' }, { id: 'driver' }], setupResults: { preset: 'old' },
+  })
+  Object.assign(s.config.launch, { engineBuild: 'optimized', console: 'series-x', resolution: '3840x2160' })
+  Object.assign(s.values, { upscaler: 'dlss', frame_generation: '3x' })
+  const previous = structuredClone(s.config)
+  assert.match(s.renderEngineBuild(), /data-seg-value="legacy"[^>]+ disabled>/)
+  s.setLaunchOptionValue('engineBuild', 'legacy')
+  assert.deepEqual(s.writes, [])
+  platform.legacyAvailable = true
+  s.beginPreparation()
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+  s.finishPreparation()
+  assert.equal(s.shadersReady(), true)
+  s.setLaunchOptionValue('engineBuild', 'legacy')
+  assert.equal(s.shadersReady(), false)
+  assert.equal(s.setupChecks.length, 0)
+  assert.match(s.renderEngineBuild(), /GTX 1080[^]*data-seg-value="legacy"\s+aria-checked="true"/)
+  assert.match(s.renderQuickGraphicsInner(), /1920×1080[^]*FSR 3\.1 Performance[^]*F10/)
+  assert.doesNotMatch(s.renderQuickGraphicsInner(), /data-action|data-option|data-setting/)
+  assert.doesNotMatch(s.renderFactsBarInner(), /fact-runtimes|fact-shaders/)
+  assert.doesNotMatch(s.renderModsPage(), /data-action|data-mod/)
+  for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after']) {
+    s.elements[id] = { classList: { toggle() {} } }
+  }
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, false)
+  assert.equal(s.elements['launch-more'].hidden, true)
+  platform.legacyAvailable = false
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, true)
+  assert.match(s.firstRunPlayHint(), /restore the Legacy folder/)
+  s.setLaunchOptionValue('engineBuild', 'optimized')
+  s.updateActionbar()
+  assert.equal(s.elements['launch-more'].hidden, false)
+  assert.deepEqual(s.config, previous)
+  assert.deepEqual(s.values, { frame_rate: '40', upscaler: 'dlss', frame_generation: '3x' })
+  assert.deepEqual(s.writes, ['config', 'config'])
 })
 
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {

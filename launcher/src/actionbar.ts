@@ -91,10 +91,10 @@ function updateActionbar(): void {
   main.title = !active && !firstRunReady() ? firstRunPlayHint() : ''
 
   const more = el<HTMLButtonElement>('launch-more')!
-  more.hidden = active
-  more.disabled = blocked
+  more.hidden = active || state.config.launch?.engineBuild === 'legacy'
+  more.disabled = blocked || more.hidden
   more.classList.toggle('primary', !main.disabled)
-  if (active) el('launch-menu')?.hidePopover()
+  if (more.hidden) el('launch-menu')?.hidePopover()
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
   el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)

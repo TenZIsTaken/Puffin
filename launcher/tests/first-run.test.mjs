@@ -62,6 +62,24 @@ test('setup identifies the selected executable without editing the stored origin
   assert.ok(s.renderFirstRunSetup().includes('GPU used by puffin.exe'))
 })
 
+test('Legacy setup identifies its private core and finishes without a separate Prepare step', async () => {
+  const s = fixture()
+  const core = 'D:\\Puffin\\puffin.exe'
+  s.config.paths.larpExe = core
+  s.config.launch = { engineBuild: 'legacy' }
+  s.boot.platform = { legacyAvailable: true, pickers: [['larpExe', 'exe']], runnerChoices: [] }
+  s.setupChecks = [{ id: 'gpupref', title: 'GPU used by puffin.exe', status: 'warn' }]
+  await s.click('skip')
+  const html = s.renderFirstRunSetup()
+  assert.ok(html.includes('D:\\Puffin\\legacy\\puffin-legacy.exe'))
+  assert.match(html, /GPU used by puffin-legacy\.exe/)
+  assert.match(html, /setup-finish/)
+  assert.doesNotMatch(html, /setup-prepare|data-process="shaders"/)
+  assert.equal(s.config.paths.larpExe, core)
+  await s.click('finish')
+  assert.equal(s.showFirstRun(), false)
+})
+
 test('first install keeps optional steps on Play without blocking it or requiring PC fixes', async () => {
   const s = fixture()
   assert.equal(s.showFirstRun(), true)

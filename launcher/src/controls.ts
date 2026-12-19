@@ -262,6 +262,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: pairChoices('5', '6', '7', '8'),
   },
   {
+    key: 'adaptiveTranslators',
+    label: 'Adaptive translation threads (Experimental)',
+    description: 'Tries fewer translation threads while you play and keeps the count that gives steadier frames. Helps most when the game already fills your CPU.',
+    control: 'toggle',
+  },
+  {
     key: 'dlssPreset',
     label: 'DLSS model preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
@@ -545,6 +551,7 @@ export const advancedEngineFields: string[] = [
   'gpuCrashDiagnostics',
   'autoWorkers',
   'subrenderWorkers',
+  'adaptiveTranslators',
   'mipBias',
   'streamBudget',
   'cardBudget',

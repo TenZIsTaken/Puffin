@@ -58,12 +58,24 @@ test('Original excludes every Optimized-only control from sections, search and r
   assert.deepEqual(keys(undefined), original)
   const optimized = keys('optimized')
   assert.deepEqual(optimized.filter(key => !original.includes(key)).sort(), [
-    'autoWorkers', 'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts',
+    'autoWorkers', 'adaptiveTranslators', 'puffin_frame_warp', 'frame_warp_reach', 'rainFix', 'rain_fix', 'perf_alerts',
     'hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white',
   ].sort())
   assert.deepEqual(original.filter(key => !optimized.includes(key)), [])
   for (const key of ['reflex', 'hdr', 'subrenderWorkers']) assert.ok(original.includes(key), key)
   assert.ok(!optimized.includes('frame_warp'))
+})
+
+test('Legacy limits search and reset to the supported display, launcher and folder options', () => {
+  const sections = settingsSections(definitions, [], 'legacy')
+  assert.deepEqual(sections.map(s => s.id), ['graphics', 'game', 'folders'])
+  const keys = sections.flatMap(s => s.keys)
+  for (const key of ['perfOverlay', 'gameDir', 'larpExe', 'dataDir', 'cacheDir', 'importSaves']) assert.ok(keys.includes(key))
+  const sharedSettings = new Set(definitions.map(def => def.key))
+  assert.deepEqual(keys.filter(key => sharedSettings.has(key)), [])
+  for (const key of ['console', 'bindings', 'driverProfile', 'shaderReplace', 'dlssPreset', 'useMfgUnlocker']) {
+    assert.ok(!keys.includes(key), key)
+  }
 })
 
 test('Game pairs the experimental rain toggle with its live F10 override', () => {

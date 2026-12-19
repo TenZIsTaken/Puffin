@@ -1,0 +1,206 @@
+diff --git a/proxy/proxy.cpp b/proxy/proxy.cpp
+index 198d1c7..6ab7d15 100644
+--- a/proxy/proxy.cpp
++++ b/proxy/proxy.cpp
+@@ -548,7 +548,7 @@ static ID3D12Device* g_emu_dev();
+ // cs/gfx pipelines, built as soon as converted shaders exist in the cache (possibly long after creation).
+ struct EmuPso {
+     std::atomic<bool> ready{false};     // cs + gfx built
+-    std::atomic<bool> building{false};
++    std::mutex fallbackMu;
+     std::atomic<ULONGLONG> nextTry{0};
+     std::atomic<bool> noPrecache{false};  // the precached conversion failed here: wait for the per-pair one
+     bool amplification = false;
+@@ -1267,7 +1267,8 @@ static void BiasStream(std::vector<char>& buf, int bias) {
+ 
+ static std::atomic<uint64_t> g_cornerBuilt{0}, g_cornerRefused{0};
+ static std::atomic<ID3D12Device2*> g_cornerDev{nullptr};  // the device mesh pipelines are made on (kept)
+-static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
++static bool BuildCorner(EmuPso* e, ID3D12Device2* dev, const StreamView::Item* cached = nullptr,
++                        HRESULT* loadError = nullptr) {
+     if (!g_cornerDev.load(std::memory_order_relaxed)) {
+         ID3D12Device2* none = nullptr;
+         dev->AddRef();
+@@ -1297,11 +1298,20 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
+         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    // This is the actual emulation stream. Only the synchronous caller can
++    // borrow the caller's cached bytes, never a later fallback build.
++    if (cached && loadError) b.raw(cached->ptr, cached->size);
+     auto nd = b.desc();
+     ID3D12PipelineState* pso = nullptr;
+     HRESULT hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+                                                                        REFIID, void**))(dev, &nd, IID_PPV_ARGS(&pso));
+     if (FAILED(hr)) {
++        if (cached && loadError) {
++            // The engine's blob store retries without the blob and replaces
++            // stale data. Never blacklist a shader for a stale driver cache.
++            *loadError = hr;
++            return false;
++        }
+         e->cornerNo = true;
+         g_cornerRefused.fetch_add(1);
+         LOG_N(100, "corner pipeline for ms=%s ps=%s failed %08x: its draws stay on the compute path", e->ms.c_str(),
+@@ -1318,17 +1328,13 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
+     return true;
+ }
+ 
+-// Late builds: a pipeline whose conversion was not there when it was created is built once the background
+-// converter has written it. Not on the thread that records draws: one build is a driver compile of tens to
+-// hundreds of milliseconds, and when the converter finishes many pipelines become ready in the same frame (the
+-// game froze for 3.5 s turning the camera and 8 s after loading, GTX 1080, 2026-12-08). One builder thread
+-// takes them in turn; the draws of a pipeline not built yet are dropped meanwhile, as before its conversion
+-// came. meshemu\sync-build.txt: built on the recording thread as before (to compare).
++// The corner optimization may still be built in the background. A draw
++// that needs the compute + indexed pair must wait for it (TryLateBuild).
+ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why);
+ static std::atomic<uint64_t> g_lateCorner{0}, g_lateEmu{0};
+ static std::mutex g_buildMu;
+ static std::condition_variable g_buildCv;
+-static std::deque<std::pair<EmuPso*, bool>> g_buildQueue;  // (pipeline, corner)
++static std::deque<EmuPso*> g_buildQueue;
+ 
+ static bool LateCorner(EmuPso* e) {
+     bool ok = false;
+@@ -1350,16 +1356,15 @@ static bool LateEmu(EmuPso* e) {
+         }
+         d2->Release();
+     }
+-    e->building = false;
+     return ok;
+ }
+ 
+-static void BuildLater(EmuPso* e, bool corner) {
++static void BuildLater(EmuPso* e) {
+     static std::once_flag started;
+     std::call_once(started, [] {
+         std::thread([] {
+             for (;;) {
+-                std::pair<EmuPso*, bool> job;
++                EmuPso* job;
+                 {
+                     std::unique_lock<std::mutex> lk(g_buildMu);
+                     g_buildCv.wait(lk, [] { return !g_buildQueue.empty(); });
+@@ -1367,18 +1372,18 @@ static void BuildLater(EmuPso* e, bool corner) {
+                     g_buildQueue.pop_front();
+                 }
+                 ULONGLONG t0 = GetTickCount64();
+-                bool ok = job.second ? LateCorner(job.first) : LateEmu(job.first);
++                bool ok = LateCorner(job);
+                 ULONGLONG ms = GetTickCount64() - t0;
+                 if (ok && ms >= 50)
+-                    LOG_N(100, "late %s build for ms=%s ps=%s took %llu ms (off the drawing thread)",
+-                          job.second ? "corner" : "emulation", job.first->ms.c_str(), job.first->ps.c_str(),
++                    LOG_N(100, "late corner build for ms=%s ps=%s took %llu ms (off the drawing thread)",
++                          job->ms.c_str(), job->ps.c_str(),
+                           (unsigned long long)ms);
+             }
+         }).detach();
+     });
+     {
+         std::lock_guard<std::mutex> lk(g_buildMu);
+-        g_buildQueue.emplace_back(e, corner);
++        g_buildQueue.push_back(e);
+     }
+     g_buildCv.notify_one();
+ }
+@@ -1394,7 +1399,7 @@ static bool CornerReady(EmuPso* e) {
+     if (!e->cornerBuilding.compare_exchange_strong(expected, true)) return false;
+     e->cornerNextTry = now + 2000;
+     if (g_syncBuild.load(std::memory_order_relaxed)) return LateCorner(e);
+-    BuildLater(e, true);
++    BuildLater(e);
+     return false;
+ }
+ 
+@@ -1408,16 +1413,15 @@ extern "C" UINT Meshemu_Corner(ID3D12PipelineState* pso) {
+     return e && !CornerFiltered(e, true) && CornerReady(e) ? e->cornerVerts : 0;
+ }
+ 
+-// Called at draw time for pipelines that are not ready: a build is asked of the builder thread, again every
+-// 2 s (the background converter may have produced the shaders since).
++// Only the first draw requiring two stages pays the driver cost. Concurrent
++// recorders wait for the same pair. Throttle retries after a real failure.
+ static bool TryLateBuild(EmuPso* e) {
+-    ULONGLONG now = GetTickCount64();
+-    if (now < e->nextTry.load()) return false;
+-    bool expected = false;
+-    if (!e->building.compare_exchange_strong(expected, true)) return false;
+-    e->nextTry = now + 2000;
+-    if (g_syncBuild.load(std::memory_order_relaxed)) return LateEmu(e);
+-    BuildLater(e, false);
++    std::lock_guard<std::mutex> lk(e->fallbackMu);
++    if (e->ready.load(std::memory_order_acquire)) return true;
++    if (GetTickCount64() < e->nextTry.load()) return false;
++    if (LateEmu(e)) return true;
++    if (e->nextTry.load() != ~0ull) e->nextTry = GetTickCount64() + 2000;
++    LOG_N(20, "Puffin Legacy: required two-stage pipeline failed ms=%s ps=%s", e->ms.c_str(), e->ps.c_str());
+     return false;
+ }
+ 
+@@ -1678,7 +1682,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+         if (Lower16(*psBc, low)) e->psBytes = low;  // the emulated pipeline pairs it with our VS
+     }
+ 
+-    // Null pipeline for the app; base stream kept for building the emulated one.
++    // Retain the base stream for indirect, non-unit and late fallback draws.
+     StreamBuilder base;
+     for (auto& it : sv.items) {
+         switch (it.type) {
+@@ -1694,6 +1698,38 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+         }
+     }
+     e->baseStream = base.buf;
++    // With an exact corner conversion, the native graphics object can also
++    // identify this mesh pipeline to the command-list hooks. The proxy keeps
++    // its own reference for late draws. Give the caller a separate one.
++    // GetCachedBlob now serializes the real pipeline instead of the dummy VS.
++    const bool direct = out && IsEqualIID(riid, __uuidof(ID3D12PipelineState)) && g_corner.load();
++    if (direct) {
++        HRESULT loadError = S_OK;
++        const auto* cached = sv.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO);
++        if (BuildCorner(e, self, cached, &loadError)) {
++            auto* state = e->corner;
++            state->AddRef();
++            RegisterPso(state, "mesh", msBc, psBc);
++            {
++                std::unique_lock<std::shared_mutex> lk(g_psoMu);
++                g_emuPso[state] = e;
++            }
++            *out = state;
++            static std::atomic<uint64_t> builds{0}, loads{0};
++            const auto n = (cached ? loads : builds).fetch_add(1, std::memory_order_relaxed) + 1;
++            if (n <= 3 || (n & (n - 1)) == 0)
++                Log("Puffin Legacy: direct corner PSO %s count=%llu", cached ? "loaded" : "built",
++                    (unsigned long long)n);
++            return S_OK;
++        }
++        if (FAILED(loadError)) {
++            if (e->rs) e->rs->Release();
++            delete e;
++            *out = nullptr;
++            return loadError;
++        }
++    }
++    // No suitable corner stream. Preserve the two-stage emulation path.
+     StreamBuilder b;
+     b.raw(base.buf.data(), base.buf.size());
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{kNullVs, sizeof(kNullVs)});
+@@ -1704,7 +1740,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+     const char* why = "";
+     // With a corner pipeline the compute + indexed pair is not built here: half the driver's work and memory.
+     // A draw that still needs the pair (EmuReady) builds it then.
+-    bool corner = SUCCEEDED(hr) && g_corner.load() && BuildCorner(e, self);
++    bool corner = !direct && SUCCEEDED(hr) && g_corner.load() && BuildCorner(e, self);
+     bool have = corner || (SUCCEEDED(hr) && BuildEmu(e, self, &why));
+     LOG_N(400, "mesh PSO ms=%s ps=%s as=%s -> %s%s %08x", e->ms.c_str(), e->ps.c_str(), as.c_str(),
+           corner ? "corner" : have ? "emulated" : "null: ", why, hr);
+@@ -1717,6 +1753,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
+             pso->Release();
+         }
+     } else {
++        if (e->rs) e->rs->Release();
+         delete e;
+     }
+     return hr;
